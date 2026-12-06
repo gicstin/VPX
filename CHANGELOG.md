@@ -6,6 +6,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-12-06
+
+### Added
+
+- Adaptive Desktop and VR UI profiles (`VpxTheme.Profile`) that automatically switch typography, hit-target floors (38 px Desktop / 54 px VR), spacing, media card widths, and mode-specific controls without restarting.
+- Progressive disclosure accordions (`Lens & crop`, `Rename from current format`, `Apps & web`, `Viewing profiles`, `Settings backup`, `Filename format guide`, and `VR & headset`) with automatic expansion when navigated to via Settings search.
+- Inline sliders on continuous picture and screen controls (`Brightness`, `Gamma`, `Saturation`, `Curve`, `HDR exposure`, `Edge fade`) alongside tabular numeric steppers.
+- Curved cylindrical VR menu panel (`1.8 × 1.112 m` at `1.85 m`, `1.9 m` radius, `55.7°` HFOV) with analytic ray-cylinder UV hit mapping, `0.35°` trigger-pull drag deadzone, and vertical fine-scrubbing damping on seek bars and sliders.
+- VR-friendly proximity-widening scrollbar in Quick Panel and distinct icons across navigation rail, subtabs, and ±10 s transport controls.
+- Watch by marker playback in Quick Panel Marks tab to play and loop only segments matching a chosen named bookmark or chapter, with highlighted ranges on the seek bar.
+- 2D flat video rotation, continuous spin (`-180°` to `+180°`, plus `-90°` / `+90°` / `180°` / `0°` quick buttons and `Shift+R` / `Alt+R` shortcuts), and horizontal/vertical mirror toggles in Quick Panel (`Screen`) and Picture settings, with aspect-correct shader UVs, upright subtitles, and per-video persistence.
+- Multiple seek/skip jump markers on the seek bar (up to 16 recent jumps, with the latest jump highlighted) instead of overwriting the single last jump.
+- YouTube-style active chapter and marker name display in the transport bar, main seek bar hover bubble, VR floating seek bar, and Desktop OSD seek bar.
+- Panorama background mode (`Background.PANORAMA`) allowing users to set any equirectangular panorama, 6-face cubemap, Radiance `.hdr`, or OpenEXR `.exr` image as their viewing scene with HDR exposure, scene brightness, horizontal rotation, library context-menu shortcut, settings backup, and viewing profile support.
+
+### Changed
+
+- Replaced the hover-expanding icon-only navigation rail with a stable, labeled navigation rail (`224 px` Desktop / `284 px` VR) with an active left accent bar and mode-aware filtering that hides VR-only `Passthrough` and headset settings in Desktop mode.
+- Consolidated Library chrome from four stacked toolbars into two compact bars (auto-hiding the tab bar when only one tab is open) and collapsed the idle `PlayerBar`, reorganizing active playback controls into a two-row transport deck.
+- Unified settings layout with `SectionCard` Common Region containers, consistent two-column label/control alignment (`ZoomControl` slider placed left of stepper), and WCAG 2.2 AA surface/text contrast tokens.
+- Redesigned transient OSD into a compact top-center (Desktop) / lower-edge tilted (VR) pill with contextual icons, tabular timestamps, and smooth fade transitions.
+- Simplified Media Cards to a three-point hierarchy (16:9 thumbnail with duration pill and resume bar, title, and single-line metadata) with VR-safe Star and play badge targets.
+- Redesigned the Cinema viewing room with low-distraction matte acoustic walls, dark-walnut vertical pilasters, ceiling baffle beams, tiered velvet seating behind and flanking the viewer, front viewing apron, warm aisle guides, and smoothly dimming house lights that rise on pause and dim during playback.
+
+### Fixed
+
+- Spirit level `Tilt`, `Pitch`, and `Centre` tracks in the menu and Quick Panel can now be clicked, dragged, or double-clicked to adjust and zero picture orientation in Desktop view (and VR menus).
+- Desktop menu viewport now scales crisply to the active window size (`97%` fill with integer HiDPI backing) instead of downscaling a fixed `1554 × 960` canvas with side margins and blur.
+- Enlarged undersized VR hit targets (`SourceLeft`/`SourceRight`, media card Star and play badges, Quick Panel controls and scrollbar, and VR seek bar vertical hit zone).
+- Added equal left padding to the player bar transport controls (`PrevButton`) to match its bottom padding across Desktop, VR, and text scaling profiles.
+- Fixed rounded corner border aliasing/speckling on panels and cards by compositing translucent rim borders against their surface colour in `VpxTheme.outlined()`.
+- Fixed bookmark dictionary suggestions collapsing to unreadable zero-width pills on the on-screen keyboard (`clip_text = true`), and added live dictionary suggestion chips and presets to the inline Quick Panel bookmark editor.
+- Fixed seek bar marker hover dropping the preview bubble when crossing between the slider and marker sticky zone, clamped hover bubbles within viewport bounds, and added marker snapping and names to the VR floating seek bar and Desktop OSD seek bar.
+- Fixed VR flat-3D subtitle double vision and blurriness by defaulting `Flat 3D depth in front of video` to `0.0 m` and `Keep clear of nearest flat 3D picture` to off (migrating existing v0.0.13–0.0.15 configs), capping max forward lift at `0.65 m` without double-adding depth, tightening `DepthProbe` outlier filtering (`MIN_COLUMNS = 4`, 25th percentile, stacked-below alpha mask support), resetting stale lift between cues/formats, and keeping subtitles visible when OpenXR compositor layers are active.
+- Fixed curved screen ground shadow and bounce lighting in Cinema mode by sampling along the curved cylindrical screen arc with curved normals and analytic curved floor occlusion instead of a flat plane.
+
 ## [0.0.15] - 2026-11-22
 
 ### Added

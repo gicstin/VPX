@@ -43,6 +43,10 @@ uniform float stereo_vertical = 0.0;
 uniform float picture_zoom = 1.0;
 uniform vec3 zoom_forward = vec3(0.0, 0.0, -1.0);
 uniform int flat_repeat = 1;
+uniform float flat_rotation = 0.0;
+uniform float flat_source_aspect = 1.777778;
+uniform bool flat_flip_h = false;
+uniform bool flat_flip_v = false;
 uniform vec2 photo_pan = vec2(0.0);
 uniform vec2 flat_angles = vec2(60.0, 34.0);
 uniform mat3 content_rotation = mat3(1.0);
@@ -89,12 +93,30 @@ vec3 adjust_direction(vec3 d, float eye_sign)
 vec2 adjust_flat(vec2 uv, float eye_sign)
 {
 	uv = 0.5 + (uv - 0.5) / max(picture_zoom, 0.01);
+	uv += photo_pan;
 	uv.x -= stereo_depth * 0.5 * eye_sign / max(flat_angles.x, 1.0);
 	uv.y += stereo_vertical * 0.5 * eye_sign / max(flat_angles.y, 1.0);
 	float roll = radians(eye_roll) * 0.5 * eye_sign;
 	vec2 centered = (uv - 0.5) * flat_angles;
 	centered = vec2(centered.x * cos(roll) + centered.y * sin(roll), -centered.x * sin(roll) + centered.y * cos(roll));
-	return 0.5 + centered / max(flat_angles, vec2(1.0));
+	uv = 0.5 + centered / max(flat_angles, vec2(1.0));
+	if (flat_flip_h)
+		uv.x = 1.0 - uv.x;
+	if (flat_flip_v)
+		uv.y = 1.0 - uv.y;
+	if (abs(flat_rotation) > 0.001)
+	{
+		float theta = radians(flat_rotation);
+		float c = cos(theta);
+		float s = sin(theta);
+		float src_a = max(flat_source_aspect, 0.05);
+		float w_rot = src_a * abs(c) + abs(s);
+		float h_rot = src_a * abs(s) + abs(c);
+		vec2 q = (uv - 0.5) * vec2(w_rot, h_rot);
+		vec2 src = vec2(q.x * c + q.y * s, -q.x * s + q.y * c);
+		uv = 0.5 + vec2(src.x / src_a, src.y);
+	}
+	return uv;
 }
 
 int cube_face(vec3 d)
@@ -406,7 +428,7 @@ void fragment()
 	if (projection != 0)
 		direction = adjust_direction(direction, eye_sign);
 	vec2 flat_uv = (UV - 0.5) * float(flat_repeat) + 0.5;
-	vec2 uv = projection == 0 ? adjust_flat(flat_uv, eye_sign) + photo_pan : project(direction, UV);
+	vec2 uv = projection == 0 ? adjust_flat(flat_uv, eye_sign) : project(direction, UV);
 	vec2 gx = dFdx(uv);
 	vec2 gy = dFdy(uv);
 	if (projection == 0 && flat_repeat > 1)

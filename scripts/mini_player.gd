@@ -15,6 +15,11 @@ const VISUALIZER_NAMES := ["Disabled", "Spectrum", "Oscilloscope"]
 const MUSIC_HEIGHT := WIDTH / GOLDEN_RATIO
 const VIDEO_HEIGHT := MUSIC_HEIGHT
 const CAPTION_OF_WIDTH := 0.034
+const WINDOW_RADIUS := 14
+const ART_RADIUS := 12
+const BUTTON_RADIUS := 8
+const PILL_PAD := 4
+const MENU_PAD := 6
 
 var desktop: CanvasLayer
 var ui_factor := UI_SCALE
@@ -26,6 +31,7 @@ var adjusting_volume := false
 var path := ""
 var gradient: GradientTexture2D
 var artwork: TextureRect
+var artwork_material: ShaderMaterial
 var fallback: TextureRect
 var metadata: VBoxContainer
 var title_row: HBoxContainer
@@ -69,6 +75,7 @@ var previous_button: Button
 var next_button: Button
 var spectrum: MusicVisualizer.SpectrumCanvas
 var transport_overlay: Panel
+var transport_overlay_style: StyleBoxFlat
 var pointer_inside := false
 var pointer_position := Vector2(-1, -1)
 var artwork_hovered := false
@@ -112,13 +119,13 @@ func _ready() -> void:
 	gradient.fill_from = Vector2(0, 0)
 	gradient.fill_to = Vector2(1, 1)
 	gradient.gradient = Gradient.new()
-	gradient.gradient.colors = PackedColorArray([Color("242424"), Color("1b1b1b"), Color("171717")])
+	gradient.gradient.colors = PackedColorArray([VpxTheme.SURFACE_2, VpxTheme.SURFACE_1, VpxTheme.SURFACE_0])
 	gradient.gradient.offsets = PackedFloat32Array([0.0, 0.6, 1.0])
 	title = _label(22, VpxTheme.TEXT)
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.max_lines_visible = -1
 	title.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
-	details = _label(14, VpxTheme.TEXT)
+	details = _label(14, VpxTheme.MUTED)
 	details.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	details.max_lines_visible = 2
 	metadata = VBoxContainer.new()
@@ -147,17 +154,20 @@ func _ready() -> void:
 	favorite_button.add_theme_color_override("icon_pressed_color", VpxTheme.FAVORITE)
 	favorite_button.add_theme_color_override("icon_hover_pressed_color", VpxTheme.FAVORITE)
 	clock = _label(12, VpxTheme.MUTED)
+	clock.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	duration = _label(12, VpxTheme.MUTED)
 	duration.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	duration.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_apply_tabular_numerals()
 	artwork = TextureRect.new()
 	artwork.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	artwork.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	artwork.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var material := ShaderMaterial.new()
-	material.shader = preload("res://shaders/rounded_artwork.gdshader")
-	material.set_shader_parameter("corner_radius", 14.0)
-	artwork.material = material
-	artwork.resized.connect(func() -> void: material.set_shader_parameter("bounds", artwork.size))
+	artwork_material = ShaderMaterial.new()
+	artwork_material.shader = preload("res://shaders/rounded_artwork.gdshader")
+	artwork_material.set_shader_parameter("corner_radius", float(ART_RADIUS))
+	artwork.material = artwork_material
+	artwork.resized.connect(func() -> void: artwork_material.set_shader_parameter("bounds", artwork.size))
 	add_child(artwork)
 	fallback = TextureRect.new()
 	fallback.texture = VpxTheme.icon("audio", 36)
@@ -173,26 +183,35 @@ func _ready() -> void:
 	caption_top = _caption_label()
 	transport_overlay = Panel.new()
 	transport_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	transport_overlay.add_theme_stylebox_override("panel", VpxTheme.flat(Color("050505a6"), 18, 0, 0))
+	transport_overlay_style = VpxTheme.flat(Color(VpxTheme.SCRIM, 0.65), ART_RADIUS, 0, 0)
+	transport_overlay.add_theme_stylebox_override("panel", transport_overlay_style)
 	transport_overlay.z_index = 1
 	transport_overlay.visible = false
 	add_child(transport_overlay)
 	pin_button = _button("pin", "Keep on top", _pin)
-	pin_button.toggle_mode = true
-	pin_button.add_theme_color_override("icon_pressed_color", VpxTheme.ACCENT)
-	pin_button.add_theme_color_override("icon_hover_pressed_color", VpxTheme.ACCENT)
+	_style_toggle_button(pin_button)
 	restore_button = _button("expand", "Restore VPX · Esc / Ctrl+Shift+M", leave)
 	minimize_button = _button("minus", "Minimize", func() -> void: get_window().mode = Window.MODE_MINIMIZED)
 	close_button = _button("close", "Quit VPX", func() -> void: get_tree().quit())
 	previous_button = _button("prev", "Previous track", _track.bind(-1))
 	next_button = _button("next", "Next track", _track.bind(1))
+	for button in [previous_button, next_button]:
+		button.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.52), VpxTheme.RIM_BORDER, 1, 18, 0, 0))
+		button.add_theme_stylebox_override("hover", VpxTheme.outlined(Color(VpxTheme.SURFACE_2, 0.88), VpxTheme.BORDER_STRONG, 1, 18, 0, 0))
+		button.add_theme_stylebox_override("pressed", VpxTheme.outlined(Color(VpxTheme.SURFACE_3, 0.92), VpxTheme.BORDER_STRONG, 1, 18, 0, 0))
+		button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(Color(VpxTheme.SURFACE_3, 0.92), VpxTheme.BORDER_STRONG, 1, 18, 0, 0))
+		button.add_theme_stylebox_override("disabled", VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.30), VpxTheme.RIM_BORDER, 1, 18, 0, 0))
+		button.add_theme_stylebox_override("focus", VpxTheme.focus_ring(18, 2))
+		for state_name in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
+			button.add_theme_color_override("icon_" + state_name + "_color", VpxTheme.TEXT)
 	play_button = _button("play", "Play / pause · Space", func() -> void: desktop.player.toggle_pause())
+	play_button.add_theme_constant_override("icon_max_width", 22)
 	for button in [previous_button, play_button, next_button]:
 		button.z_index = 2
 		button.visible = false
 	for state_name in ["normal", "hover", "pressed"]:
 		play_button.add_theme_stylebox_override(state_name, VpxTheme.accent_flat(26, 0, 0, &"hover" if state_name == "hover" else &"accent"))
-	play_button.add_theme_stylebox_override("focus", VpxTheme.outlined(Color.TRANSPARENT, VpxTheme.TEXT, 2, 26, 0, 0))
+	play_button.add_theme_stylebox_override("focus", VpxTheme.focus_ring(26, 3))
 	play_button.add_theme_color_override("icon_focus_color", VpxTheme.ON_ACCENT)
 	play_button.add_theme_stylebox_override("disabled", VpxTheme.flat(Color(VpxTheme.ACCENT, 0.35), 26, 0, 0))
 	play_button.add_theme_color_override("icon_normal_color", VpxTheme.ON_ACCENT)
@@ -222,9 +241,7 @@ func _ready() -> void:
 	subtitle_button = _button("subtitles", "Subtitles · V", _toggle_subtitle_menu)
 	cover_button = _button("cover_mode", "Cover mode · Ctrl+Shift+C", _toggle_cover)
 	fade_button = _button("opacity", "Fade float when idle", _toggle_idle_fade)
-	fade_button.toggle_mode = true
-	fade_button.add_theme_color_override("icon_pressed_color", VpxTheme.ACCENT)
-	fade_button.add_theme_color_override("icon_hover_pressed_color", VpxTheme.ACCENT)
+	_style_toggle_button(fade_button)
 	more_button = _button("more", "Window actions", _toggle_window_menu)
 	visualizer_menu = _menu_panel()
 	var choices := VBoxContainer.new()
@@ -232,12 +249,7 @@ func _ready() -> void:
 	visualizer_menu.add_child(choices)
 	for index in VISUALIZER_NAMES.size():
 		var option := _button("check", VISUALIZER_NAMES[index], _select_visualizer.bind(index))
-		option.text = VISUALIZER_NAMES[index]
-		option.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		option.icon_alignment = HORIZONTAL_ALIGNMENT_LEFT
-		option.add_theme_font_size_override("font_size", 14)
-		option.add_theme_constant_override("h_separation", 10)
-		option.custom_minimum_size = Vector2(164, 36)
+		_style_menu_button(option, VISUALIZER_NAMES[index], 164)
 		option.reparent(choices)
 		visualizer_options.append(option)
 	subtitle_menu = _menu_panel()
@@ -254,18 +266,14 @@ func _ready() -> void:
 	actions.add_theme_constant_override("separation", 4)
 	window_menu.add_child(actions)
 	for button in [minimize_button, close_button]:
-		button.text = "Minimize" if button == minimize_button else "Quit VPX"
-		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		button.icon_alignment = HORIZONTAL_ALIGNMENT_LEFT
-		button.add_theme_font_size_override("font_size", 14)
-		button.add_theme_constant_override("h_separation", 10)
-		button.custom_minimum_size = Vector2(152, 36)
+		_style_menu_button(button, "Minimize" if button == minimize_button else "Quit VPX", 152)
 		button.reparent(actions)
 		button.pressed.connect(_close_menus)
 	hint = _label(10, VpxTheme.TEXT)
 	hint.text = "Hover or press Tab\nfor controls"
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint.add_theme_stylebox_override("normal", VpxTheme.flat(Color("101010dd"), 8, 8, 5))
+	hint.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	hint.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.SCRIM, 0.90), VpxTheme.BORDER_STRONG, 1, BUTTON_RADIUS, 10, 6))
 	hint.z_index = 3
 	appearance_layer = CanvasLayer.new()
 	appearance_layer.layer = 200
@@ -335,6 +343,70 @@ func _caption_fonts(base: Font) -> void:
 		label.add_theme_font_override("bold_italics_font", bold_italic)
 
 
+func _apply_tabular_numerals() -> void:
+	for label in [clock, duration, quality]:
+		if label == null:
+			continue
+		label.remove_theme_font_override("font")
+		VpxTheme.apply_tabular_numerals(label)
+
+
+func _style_toggle_button(button: Button) -> void:
+	button.toggle_mode = true
+	var active_box := VpxTheme.accent_flat(BUTTON_RADIUS, 0, 0, &"soft")
+	active_box.border_color = Color(VpxTheme.ACCENT, 0.35)
+	active_box.set_border_width_all(1)
+	button.add_theme_stylebox_override("pressed", active_box)
+	var active_hover := VpxTheme.accent_flat(BUTTON_RADIUS, 0, 0, &"soft")
+	active_hover.border_color = VpxTheme.ACCENT
+	active_hover.set_border_width_all(1)
+	button.add_theme_stylebox_override("hover_pressed", active_hover)
+	button.add_theme_color_override("icon_pressed_color", VpxTheme.ACCENT)
+	button.add_theme_color_override("icon_hover_pressed_color", VpxTheme.ACCENT_HOVER)
+
+
+func _style_menu_button(button: Button, text: String, min_width: float) -> void:
+	button.text = text
+	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	button.icon_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	button.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
+	button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	button.clip_text = true
+	button.add_theme_font_size_override("font_size", 14)
+	button.add_theme_constant_override("h_separation", 10)
+	button.add_theme_constant_override("icon_max_width", 16)
+	button.custom_minimum_size = Vector2(min_width, 36)
+	button.add_theme_stylebox_override("normal", VpxTheme.flat(VpxTheme.TRANSPARENT, BUTTON_RADIUS, 10, 6))
+	button.add_theme_stylebox_override("hover", VpxTheme.flat(VpxTheme.HOVER, BUTTON_RADIUS, 10, 6))
+	button.add_theme_stylebox_override("pressed", VpxTheme.flat(VpxTheme.SURFACE_3, BUTTON_RADIUS, 10, 6))
+	button.add_theme_stylebox_override("hover_pressed", VpxTheme.flat(VpxTheme.HOVER, BUTTON_RADIUS, 10, 6))
+	button.add_theme_stylebox_override("disabled", VpxTheme.flat(VpxTheme.TRANSPARENT, BUTTON_RADIUS, 10, 6))
+	button.add_theme_stylebox_override("focus", VpxTheme.outlined(VpxTheme.TRANSPARENT, VpxTheme.FOCUS, 2, BUTTON_RADIUS, 10, 6))
+	for role in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
+		button.add_theme_color_override(role, VpxTheme.TEXT)
+	for role in ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_hover_pressed_color", "icon_focus_color"]:
+		button.add_theme_color_override(role, VpxTheme.TEXT)
+
+
+func _set_menu_option_selected(button: Button, selected: bool) -> void:
+	var color := VpxTheme.ACCENT if selected else VpxTheme.TEXT
+	var hover_color := VpxTheme.ACCENT_HOVER if selected else VpxTheme.TEXT
+	button.add_theme_stylebox_override("normal", VpxTheme.accent_flat(BUTTON_RADIUS, 10, 6, &"soft") if selected else VpxTheme.flat(VpxTheme.TRANSPARENT, BUTTON_RADIUS, 10, 6))
+	button.add_theme_color_override("font_color", color)
+	button.add_theme_color_override("font_hover_color", hover_color)
+	button.add_theme_color_override("font_focus_color", hover_color)
+	button.add_theme_color_override("icon_normal_color", color)
+	button.add_theme_color_override("icon_hover_color", hover_color)
+	button.add_theme_color_override("icon_focus_color", hover_color)
+
+
+func _set_button_icon_tint(button: Button, active_state: bool, inactive_color: Color = VpxTheme.MUTED) -> void:
+	button.add_theme_color_override("icon_normal_color", VpxTheme.ACCENT if active_state else inactive_color)
+	button.add_theme_color_override("icon_hover_color", VpxTheme.ACCENT_HOVER if active_state else VpxTheme.TEXT)
+	button.add_theme_color_override("icon_pressed_color", VpxTheme.ACCENT if active_state else VpxTheme.TEXT)
+	button.add_theme_color_override("icon_hover_pressed_color", VpxTheme.ACCENT_HOVER if active_state else VpxTheme.TEXT)
+
+
 func _button(icon_name: String, hint: String, action: Callable) -> Button:
 	var button := Button.new()
 	button.icon = VpxTheme.icon(icon_name, 18)
@@ -345,11 +417,15 @@ func _button(icon_name: String, hint: String, action: Callable) -> Button:
 	button.add_theme_constant_override("h_separation", 0)
 	button.add_theme_constant_override("icon_max_width", 18)
 	button.focus_mode = Control.FOCUS_ALL
-	for state_name in ["normal", "hover", "pressed", "hover_pressed", "disabled"]:
-		button.add_theme_stylebox_override(state_name, VpxTheme.flat(Color(1, 1, 1, 0.09) if state_name != "normal" else Color.TRANSPARENT, 9, 0, 0))
-	button.add_theme_stylebox_override("focus", VpxTheme.outlined(Color.TRANSPARENT, VpxTheme.ACCENT, 2, 9, 0, 0))
-	for state_name in ["normal", "hover", "pressed", "hover_pressed"]:
+	button.add_theme_stylebox_override("normal", VpxTheme.flat(VpxTheme.TRANSPARENT, BUTTON_RADIUS, 0, 0))
+	button.add_theme_stylebox_override("hover", VpxTheme.flat(Color(VpxTheme.TEXT, 0.10), BUTTON_RADIUS, 0, 0))
+	button.add_theme_stylebox_override("pressed", VpxTheme.flat(Color(VpxTheme.TEXT, 0.16), BUTTON_RADIUS, 0, 0))
+	button.add_theme_stylebox_override("hover_pressed", VpxTheme.flat(Color(VpxTheme.TEXT, 0.16), BUTTON_RADIUS, 0, 0))
+	button.add_theme_stylebox_override("disabled", VpxTheme.flat(VpxTheme.TRANSPARENT, BUTTON_RADIUS, 0, 0))
+	button.add_theme_stylebox_override("focus", VpxTheme.outlined(VpxTheme.TRANSPARENT, VpxTheme.FOCUS, 2, BUTTON_RADIUS, 0, 0))
+	for state_name in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
 		button.add_theme_color_override("icon_" + state_name + "_color", VpxTheme.MUTED if state_name == "normal" else VpxTheme.TEXT)
+	button.add_theme_color_override("icon_disabled_color", VpxTheme.FAINT)
 	Tooltips.set_text(button, hint)
 	button.pressed.connect(action)
 	add_child(button)
@@ -359,14 +435,13 @@ func _button(icon_name: String, hint: String, action: Callable) -> Button:
 func _slider(hint: String) -> HSlider:
 	var slider := HSlider.new()
 	slider.focus_mode = Control.FOCUS_ALL
-	slider.add_theme_stylebox_override("focus", VpxTheme.outlined(Color.TRANSPARENT, VpxTheme.ACCENT, 2, 4, 0, 0))
+	slider.add_theme_stylebox_override("focus", VpxTheme.outlined(VpxTheme.TRANSPARENT, VpxTheme.FOCUS, 2, 6, 0, 0))
 	slider.scrollable = false
-	slider.add_theme_stylebox_override("slider", VpxTheme.flat(Color("454545"), 2, 0, 2))
-	var fill := VpxTheme.accent_flat(2, 0, 0)
-	fill.content_margin_top = 2
-	fill.content_margin_bottom = 2
+	slider.add_theme_stylebox_override("slider", VpxTheme.flat(VpxTheme.TRACK, 2, 0, 2))
+	var fill := VpxTheme.accent_flat(2, 0, 2)
+	var fill_hover := VpxTheme.accent_flat(2, 0, 2, &"hover")
 	slider.add_theme_stylebox_override("grabber_area", fill)
-	slider.add_theme_stylebox_override("grabber_area_highlight", fill)
+	slider.add_theme_stylebox_override("grabber_area_highlight", fill_hover)
 	slider.add_theme_icon_override("grabber", VpxTheme.circle(VpxTheme.TEXT, 8))
 	slider.add_theme_icon_override("grabber_highlight", VpxTheme.circle(VpxTheme.ACCENT, 12))
 	slider.add_theme_icon_override("grabber_disabled", VpxTheme.circle(VpxTheme.FAINT, 6))
@@ -414,9 +489,12 @@ func enter() -> void:
 		font.oversampling = ui_factor
 		theme.default_font = font
 		_caption_fonts(font)
+		_apply_tabular_numerals()
 	for child in get_children():
 		if child is Button and child.has_meta("mini_icon"):
 			child.icon = VpxTheme.icon(str(child.get_meta("mini_icon")), ceili(18 * ui_factor))
+	for button in [minimize_button, close_button]:
+		button.icon = VpxTheme.icon(str(button.get_meta("mini_icon")), ceili(16 * ui_factor))
 	fallback.texture = VpxTheme.icon("audio", ceili(36 * ui_factor))
 	if not await desktop.main.window_session.enter_mini(ui_factor, _desired_size()):
 		busy = false
@@ -605,17 +683,17 @@ func _refresh() -> void:
 	spectrum.levels = visualizer.spectrum.levels
 	spectrum.wave = visualizer.spectrum.wave
 	spectrum_button.icon = VpxTheme.icon("audio_off" if visualizer_mode == 0 else "audio", ceili(18 * ui_factor))
-	spectrum_button.modulate = VpxTheme.MUTED if visualizer_mode == 0 else VpxTheme.ACCENT
+	_set_button_icon_tint(spectrum_button, visualizer_mode != 0, VpxTheme.MUTED)
 	Tooltips.set_text(spectrum_button, "Visualizer: %s · choose mode" % VISUALIZER_NAMES[visualizer_mode])
 	for index in visualizer_options.size():
 		visualizer_options[index].icon = VpxTheme.icon("check" if index == visualizer_mode else "radio_unchecked", ceili(16 * ui_factor))
-		visualizer_options[index].modulate = VpxTheme.ACCENT if index == visualizer_mode else VpxTheme.TEXT
+		_set_menu_option_selected(visualizer_options[index], index == visualizer_mode)
 	if spectrum.visible:
 		spectrum.queue_redraw()
 	get_viewport().disable_3d = saved_disable_3d or not picture
 	var tracks: Node = player.tracks
 	subtitle_button.disabled = tracks.subtitle_tracks.is_empty()
-	subtitle_button.modulate = VpxTheme.ACCENT if tracks.subtitle_choice >= 0 else VpxTheme.TEXT
+	_set_button_icon_tint(subtitle_button, tracks.subtitle_choice >= 0, VpxTheme.MUTED)
 	Tooltips.set_text(subtitle_button, "Subtitles: %s · V" % tracks.subtitle_label(tracks.subtitle_choice) if not tracks.subtitle_tracks.is_empty() else "No subtitles")
 	get_window().transparent_bg = true
 	_layout()
@@ -748,42 +826,54 @@ func _layout() -> void:
 	var visualizer_top := metadata.position.y + metadata.size.y + 12.0
 	_place(spectrum, metadata_left, visualizer_top, width - metadata_left - 20, maxf(20, lerpf(236.0, height - 56, content_expansion) - visualizer_top))
 	_place(progress, 86, height - 38, width - 172, 18)
-	_place(clock, 20, height - 38, 62, 18)
-	_place(duration, width - 82, height - 38, 62, 18)
+	_place(clock, 20, height - 38, 58, 18)
+	_place(duration, width - 78, height - 38, 58, 18)
 	var area := Rect2(Vector2.ZERO, size) if cover_mode else artwork.get_rect() if not picture else Rect2(0, 0, width, height - FOOTER)
 	transport_overlay.position = area.position
 	transport_overlay.size = area.size
+	artwork_material.set_shader_parameter("corner_radius", 0.0 if cover_mode else float(ART_RADIUS))
+	if cover_mode:
+		transport_overlay_style.set_corner_radius_all(0)
+	elif picture:
+		transport_overlay_style.corner_radius_top_left = WINDOW_RADIUS
+		transport_overlay_style.corner_radius_top_right = WINDOW_RADIUS
+		transport_overlay_style.corner_radius_bottom_left = 0
+		transport_overlay_style.corner_radius_bottom_right = 0
+	else:
+		transport_overlay_style.set_corner_radius_all(ART_RADIUS)
 	var transport_center := area.get_center()
-	_place(previous_button, transport_center.x - 88, transport_center.y - 18, 36, 36)
+	_place(previous_button, transport_center.x - 76, transport_center.y - 18, 36, 36)
 	_place(play_button, transport_center.x - 26, transport_center.y - 26, 52, 52)
-	_place(next_button, transport_center.x + 52, transport_center.y - 18, 36, 36)
+	_place(next_button, transport_center.x + 40, transport_center.y - 18, 36, 36)
+	var mode_pill_x := width - 284.0
+	var behavior_pill_x := width - 192.0
 	_place(mute_button, 20, center - 16, 32, 32)
-	_place(volume, 60, center - 9, 128, 18)
-	_place(spectrum_button, 220, center - 16, 32, 32)
-	_place(subtitle_button, 220, center - 16, 32, 32)
-	_place(cover_button, 260, center - 16, 32, 32)
-	_place(fade_button, width - 212, center - 16, 32, 32)
-	_place(pin_button, width - 172, center - 16, 32, 32)
-	_place(restore_button, width - 112, center - 16, 32, 32)
+	_place(volume, 58, center - 9, clampf(mode_pill_x - 86.0, 96.0, 176.0), 18)
+	_place(spectrum_button, mode_pill_x + PILL_PAD, center - 16, 32, 32)
+	_place(subtitle_button, mode_pill_x + PILL_PAD, center - 16, 32, 32)
+	_place(cover_button, mode_pill_x + PILL_PAD + 36.0, center - 16, 32, 32)
+	_place(fade_button, behavior_pill_x + PILL_PAD, center - 16, 32, 32)
+	_place(pin_button, behavior_pill_x + PILL_PAD + 36.0, center - 16, 32, 32)
+	_place(restore_button, width - 88, center - 16, 32, 32)
 	_place(more_button, width - 52, center - 16, 32, 32)
 	visualizer_menu.size = visualizer_menu.get_combined_minimum_size()
-	visualizer_menu.position = Vector2(212, center - 24 - visualizer_menu.size.y)
+	visualizer_menu.position = Vector2(clampf(mode_pill_x, 12, width - 12 - visualizer_menu.size.x), center - 26 - visualizer_menu.size.y)
 	subtitle_scroll.custom_minimum_size.y = minf(subtitle_choices.get_combined_minimum_size().y, maxf(36, center - 52))
 	subtitle_menu.size = subtitle_menu.get_combined_minimum_size()
 	if subtitle_reveal != null and subtitle_menu.visible and subtitle_scroll.get_v_scroll_bar().max_value >= subtitle_reveal.get_rect().end.y:
 		subtitle_scroll.ensure_control_visible(subtitle_reveal)
 		subtitle_reveal = null
-	subtitle_menu.position = Vector2(clampf(212, 20, width - 20 - subtitle_menu.size.x), center - 24 - subtitle_menu.size.y)
+	subtitle_menu.position = Vector2(clampf(mode_pill_x, 12, width - 12 - subtitle_menu.size.x), center - 26 - subtitle_menu.size.y)
 	window_menu.size = window_menu.get_combined_minimum_size()
-	window_menu.position = Vector2(width - 20 - window_menu.size.x, center - 24 - window_menu.size.y)
-	_place(hint, 30, art_size - 42, art_size - 20, 40)
+	window_menu.position = Vector2(more_button.position.x + more_button.size.x - window_menu.size.x, center - 26 - window_menu.size.y)
+	_place(hint, 30, art_size - 30, art_size - 20, 40)
 	if cover_mode:
 		_place(artwork, 0, 0, width, height)
 		_place(fallback, (width - 80) * 0.5, (height - 80) * 0.5, 80, 80)
 		_place(mute_button, 12, height - 44, 32, 32)
-		_place(volume, 52, height - 37, width - 108, 18)
+		_place(volume, 52, height - 37, width - 104, 18)
 		_place(cover_button, width - 44, height - 44, 32, 32)
-		_place(hint, 28, height - 56, width - 56, 40)
+		_place(hint, 16, height - 56, width - 32, 40)
 	details.max_lines_visible = 1 if cover_mode else 2
 	if details.get_theme_font_size("font_size") != (11 if cover_mode else 14):
 		details.add_theme_font_size_override("font_size", 11 if cover_mode else 14)
@@ -951,7 +1041,7 @@ func _update_appearance(delta: float) -> void:
 		current_opacity = target
 	appearance_rect.size = get_viewport().get_visible_rect().size
 	appearance_material.set_shader_parameter("bounds", appearance_rect.size)
-	appearance_material.set_shader_parameter("corner_radius", 12 * ui_factor)
+	appearance_material.set_shader_parameter("corner_radius", WINDOW_RADIUS * ui_factor)
 	appearance_material.set_shader_parameter("opacity", current_opacity)
 	fade_button.set_pressed_no_signal(idle_fade)
 	Tooltips.set_text(fade_button, "Idle fade on · 40% opacity away, full opacity on hover" if idle_fade else "Enable 40% idle opacity")
@@ -1003,10 +1093,10 @@ func _draw() -> void:
 		return
 	if not picture:
 		if cover_mode:
-			draw_rect(Rect2(Vector2.ZERO, size), Color("1b1b1b"))
+			draw_rect(Rect2(Vector2.ZERO, size), VpxTheme.SURFACE_1)
 		else:
 			draw_texture_rect(gradient, Rect2(Vector2.ZERO, size), false)
-			draw_style_box(VpxTheme.flat(Color("ffffff08"), 18, 0, 0), artwork.get_rect())
+			draw_style_box(VpxTheme.outlined(VpxTheme.SURFACE_2, VpxTheme.RIM_BORDER, 1, VpxTheme.concentric(ART_RADIUS, 1), 0, 0), artwork.get_rect().grow(1))
 	else:
 		var frame := _picture_frame()
 		for bar in [Rect2(0, 0, size.x, frame.position.y), Rect2(0, frame.end.y, size.x, size.y - frame.end.y), Rect2(0, frame.position.y, frame.position.x, frame.size.y), Rect2(frame.end.x, frame.position.y, size.x - frame.end.x, frame.size.y)]:
@@ -1014,14 +1104,17 @@ func _draw() -> void:
 				draw_rect(bar.grow(0.5), Color.BLACK)
 	if picture and not cover_mode and toolbar_alpha > 0.01:
 		var top := size.y - FOOTER - 40.0
-		var clear := Color(0, 0, 0, 0)
-		var shade := Color(0, 0, 0, 0.82 * toolbar_alpha)
+		var clear := Color(VpxTheme.SCRIM, 0.0)
+		var shade := Color(VpxTheme.SCRIM, 0.82 * toolbar_alpha)
 		draw_polygon(PackedVector2Array([Vector2(0, top), Vector2(size.x, top), Vector2(size.x, size.y), Vector2(0, size.y)]), PackedColorArray([clear, clear, shade, shade]))
 	if not cover_mode and toolbar_alpha > 0.01:
-		for area in [Rect2(212, size.y - 96, 88, 40), Rect2(size.x - 220, size.y - 96, 88, 40)]:
-			draw_style_box(VpxTheme.flat(Color(1, 1, 1, 0.035 * toolbar_alpha), 10, 0, 0), area)
-		draw_line(Vector2(size.x - 124, size.y - 90), Vector2(size.x - 124, size.y - 62), Color(VpxTheme.TEXT, 0.12 * toolbar_alpha), 1)
-	draw_style_box(VpxTheme.outlined(Color.TRANSPARENT, Color("ffffff12"), 1, 12, 0, 0), Rect2(Vector2.ZERO, size))
+		var pill_radius := VpxTheme.concentric(BUTTON_RADIUS, PILL_PAD)
+		var pill_border := Color(VpxTheme.RIM_BORDER.r, VpxTheme.RIM_BORDER.g, VpxTheme.RIM_BORDER.b, VpxTheme.RIM_BORDER.a * toolbar_alpha)
+		var pill_box := VpxTheme.outlined(Color(VpxTheme.SURFACE_2, 0.72 * toolbar_alpha), pill_border, 1, pill_radius, 0, 0)
+		for area in [Rect2(size.x - 284, size.y - 96, 76, 40), Rect2(size.x - 192, size.y - 96, 76, 40)]:
+			draw_style_box(pill_box, area)
+		draw_line(Vector2(size.x - 102, size.y - 90), Vector2(size.x - 102, size.y - 62), Color(VpxTheme.TEXT, 0.14 * toolbar_alpha), 1)
+	draw_style_box(VpxTheme.outlined(VpxTheme.TRANSPARENT, VpxTheme.RIM_BORDER, 1, WINDOW_RADIUS, 0, 0), Rect2(Vector2.ZERO, size))
 
 
 func _drag(event: InputEvent) -> void:
@@ -1142,7 +1235,10 @@ func _menu_panel() -> PanelContainer:
 	panel.z_index = 5
 	panel.visible = false
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP
-	panel.add_theme_stylebox_override("panel", VpxTheme.outlined(Color("282828"), Color("484848"), 1, 12, 8, 8))
+	var style := VpxTheme.outlined(VpxTheme.SURFACE_2, VpxTheme.BORDER_STRONG, 1, VpxTheme.concentric(BUTTON_RADIUS, MENU_PAD), MENU_PAD, MENU_PAD)
+	style.shadow_color = VpxTheme.SHADOW
+	style.shadow_size = 12
+	panel.add_theme_stylebox_override("panel", style)
 	add_child(panel)
 	return panel
 
@@ -1178,15 +1274,8 @@ func _toggle_subtitle_menu() -> void:
 			label += " · " + (str(track["path"]).get_file() if track["kind"] == "external" else "Stream %d" % track["index"])
 		var option := _button("check" if choice == tracks.subtitle_choice else "radio_unchecked", label, _select_subtitle.bind(choice))
 		option.icon = VpxTheme.icon(str(option.get_meta("mini_icon")), ceili(16 * ui_factor))
-		option.text = label
-		option.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		option.icon_alignment = HORIZONTAL_ALIGNMENT_LEFT
-		option.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-		option.clip_text = true
-		option.add_theme_font_size_override("font_size", 14)
-		option.add_theme_constant_override("h_separation", 10)
-		option.custom_minimum_size = Vector2(minf(size.x - 72, 280), 36)
-		option.modulate = VpxTheme.ACCENT if choice == tracks.subtitle_choice else VpxTheme.TEXT
+		_style_menu_button(option, label, minf(size.x - 72, 280))
+		_set_menu_option_selected(option, choice == tracks.subtitle_choice)
 		option.reparent(subtitle_choices)
 		subtitle_options.append(option)
 	subtitle_menu.visible = true

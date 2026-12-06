@@ -1,6 +1,6 @@
 extends Node3D
 
-const MENU_DISTANCE := 1.5
+const MENU_DISTANCE := 1.85
 const IMAGE_LOADING_STATUS := "Loading image…"
 const DESKTOP_VIEW := preload("res://scripts/desktop_view.gd")
 const MediaCard := preload("res://scripts/media_card.gd")
@@ -62,6 +62,7 @@ const FORMAT_ACTION_NAMES := {
 const OneEuroFilter := preload("res://scripts/one_euro.gd")
 const SubtitleView := preload("res://scripts/subtitle_view.gd")
 const CinemaRoom := preload("res://scripts/cinema_room.gd")
+const PanoramaScene := preload("res://scripts/panorama_scene.gd")
 const VideoLayer := preload("res://scripts/video_layer.gd")
 const DESKTOP_SEEK_STEP := 10.0
 const DESKTOP_SEEK_STEP_LARGE := 60.0
@@ -156,12 +157,14 @@ var held_step_key := KEY_NONE
 var held_step_direction := 0
 var held_step_timer := 0.0
 var window_session: Node
+var synced_profile := -1
 
 
 func _ready() -> void:
 	if not _init_xr():
 		process_mode = Node.PROCESS_MODE_DISABLED
 		return
+	_sync_ui_profile()
 	if desktop_mode:
 		window_session = preload("res://scripts/window_session.gd").new()
 		add_child(window_session)
@@ -177,6 +180,12 @@ func _ready() -> void:
 	room.player = player
 	room.anchor = screen_anchor
 	add_child(room)
+	var panorama_scene := PanoramaScene.new()
+	panorama_scene.screen = screen
+	panorama_scene.anchor = screen_anchor
+	panorama_scene.view_origin = camera
+	add_child(panorama_scene)
+	ui.bind_panorama_scene(panorama_scene)
 	video_layer = VideoLayer.new()
 	video_layer.player = player
 	video_layer.screen = screen
@@ -220,6 +229,7 @@ func _ready() -> void:
 	add_child(resonance_field)
 	resonance_field.activity_changed.connect(_apply_settings)
 	room.resonance = resonance_field
+	panorama_scene.resonance = resonance_field
 	var visualizer := preload("res://scripts/music_visualizer.gd").new()
 	visualizer.field = resonance_field
 	visualizer.player = player
@@ -326,7 +336,19 @@ func _exit_tree() -> void:
 		WorkerThreadPool.wait_for_task_completion(hmd_probe_task)
 
 
+func _sync_ui_profile(force := false) -> void:
+	var is_vr := not desktop_mode
+	var state := 1 if is_vr else 0
+	if not force and synced_profile == state:
+		return
+	synced_profile = state
+	VpxTheme.set_profile(is_vr, self)
+	if ui != null and ui.has_method("refresh_adaptive_layout"):
+		ui.call("refresh_adaptive_layout")
+
+
 func _create_mode_controls() -> void:
+	_sync_ui_profile(true)
 	ui.set_display_mode(desktop_mode)
 	ui.get_node("%ModeButton").pressed.connect(func() -> void: _switch_mode.call_deferred())
 	if desktop_mode:
@@ -1074,9 +1096,13 @@ func _on_trigger_held(held: bool, controller: XRController3D) -> void:
 		trigger_help_controller = controller
 	elif trigger_help_controller == controller:
 		if seek_bar != null and seek_bar.active and seek_bar.ready_to_seek():
-			var hit := seek_bar.hit_from_ray(controller.global_position, controller.aim_direction())
-			if hit.get("ok", false):
-				player.seek_to(float(hit.fraction) * player.get_stream_length())
+			var target_time: float = seek_bar.seek_time()
+			if target_time >= 0.0:
+				player.seek_to(target_time)
+			else:
+				var hit := seek_bar.hit_from_ray(controller.global_position, controller.aim_direction())
+				if hit.get("ok", false):
+					player.seek_to(float(hit.fraction) * player.get_stream_length())
 		trigger_help_controller = null
 	_refresh_help()
 
@@ -1135,6 +1161,12 @@ func _preferred_refresh_rate(video_fps: float) -> float:
 
 
 func _apply_settings() -> void:
+	_sync_ui_profile()
+	if not desktop_mode:
+		if ui_viewport.size_2d_override != Vector2i(1554, 960):
+			ui_viewport.size_2d_override = Vector2i(1554, 960)
+		if ui_viewport.size != Vector2i(3108, 1920):
+			ui_viewport.size = Vector2i(3108, 1920)
 	panel.scale = Vector3.ONE * (1.0 if desktop_mode else Settings.ui_size)
 	if Settings.lock_horizon and not is_zero_approx(Settings.angle_roll) and grab_controller == null:
 		Settings.angle_roll = 0.0
@@ -1158,7 +1190,7 @@ func _apply_settings() -> void:
 			env.background_mode = Environment.BG_COLOR
 			env.background_color = Color(0, 0, 0, 0)
 			_set_blend_mode(XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND)
-		Settings.Background.BLACK, Settings.Background.CINEMA:
+		Settings.Background.BLACK, Settings.Background.CINEMA, Settings.Background.PANORAMA:
 			_set_blend_mode(XRInterface.XR_ENV_BLEND_MODE_OPAQUE)
 			env.background_mode = Environment.BG_COLOR
 			env.background_color = Color.BLACK
@@ -1763,7 +1795,11 @@ func _handle_key(event: InputEventKey) -> bool:
 				_show_status("Muted" if Settings.muted else "Unmuted")
 		KEY_R:
 			if not event.echo:
-				recenter()
+				if (event.shift_pressed or event.alt_pressed) and Settings.projection == Settings.ProjectionMode.FLAT and not player.current_path.is_empty() and not player._audio_only_playing():
+					Settings.rotate_flat(-90.0 if event.alt_pressed else 90.0)
+					_show_status("Rotate %d°" % int(round(Settings.flat_rotation)))
+				else:
+					recenter()
 		KEY_F:
 			if event.echo:
 				return true

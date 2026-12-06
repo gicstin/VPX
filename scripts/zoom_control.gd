@@ -1,30 +1,37 @@
 extends Stepper
 
-var slider: HSlider
 var pending := false
 var settle := 0.0
 var dragging := false
 
 
-func _build() -> void:
-	super._build()
-	slider = HSlider.new()
-	slider.min_value = _slider_value(min_value)
-	slider.max_value = _slider_value(max_value)
-	slider.step = 0.0
-	slider.custom_minimum_size = Vector2(140, ROW_HEIGHT)
-	slider.size_flags_horizontal = SIZE_EXPAND_FILL
-	slider.value = _slider_value(float(read()))
-	slider.value_changed.connect(func(next: float) -> void:
+func _has_slider() -> bool:
+	return not compact
+
+
+func _build_slider() -> HSlider:
+	var bar := HSlider.new()
+	bar.min_value = _slider_value(min_value)
+	bar.max_value = _slider_value(max_value)
+	bar.step = 0.0
+	bar.custom_minimum_size = Vector2(140, _hit_size())
+	bar.size_flags_horizontal = SIZE_EXPAND_FILL
+	bar.size_flags_vertical = SIZE_SHRINK_CENTER
+	bar.value = _slider_value(float(read()))
+	bar.value_changed.connect(func(next: float) -> void:
 		pending = true
 		settle = 0.0
 		_preview(exp(next) if setting == &"picture_zoom" else next))
-	slider.drag_started.connect(func() -> void: dragging = true)
-	slider.drag_ended.connect(func(_changed: bool) -> void:
+	bar.drag_started.connect(func() -> void: dragging = true)
+	bar.drag_ended.connect(func(_changed: bool) -> void:
 		dragging = false
 		_commit())
-	slider.focus_exited.connect(_commit)
-	add_child(slider)
+	bar.focus_exited.connect(_commit)
+	return bar
+
+
+func _build() -> void:
+	super._build()
 	Settings.zoom_changed.connect(func(_snap: bool) -> void: _pull())
 	Settings.screen_size_changed.connect(_pull)
 	set_process(true)
@@ -67,8 +74,11 @@ func _release() -> void:
 
 func _pull() -> void:
 	show_value(float(read()))
+
+
+func _sync_slider() -> void:
 	if slider != null:
-		slider.set_value_no_signal(_slider_value(float(read())))
+		slider.set_value_no_signal(_slider_value(value))
 
 
 func _slider_value(next: float) -> float:

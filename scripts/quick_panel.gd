@@ -9,13 +9,21 @@ signal reset_position_requested
 signal level_requested
 
 const PANEL_SIZE := Vector2(1120, 640)
+const PANEL_SIZE_DESKTOP := Vector2(960, 580)
 const BOTTOM_MARGIN := 18.0
 const TAB_HEIGHT := 52
 const TRACK_HEIGHT := 56
+const SCROLL_RESERVE := 32.0
+const SCROLL_THIN := 8.0
+const SCROLL_WIDE := 26.0
+const SCROLL_INSET := 3.0
+const SCROLL_NEAR := 160.0
+const SCROLL_EASE := 20.0
+const SCROLL_STYLES := ["scroll", "grabber", "grabber_highlight", "grabber_pressed"]
 const BACKGROUND_ALPHA := VpxTheme.OVERLAY_ALPHA
-const TABS := [["Screen", "screen"], ["Picture", "picture"], ["Format", "format"], ["Audio", "audio"], ["Subtitles", "subtitles"], ["Marks", "bookmark"]]
+const TABS := [["Screen", "display"], ["Picture", "color"], ["Format", "projection"], ["Audio", "audio"], ["Subtitles", "subtitles"], ["Marks", "bookmark"]]
 const PICTURE_SETTINGS := ["brightness", "hdr_exposure", "gamma", "saturation", "sharpness_level"]
-const SCREEN_SETTINGS := ["screen_size", "screen_curve", "edge_fade"]
+const SCREEN_SETTINGS := ["screen_size", "screen_curve", "edge_fade", "flat_rotation", "flat_flip_h", "flat_flip_v"]
 const Rows := preload("res://scripts/rows.gd")
 const Languages := preload("res://scripts/languages.gd")
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
@@ -24,8 +32,13 @@ const MediaTracks := preload("res://scripts/media_tracks.gd")
 var player: VPXPlayer
 var tab_group := ButtonGroup.new()
 var tab_buttons: Array[Button] = []
+var header_buttons: Array[Button] = []
+var action_buttons: Array[Button] = []
 var pages: Array[Control] = []
 var scroll: ScrollContainer
+var scroll_width := -1.0
+var pointer_position := Vector2(-1, -1)
+var pointer_held := false
 var audio_list: VBoxContainer
 var subtitle_list: VBoxContainer
 var subtitle_import_status: Label
@@ -42,10 +55,14 @@ var loop_button: Button
 var loop_clear: Button
 var bookmark_editor: VBoxContainer
 var bookmark_name_field: LineEdit
+var bookmark_suggest_row: HFlowContainer
 var bookmark_presets: OptionButton
+var bookmark_suggestions := PackedStringArray()
 var bookmark_edit_time := -1.0
 var bookmark_edit_path := ""
 var bookmark_list: VBoxContainer
+var watch_marker_box: VBoxContainer
+var watch_marker_row: HFlowContainer
 var chapter_list: VBoxContainer
 var shown_chapter := -2
 var picker: SubtitleFilePicker
@@ -53,19 +70,38 @@ var spirit_level: SpiritLevel
 var level_button: Button
 
 
-func _ready() -> void:
-	add_theme_stylebox_override("panel", VpxTheme.flat(Color(VpxTheme.SURFACE, BACKGROUND_ALPHA), 26, 22, 16))
-	custom_minimum_size = PANEL_SIZE
+func _panel_style() -> StyleBoxFlat:
+	var pad := VpxTheme.island_padding()
+	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, BACKGROUND_ALPHA), VpxTheme.RIM_BORDER, 1, VpxTheme.radius_section(), pad, pad)
+	box.shadow_color = VpxTheme.SHADOW
+	box.shadow_size = 14
+	return box
+
+
+func _apply_panel_bounds() -> void:
+	var target := PANEL_SIZE if VpxTheme.is_vr() else PANEL_SIZE_DESKTOP
+	var vp := get_viewport()
+	if vp != null:
+		var vp_size := Vector2(vp.get_visible_rect().size)
+		if vp_size.x > 0.0 and vp_size.y > 0.0:
+			target.x = minf(target.x, maxf(vp_size.x - 40.0, 480.0))
+			target.y = minf(target.y, maxf(vp_size.y - 40.0, 360.0))
+	custom_minimum_size = target
 	anchor_left = 0.5
 	anchor_right = 0.5
 	anchor_top = 1.0
 	anchor_bottom = 1.0
-	offset_left = -PANEL_SIZE.x * 0.5
-	offset_right = PANEL_SIZE.x * 0.5
-	offset_top = -PANEL_SIZE.y - BOTTOM_MARGIN
+	offset_left = -target.x * 0.5
+	offset_right = target.x * 0.5
+	offset_top = -target.y - BOTTOM_MARGIN
 	offset_bottom = -BOTTOM_MARGIN
+
+
+func _ready() -> void:
+	add_theme_stylebox_override("panel", _panel_style())
+	_apply_panel_bounds()
 	var layout := VBoxContainer.new()
-	layout.add_theme_constant_override("separation", 12)
+	layout.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	add_child(layout)
 	layout.add_child(_build_header())
 	scroll = ScrollContainer.new()
@@ -74,15 +110,16 @@ func _ready() -> void:
 	layout.add_child(scroll)
 	var stack := MarginContainer.new()
 	stack.size_flags_horizontal = SIZE_EXPAND_FILL
-	stack.add_theme_constant_override("margin_right", 14 + VpxTheme.FOCUS_ROOM)
+	stack.add_theme_constant_override("margin_right", int(SCROLL_RESERVE) + VpxTheme.FOCUS_ROOM)
 	for side in ["left", "top", "bottom"]:
 		stack.add_theme_constant_override("margin_" + side, VpxTheme.FOCUS_ROOM)
 	scroll.add_child(stack)
 	VpxTheme.bleed_scroll(scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
-	VpxTheme.scroll_fade(scroll, 16.0, Color(VpxTheme.SURFACE, BACKGROUND_ALPHA))
+	VpxTheme.scroll_fade(scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_1, BACKGROUND_ALPHA))
+	_setup_scroll_bar()
 	for builder in [_build_screen, _build_picture, _build_format, _build_audio, _build_subtitles, _build_marks]:
 		var page := VBoxContainer.new()
-		page.add_theme_constant_override("separation", 10)
+		page.add_theme_constant_override("separation", VpxTheme.gap_group())
 		stack.add_child(page)
 		builder.call(page)
 		pages.append(page)
@@ -95,6 +132,63 @@ func _ready() -> void:
 	_rebuild_marks()
 	_sync()
 	show_tab(0)
+
+
+func _setup_scroll_bar() -> void:
+	var bar := scroll.get_v_scroll_bar()
+	bar.custom_minimum_size.x = SCROLL_RESERVE
+	for style in SCROLL_STYLES:
+		var box: StyleBoxFlat = bar.get_theme_stylebox(style).duplicate()
+		box.content_margin_left = 0
+		box.content_margin_right = 0
+		bar.add_theme_stylebox_override(style, box)
+	scroll_width = -1.0
+	_style_scroll_bar(SCROLL_THIN)
+
+
+func _style_scroll_bar(width: float) -> void:
+	if is_equal_approx(scroll_width, width):
+		return
+	scroll_width = width
+	var bar := scroll.get_v_scroll_bar()
+	for style in SCROLL_STYLES:
+		var box := bar.get_theme_stylebox(style) as StyleBoxFlat
+		if box == null:
+			continue
+		box.expand_margin_left = -(SCROLL_RESERVE - SCROLL_INSET - width)
+		box.expand_margin_right = -SCROLL_INSET
+		box.set_corner_radius_all(int(width * 0.5))
+
+
+func _input(event: InputEvent) -> void:
+	if not is_visible_in_tree():
+		return
+	if event is InputEventMouse:
+		pointer_position = event.position
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		pointer_held = event.pressed
+
+
+func refresh_profile() -> void:
+	add_theme_stylebox_override("panel", _panel_style())
+	_apply_panel_bounds()
+	var hit := VpxTheme.min_hit()
+	var row_h := VpxTheme.row_height()
+	for button in tab_buttons:
+		button.custom_minimum_size.y = hit
+	for button in header_buttons:
+		button.custom_minimum_size = Vector2(hit, hit)
+	for button in preset_buttons:
+		button.custom_minimum_size.y = hit
+	for button in action_buttons:
+		if is_instance_valid(button):
+			button.custom_minimum_size.y = hit
+	for page in pages:
+		page.add_theme_constant_override("separation", VpxTheme.gap_group())
+	if bookmark_name_field != null:
+		bookmark_name_field.custom_minimum_size.y = row_h
+	if bookmark_presets != null:
+		bookmark_presets.custom_minimum_size.y = row_h
 
 
 func _build_header() -> Control:
@@ -115,7 +209,7 @@ func _build_header() -> Control:
 		button.toggle_mode = true
 		button.button_group = tab_group
 		button.focus_mode = FOCUS_NONE
-		button.custom_minimum_size.y = TAB_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.toggled.connect(func(on: bool) -> void:
 			if on:
 				show_tab(i))
@@ -127,13 +221,16 @@ func _build_header() -> Control:
 	var menu := _header_button("Menu", "library")
 	menu.pressed.connect(menu_requested.emit)
 	header.add_child(menu)
+	header_buttons.append(menu)
 	var settings_button := _header_button("Settings", "system")
 	settings_button.name = "SettingsButton"
 	settings_button.pressed.connect(settings_requested.emit)
 	header.add_child(settings_button)
+	header_buttons.append(settings_button)
 	var close := _header_button("", "close")
 	close.pressed.connect(close_requested.emit)
 	header.add_child(close)
+	header_buttons.append(close)
 	return header
 
 
@@ -146,7 +243,8 @@ func _header_button(text: String, icon_name: String) -> Button:
 		Tooltips.set_text(button, tip)
 	button.theme_type_variation = &"Chip"
 	button.focus_mode = FOCUS_NONE
-	button.custom_minimum_size = Vector2(TAB_HEIGHT, TAB_HEIGHT)
+	var hit := VpxTheme.min_hit()
+	button.custom_minimum_size = Vector2(hit, hit)
 	return button
 
 
@@ -179,7 +277,27 @@ func _build_screen(page: VBoxContainer) -> void:
 	var rows := Rows.section(page, "Flat screen")
 	flat_rows.append(Rows.stepper(rows, "Size", &"screen_size", 20.0, 140.0, 5.0, {"suffix": "°"}))
 	flat_rows.append(Rows.stepper(rows, "Curve", &"screen_curve", 0.0, 1.0, 0.05, {"fast_step": 0.25, "scale": 100.0, "suffix": "%"}))
-	screen_hint = Rows.hint(rows, "Size and curve apply to flat videos. This video is immersive.")
+	flat_rows.append(Rows.stepper(rows, "Rotate / spin", &"flat_rotation", -180.0, 180.0, 1.0, {"fast_step": 15.0, "suffix": "°", "resettable": true}))
+	var rot_row := HBoxContainer.new()
+	rot_row.add_theme_constant_override("separation", 8)
+	for spec in [["-90°", -90.0], ["+90°", 90.0], ["180°", 180.0], ["0°", 0.0]]:
+		var btn := Button.new()
+		btn.text = str(spec[0])
+		btn.focus_mode = FOCUS_NONE
+		btn.size_flags_horizontal = SIZE_EXPAND_FILL
+		btn.custom_minimum_size.y = VpxTheme.min_hit()
+		var delta_deg: float = float(spec[1])
+		btn.pressed.connect(func() -> void:
+			if delta_deg == 0.0:
+				Settings.apply("flat_rotation", 0.0)
+			else:
+				Settings.rotate_flat(delta_deg))
+		rot_row.add_child(btn)
+	rows.add_child(rot_row)
+	flat_rows.append(rot_row)
+	flat_rows.append(Rows.toggle(rows, "Mirror horizontally", &"flat_flip_h"))
+	flat_rows.append(Rows.toggle(rows, "Mirror vertically", &"flat_flip_v"))
+	screen_hint = Rows.hint(rows, "Size, curve, rotation and mirror apply to flat videos. Saved per video.")
 	var view := Rows.section(page, "View")
 	Rows.stepper(view, "Edge fade", &"edge_fade", 0.0, 0.4, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%"})
 	flat_rows.append(Rows.toggle(view, "Pan flat videos with grip / mouse", &"flat_video_pan"))
@@ -215,7 +333,7 @@ func _build_format(page: VBoxContainer) -> void:
 		button.toggle_mode = true
 		button.focus_mode = FOCUS_NONE
 		button.size_flags_horizontal = SIZE_EXPAND_FILL
-		button.custom_minimum_size.y = TRACK_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.pressed.connect(func() -> void:
 			Settings.select_format(Settings.FORMAT_PRESETS[i][1], Settings.FORMAT_PRESETS[i][2]))
 		grid.add_child(button)
@@ -312,8 +430,14 @@ func _build_marks(page: VBoxContainer) -> void:
 	bookmark_name_field.placeholder_text = "Bookmark name (optional)"
 	bookmark_name_field.max_length = VPXPlayer.BOOKMARK_NAME_MAX
 	bookmark_name_field.custom_minimum_size.y = TRACK_HEIGHT
+	bookmark_name_field.text_changed.connect(func(_text: String) -> void: _refresh_bookmark_suggestions())
 	bookmark_name_field.text_submitted.connect(func(_text: String) -> void: _save_bookmark_name())
 	bookmark_editor.add_child(bookmark_name_field)
+	bookmark_suggest_row = HFlowContainer.new()
+	bookmark_suggest_row.add_theme_constant_override("h_separation", 6)
+	bookmark_suggest_row.add_theme_constant_override("v_separation", 6)
+	bookmark_suggest_row.visible = false
+	bookmark_editor.add_child(bookmark_suggest_row)
 	bookmark_presets = OptionButton.new()
 	Tooltips.set_text(bookmark_presets, "Choose a preset bookmark name")
 	bookmark_presets.fit_to_longest_item = false
@@ -335,6 +459,18 @@ func _build_marks(page: VBoxContainer) -> void:
 	var cancel := _action("Cancel", "close")
 	cancel.pressed.connect(func() -> void: bookmark_editor.hide())
 	edit_actions.add_child(cancel)
+	watch_marker_box = VBoxContainer.new()
+	watch_marker_box.add_theme_constant_override("separation", 6)
+	watch_marker_box.visible = false
+	marks.add_child(watch_marker_box)
+	var watch_label := Label.new()
+	watch_label.text = "Watch by marker"
+	watch_label.add_theme_color_override("font_color", VpxTheme.MUTED)
+	watch_marker_box.add_child(watch_label)
+	watch_marker_row = HFlowContainer.new()
+	watch_marker_row.add_theme_constant_override("h_separation", 6)
+	watch_marker_row.add_theme_constant_override("v_separation", 6)
+	watch_marker_box.add_child(watch_marker_row)
 	bookmark_list = VBoxContainer.new()
 	bookmark_list.add_theme_constant_override("separation", 4)
 	marks.add_child(bookmark_list)
@@ -351,18 +487,72 @@ func _edit_bookmark(time: float) -> void:
 	bookmark_edit_time = time
 	bookmark_edit_path = player.bookmark_path()
 	bookmark_name_field.text = player.bookmark_name(time)
+	bookmark_name_field.caret_column = bookmark_name_field.text.length()
+	bookmark_suggestions = player.bookmark_name_history()
+	bookmark_suggestions.append_array(PackedStringArray(VPXPlayer.BOOKMARK_WORDS))
 	bookmark_presets.clear()
-	bookmark_presets.add_item("Previous names")
-	for title: String in player.bookmark_name_history():
+	bookmark_presets.add_item("Suggestions & previous names")
+	var seen := {}
+	for title: String in bookmark_suggestions:
+		var key := title.to_lower()
+		if title.is_empty() or seen.has(key):
+			continue
+		seen[key] = true
 		bookmark_presets.add_item(title)
 	bookmark_presets.disabled = bookmark_presets.item_count == 1
+	_refresh_bookmark_suggestions()
 	bookmark_editor.show()
+	bookmark_name_field.grab_focus()
+
+
+func _refresh_bookmark_suggestions() -> void:
+	if bookmark_suggest_row == null:
+		return
+	for child in bookmark_suggest_row.get_children():
+		bookmark_suggest_row.remove_child(child)
+		child.queue_free()
+	var head := bookmark_name_field.text.substr(0, bookmark_name_field.caret_column)
+	var space := head.rfind(" ")
+	var word := head.substr(space + 1).to_lower()
+	var used := {}
+	for suggestion in bookmark_suggestions:
+		if bookmark_suggest_row.get_child_count() >= 6:
+			break
+		var key := suggestion.to_lower()
+		if suggestion.is_empty() or used.has(key):
+			continue
+		if not word.is_empty() and not key.begins_with(word):
+			continue
+		if key == word:
+			continue
+		used[key] = true
+		var chip := Button.new()
+		chip.text = suggestion.left(16)
+		chip.focus_mode = FOCUS_NONE
+		chip.custom_minimum_size.y = 34
+		Tooltips.set_text(chip, "Use this name: " + suggestion)
+		chip.pressed.connect(_complete_bookmark_suggestion.bind(suggestion))
+		bookmark_suggest_row.add_child(chip)
+	bookmark_suggest_row.visible = bookmark_suggest_row.get_child_count() > 0
+
+
+func _complete_bookmark_suggestion(word: String) -> void:
+	var caret := bookmark_name_field.caret_column
+	var head := bookmark_name_field.text.substr(0, caret)
+	var start := head.rfind(" ") + 1
+	var tail := bookmark_name_field.text.substr(caret)
+	var next := (head.substr(0, start) + word + tail).left(VPXPlayer.BOOKMARK_NAME_MAX)
+	bookmark_name_field.text = next
+	bookmark_name_field.caret_column = mini(start + word.length(), next.length())
+	_refresh_bookmark_suggestions()
 	bookmark_name_field.grab_focus()
 
 
 func set_bookmark_name_text(text: String) -> void:
 	if bookmark_editor.visible and bookmark_edit_path == player.bookmark_path():
 		bookmark_name_field.text = text.left(VPXPlayer.BOOKMARK_NAME_MAX)
+		bookmark_name_field.caret_column = bookmark_name_field.text.length()
+		_refresh_bookmark_suggestions()
 
 
 func _save_bookmark_name() -> void:
@@ -390,7 +580,8 @@ func _action(text: String, icon_name: String) -> Button:
 	button.icon = VpxTheme.icon(icon_name, 24)
 	button.focus_mode = FOCUS_NONE
 	button.size_flags_horizontal = SIZE_EXPAND_FILL
-	button.custom_minimum_size.y = TRACK_HEIGHT
+	button.custom_minimum_size.y = VpxTheme.min_hit()
+	action_buttons.append(button)
 	return button
 
 
@@ -406,6 +597,7 @@ func _rebuild_marks() -> void:
 		loop_button.text = "Looping %s – %s" % [MediaInfo.duration_text(player.loop_a), MediaInfo.duration_text(player.loop_b)]
 	Tooltips.set_text(loop_button, "Set loop start at current position (L)" if player.loop_a < 0.0 else ("Set loop end at current position (L)" if player.loop_b < 0.0 else "Start a new A–B loop at current position (L)"))
 	loop_clear.disabled = player.loop_a < 0.0
+	_rebuild_watch_markers()
 	for child in bookmark_list.get_children():
 		child.queue_free()
 	var times := player.bookmarks()
@@ -438,6 +630,45 @@ func _rebuild_marks() -> void:
 	_rebuild_chapters()
 
 
+func _rebuild_watch_markers() -> void:
+	if watch_marker_row == null:
+		return
+	for child in watch_marker_row.get_children():
+		watch_marker_row.remove_child(child)
+		child.queue_free()
+	var names := player.named_marker_names()
+	watch_marker_box.visible = not names.is_empty()
+	if names.is_empty():
+		return
+	var all_chip := Button.new()
+	all_chip.text = "All"
+	all_chip.toggle_mode = true
+	all_chip.button_pressed = player.marker_filter.is_empty()
+	all_chip.focus_mode = FOCUS_NONE
+	all_chip.theme_type_variation = &"PrimaryButton" if player.marker_filter.is_empty() else &"Chip"
+	all_chip.custom_minimum_size.y = 36
+	Tooltips.set_text(all_chip, "Play the whole video normally")
+	all_chip.pressed.connect(player.clear_marker_filter)
+	watch_marker_row.add_child(all_chip)
+	for marker_name: String in names:
+		var segs := player.marker_segments(marker_name)
+		var active := player.marker_filter.to_lower() == marker_name.to_lower()
+		var chip := Button.new()
+		chip.text = "%s (%d)" % [marker_name.left(20), segs.size()]
+		chip.toggle_mode = true
+		chip.button_pressed = active
+		chip.focus_mode = FOCUS_NONE
+		chip.theme_type_variation = &"PrimaryButton" if active else &"Chip"
+		chip.custom_minimum_size.y = 36
+		Tooltips.set_text(chip, "Play only \"%s\" marker segments" % marker_name)
+		chip.pressed.connect(func() -> void:
+			if player.marker_filter.to_lower() == marker_name.to_lower():
+				player.clear_marker_filter()
+			else:
+				player.set_marker_filter(marker_name))
+		watch_marker_row.add_child(chip)
+
+
 func _rebuild_chapters() -> void:
 	var current := player.chapter_at(player.stream_position)
 	if current == shown_chapter and chapter_list.get_child_count() > 0:
@@ -449,9 +680,22 @@ func _rebuild_chapters() -> void:
 	_fill_list(chapter_list, entries, current, func(index: int) -> void: player.seek_to(float(player.chapters[index]["start"])), "This video has no chapters.")
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if not is_visible_in_tree():
 		return
+	var bar := scroll.get_v_scroll_bar()
+	if bar != null and bar.is_visible_in_tree():
+		var rect := bar.get_global_rect()
+		var closeness := 0.0
+		if pointer_position.y >= rect.position.y and pointer_position.y <= rect.end.y:
+			closeness = 1.0 - clampf((rect.position.x - pointer_position.x) / SCROLL_NEAR, 0.0, 1.0)
+		if pointer_held and scroll_width > (SCROLL_THIN + SCROLL_WIDE) * 0.5:
+			closeness = 1.0
+		var target := lerpf(SCROLL_THIN, SCROLL_WIDE, closeness)
+		var next_width := lerpf(scroll_width, target, 1.0 - exp(-SCROLL_EASE * delta))
+		if absf(next_width - target) < 0.1:
+			next_width = target
+		_style_scroll_bar(next_width)
 	spirit_level.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
 	level_button.visible = spirit_level.visible
 	if current_tab == 5:
@@ -474,7 +718,8 @@ func _reset_button(text: String, properties: Array) -> Button:
 	button.theme_type_variation = &"Chip"
 	button.focus_mode = FOCUS_NONE
 	button.size_flags_horizontal = SIZE_SHRINK_END
-	button.custom_minimum_size.y = TAB_HEIGHT
+	button.custom_minimum_size.y = VpxTheme.min_hit()
+	action_buttons.append(button)
 	button.pressed.connect(func() -> void: Settings.reset(PackedStringArray(properties)))
 	return button
 
@@ -608,7 +853,7 @@ class SubtitleFilePicker extends Control:
 		add_child(center)
 		var frame := PanelContainer.new()
 		frame.custom_minimum_size = PICKER_SIZE
-		frame.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.SURFACE, 22, 20, 14))
+		frame.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, VpxTheme.concentric(VpxTheme.radius_sm(), 16), 0, 0))
 		center.add_child(frame)
 		var margin := MarginContainer.new()
 		for side in ["left", "top", "right", "bottom"]:
@@ -1020,7 +1265,7 @@ func _fill_list(list: VBoxContainer, entries: Array, selected: int, pick: Callab
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		button.clip_text = true
 		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-		button.custom_minimum_size.y = TRACK_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.icon = VpxTheme.icon("check", 24) if entry[1] == selected else null
 		button.set_pressed_no_signal(entry[1] == selected)
 		var value: int = entry[1]

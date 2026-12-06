@@ -27,9 +27,9 @@ const PAN_SETTINGS := ["photo_pan_x", "photo_pan_y"]
 const MEDIA_PAGE := "Audio & subs"
 const NAV_SECTIONS := [["Library"], ["Format", "Picture", "Angles", "Passthrough"], [MEDIA_PAGE], ["System", "Controls"]]
 const NAV_TITLES := ["Library", "Video", MEDIA_PAGE, "Settings"]
-const NAV_ICONS := ["library", "picture", "subtitles", "system"]
+const NAV_ICONS := ["library", "video", "audio_subs", "system"]
 const PAGE_TITLES := {"Angles": "Position", "System": "General"}
-const PAGE_ICONS := {"Format": "format", "Picture": "picture", "Angles": "angles", "Passthrough": "passthrough", "Controls": "controls", "System": "system"}
+const PAGE_ICONS := {"Format": "projection", "Picture": "display", "Angles": "angles", "Passthrough": "passthrough", "Controls": "controls", "System": "system"}
 const QUICK_AUDIO_TAB := 3
 const QUICK_SUBTITLE_TAB := 4
 const SOURCES := [["Folder", "folder"], ["Recent", "recent"], ["Favourites", "star_outline"], ["Places", "drive"], ["Network", "network"], ["Discover", "audio"]]
@@ -49,6 +49,7 @@ const CARD_MENU_FAVORITE := 1
 const CARD_MENU_REVEAL := 2
 const CARD_MENU_COPY := 3
 const CARD_MENU_FORGET := 4
+const CARD_MENU_SCENE_BG := 5
 const GRID_SEPARATION := 14
 const SCAN_HINT_DELAY_MSEC := 250
 const PLAYLIST_SYNC_LIMIT := 2000
@@ -112,6 +113,7 @@ const CHEAT_SHEET := [
 	["B / C", "Bookmark / next chapter"],
 	["L", "A–B loop, Shift clears"],
 	["M / S / R", "Mute / shuffle / recenter"],
+	["Shift + R / Alt + R", "Rotate 2D video +90° / -90°"],
 	["F11", "Fullscreen, also Alt + Enter"],
 	["Mouse: click", "Play / pause"],
 	["Mouse: double click", "Fullscreen"],
@@ -125,6 +127,7 @@ const CHEAT_SHEET := [
 	["F1", "This page"],
 ]
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
+const PanoramaScene := preload("res://scripts/panorama_scene.gd")
 const TimeEntry := preload("res://scripts/time_entry.gd")
 const LibraryScanner := preload("res://scripts/library_scanner.gd")
 const DiscImage := preload("res://scripts/disc_image.gd")
@@ -141,12 +144,8 @@ const SeekMarks := preload("res://scripts/seek_marks.gd")
 const SceneMarks := preload("res://scripts/scene_marks.gd")
 const WebVideo := preload("res://scripts/web_video.gd")
 const RemoteControl := preload("res://scripts/remote_control.gd")
-const RAIL_COLLAPSED := 64.0
-const RAIL_EXPANDED := 280.0
-const RAIL_OPEN_DELAY := 0.06
-const RAIL_CLOSE_DELAY := 0.25
-const RAIL_EASE := 30.0
-const RAIL_LABEL_ROLES := ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color", "font_disabled_color"]
+const RAIL_WIDTH_DESKTOP := 224.0
+const RAIL_WIDTH_VR := 284.0
 const SCROLL_RESERVE := 32.0
 const SCROLL_THIN := 8.0
 const SCROLL_WIDE := 26.0
@@ -234,8 +233,8 @@ var keyboard: Keyboard
 var settings_search: Control
 var network: Network
 var discovery: Control
-var filter_group := ButtonGroup.new()
-var filter_buttons: Array[Button] = []
+var filter_option: OptionButton
+var new_tab_button: Button
 var search_button: Button
 var source_compact := false
 var card_popup: PopupMenu
@@ -244,6 +243,8 @@ var card_popup_is_dir := false
 var clear_recent_button: Button
 var clear_recent_armed := false
 var open_picker: Control
+var panorama_picker: Control
+var panorama_scene: PanoramaScene
 var filter_labels: Dictionary[Button, String] = {}
 var query_chip: Button
 var search_timer := -1.0
@@ -264,26 +265,21 @@ var removing_servers := false
 var network_titles := {}
 var previews: SeekPreviews
 var marks: SeekMarks
+var mark_status_button: Button
+var seek_hover_active := false
+var marks_hover_active := false
 var scenes: SceneMarks
 var preview_rect: TextureRect
 var preview_time := -1.0
 var photo_note_for := ""
 var photo_note := ""
 var marks_length := -1.0
-var rail_slot: Control
+var rail_container: PanelContainer
 var rail_scroll: ScrollContainer
-var rail_overlay: Panel
-var rail_width := RAIL_COLLAPSED
-var rail_box: StyleBoxFlat
-var rail_labeled := false
-var rail_label_alpha := -1.0
-var rail_label_colors := {}
 var rail_brand_name: Label
-var rail_expanded_width := RAIL_EXPANDED
-var rail_open := false
-var rail_hover_time := 0.0
-var rail_away_time := 0.0
-var rail_suppressed := false
+var vr_settings_wrapper: Control
+var vr_settings_header: Button
+var desktop_display_mode := false
 var pointer_position := Vector2(-1, -1)
 var pointer_held := false
 var scroll_widths := {}
@@ -357,6 +353,12 @@ var reveal_pending := false
 @onready var sync_cut_title: Control = %CutTitle
 @onready var sync_grid_button: Control = %GridButton
 @onready var sync_key_row: Control = %KeyRow
+@onready var sync_panorama_row: Control = %PanoramaSceneRow
+@onready var sync_panorama_value: Label = %PanoramaSceneValue
+@onready var sync_panorama_clear: Button = %PanoramaClearButton
+@onready var sync_panorama_exposure: Control = %PanoramaExposure
+@onready var sync_panorama_brightness: Control = %PanoramaBrightness
+@onready var sync_panorama_yaw: Control = %PanoramaYaw
 @onready var sync_list_button: Control = %ListButton
 @onready var sync_logo: Control = %Logo
 @onready var sync_mask_darken: Control = %MaskDarken
@@ -387,6 +389,7 @@ func _ready() -> void:
 	_build_position_reset()
 	_build_spirit_level()
 	_build_auto_swap_row()
+	_build_vr_settings()
 	_build_integrations()
 	_build_appearance()
 	_build_speed_control()
@@ -422,6 +425,11 @@ func _ready() -> void:
 	VpxTheme.scroll_fade(page_scroll, SCROLL_RESERVE)
 	VpxTheme.scroll_fade(file_scroll, SCROLL_RESERVE)
 	_connect_controls()
+	var control_row := %PlayerBar.get_node_or_null("BarRows/ControlRow") as Control
+	if control_row != null:
+		control_row.resized.connect(_sync_player_bar_padding)
+	%PrevButton.resized.connect(_sync_player_bar_padding)
+	refresh_profile()
 	_sync()
 	_update_clock()
 	Settings.changed.connect(_sync)
@@ -496,7 +504,7 @@ func _build_nav() -> void:
 		button.toggle_mode = true
 		button.button_group = nav_group
 		button.focus_mode = FOCUS_NONE
-		button.custom_minimum_size.y = NAV_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.toggled.connect(func(on: bool) -> void:
 			if on:
 				show_page(pages.get_node(NodePath(nav_targets[i]))))
@@ -511,12 +519,12 @@ func _build_nav() -> void:
 				continue
 			var tab := Button.new()
 			tab.text = title
-			tab.icon = VpxTheme.icon(PAGE_ICONS[page_name], 24)
+			tab.icon = VpxTheme.icon(PAGE_ICONS[page_name], 22)
 			tab.theme_type_variation = &"PageTab"
 			tab.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			tab.toggle_mode = true
 			tab.button_group = group
-			tab.custom_minimum_size.y = NAV_HEIGHT
+			tab.custom_minimum_size.y = VpxTheme.min_hit()
 			tab.size_flags_horizontal = SIZE_EXPAND_FILL
 			tab.toggled.connect(func(on: bool) -> void:
 				if on:
@@ -527,135 +535,47 @@ func _build_nav() -> void:
 
 
 func _build_rail() -> void:
-	var rail: VBoxContainer = $Sheet/Margin/Layout/Body/Rail
+	var rail: VBoxContainer = %Rail
 	var body := rail.get_parent()
-	rail_slot = Control.new()
-	rail_slot.custom_minimum_size.x = RAIL_COLLAPSED
-	rail_slot.mouse_filter = MOUSE_FILTER_IGNORE
-	body.add_child(rail_slot)
-	body.move_child(rail_slot, rail.get_index())
-	rail_overlay = Panel.new()
-	rail_overlay.theme_type_variation = &"RailOverlay"
-	rail_overlay.top_level = true
-	add_child(rail_overlay)
-	rail_box = rail_overlay.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
-	rail_overlay.add_theme_stylebox_override("panel", rail_box)
-	move_child(rail_overlay, $Sheet.get_index() + 1)
+	rail_container = PanelContainer.new()
+	var rail_pad := VpxTheme.island_padding()
+	rail_container.add_theme_stylebox_override("panel", VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad))
+	rail_container.custom_minimum_size.x = RAIL_WIDTH_VR if VpxTheme.is_vr() else RAIL_WIDTH_DESKTOP
+	body.add_child(rail_container)
+	body.move_child(rail_container, rail.get_index())
 	rail_scroll = ScrollContainer.new()
 	rail_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	rail_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	rail_scroll.size_flags_horizontal = SIZE_EXPAND_FILL
+	rail_scroll.size_flags_vertical = SIZE_EXPAND_FILL
 	rail_scroll.follow_focus = true
-	rail_overlay.add_child(rail_scroll)
+	rail_container.add_child(rail_scroll)
 	rail.reparent(rail_scroll, false)
 	rail.size_flags_horizontal = SIZE_EXPAND_FILL
 	rail.size_flags_vertical = SIZE_EXPAND_FILL
 	rail.custom_minimum_size.x = 0
-	rail.position = Vector2.ZERO
-	var bottom_gap := Control.new()
-	bottom_gap.custom_minimum_size.y = 6
-	bottom_gap.mouse_filter = MOUSE_FILTER_IGNORE
-	rail.add_child(bottom_gap)
 	var brand: HBoxContainer = rail.get_node("Brand")
 	brand.alignment = BoxContainer.ALIGNMENT_BEGIN
-	brand.add_theme_constant_override("separation", 0)
-	%Logo.custom_minimum_size.x = RAIL_COLLAPSED
+	brand.add_theme_constant_override("separation", 10)
 	rail_brand_name = brand.get_node("BrandName")
 	rail_brand_name.clip_text = true
-	brand.get_node("BrandName").size_flags_horizontal = SIZE_EXPAND_FILL
+	rail_brand_name.size_flags_horizontal = SIZE_EXPAND_FILL
 	for button in nav_buttons + [%ModeButton, %CloseButton, %QuitButton]:
 		button.clip_text = true
-		button.pressed.connect(_collapse_rail)
+		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 	var search: Button = tabs.get_node("SettingsSearch")
 	search.clip_text = true
-	search.pressed.connect(_collapse_rail)
-	search.theme_changed.connect(_fit_rail_width.call_deferred)
-	rail_slot.custom_minimum_size.y = 0
-	_fit_rail_width()
-	_layout_rail()
-
-
-func _fit_rail_width() -> void:
-	rail_expanded_width = RAIL_EXPANDED
-	for button: Button in nav_buttons + [tabs.get_node("SettingsSearch"), %ModeButton, %CloseButton, %QuitButton]:
-		var width := button.get_theme_font("font").get_string_size(button.text, HORIZONTAL_ALIGNMENT_LEFT, -1, button.get_theme_font_size("font_size")).x
-		width += button.get_theme_stylebox("normal").get_minimum_size().x
-		if button.icon != null:
-			var icon_width := float(button.icon.get_width())
-			var max_width := button.get_theme_constant("icon_max_width")
-			if max_width > 0:
-				icon_width = minf(icon_width, max_width)
-			width += icon_width + button.get_theme_constant("h_separation")
-		rail_expanded_width = maxf(rail_expanded_width, ceilf(width) + rail_scroll.get_v_scroll_bar().get_combined_minimum_size().x)
+	search.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	search.custom_minimum_size.y = VpxTheme.min_hit()
 
 
 func set_display_mode(desktop: bool, switching := false) -> void:
+	desktop_display_mode = desktop
 	%ModeButton.text = "Switching…" if switching else "Enter VR" if desktop else "Exit VR"
-	%ModeButton.icon = VpxTheme.icon("format" if desktop else "screen")
+	%ModeButton.icon = VpxTheme.icon("vr" if desktop else "display", VpxTheme.icon_size())
 	%ModeButton.tooltip_text = "Restart in VR and restore playback" if desktop else "Restart in desktop mode and restore playback"
 	%ModeButton.disabled = switching
-
-
-func _collapse_rail() -> void:
-	rail_open = false
-	rail_suppressed = true
-	rail_hover_time = 0.0
-
-
-func _update_rail(delta: float) -> void:
-	rail_overlay.visible = $Sheet.visible
-	var hover_width := maxf(rail_width, rail_expanded_width if rail_open else RAIL_COLLAPSED)
-	var hovering := rail_overlay.visible and Rect2(rail_overlay.global_position, Vector2(hover_width, rail_overlay.size.y)).has_point(pointer_position)
-	if not hovering:
-		rail_suppressed = false
-	if hovering and not rail_suppressed:
-		rail_away_time = 0.0
-		rail_hover_time += delta
-		if rail_hover_time >= RAIL_OPEN_DELAY:
-			rail_open = true
-	else:
-		rail_hover_time = 0.0
-		rail_away_time += delta
-		if rail_away_time >= RAIL_CLOSE_DELAY:
-			rail_open = false
-	var target := rail_expanded_width if rail_open else RAIL_COLLAPSED
-	rail_width = lerpf(rail_width, target, 1.0 - exp(-RAIL_EASE * delta))
-	if absf(rail_width - target) < 0.5:
-		rail_width = target
-	_layout_rail()
-
-
-func _layout_rail() -> void:
-	rail_overlay.global_position = rail_slot.global_position
-	rail_overlay.size = Vector2(rail_width, rail_slot.size.y)
-	rail_scroll.size = rail_overlay.size
-	var open := clampf((rail_width - RAIL_COLLAPSED) / maxf(rail_expanded_width - RAIL_COLLAPSED, 1.0), 0.0, 1.0)
-	rail_box.shadow_color.a = VpxTheme.SHADOW.a * open
-	var labeled := rail_width > RAIL_COLLAPSED + 60.0
-	if labeled != rail_labeled:
-		rail_labeled = labeled
-		for i in nav_buttons.size():
-			nav_buttons[i].tooltip_text = "" if labeled else NAV_TITLES[i]
-	var rail: Control = rail_scroll.get_child(0)
-	rail.custom_minimum_size.x = maxf(rail_width - rail_scroll.get_v_scroll_bar().size.x, 0.0)
-	settings_heading.modulate.a = clampf((rail_width - 140.0) / 80.0, 0.0, 1.0)
-	rail_brand_name.modulate.a = clampf((rail_width - RAIL_COLLAPSED - 8.0) / 60.0, 0.0, 1.0)
-	_fade_rail_labels(roundf(clampf((rail_width - RAIL_COLLAPSED - 24.0) / 90.0, 0.0, 1.0) * 24.0) / 24.0)
-
-
-func _fade_rail_labels(alpha: float) -> void:
-	if is_equal_approx(alpha, rail_label_alpha):
-		return
-	rail_label_alpha = alpha
-	for button: Button in nav_buttons + [tabs.get_node("SettingsSearch"), %ModeButton, %CloseButton, %QuitButton]:
-		if not rail_label_colors.has(button):
-			var base := {}
-			for role in RAIL_LABEL_ROLES:
-				base[role] = button.get_theme_color(role)
-			rail_label_colors[button] = base
-		var base: Dictionary = rail_label_colors[button]
-		for role in RAIL_LABEL_ROLES:
-			var color: Color = base[role]
-			color.a *= alpha
-			button.add_theme_color_override(role, color)
 
 
 func _build_scroll_bars() -> void:
@@ -715,15 +635,15 @@ func _build_media_page() -> void:
 	pages.move_child(page, pages.get_node("Picture").get_index() + 1)
 	var current := Rows.section(page, "This video")
 	var buttons := HBoxContainer.new()
-	buttons.add_theme_constant_override("separation", 10)
+	buttons.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	current.add_child(buttons)
 	for entry in [["Audio track", "audio", QUICK_AUDIO_TAB], ["Subtitle track", "subtitles", QUICK_SUBTITLE_TAB]]:
 		var button := Button.new()
 		button.text = entry[0]
-		button.icon = VpxTheme.icon(entry[1], 26)
+		button.icon = VpxTheme.icon(entry[1], VpxTheme.icon_size())
 		button.focus_mode = FOCUS_NONE
 		button.size_flags_horizontal = SIZE_EXPAND_FILL
-		button.custom_minimum_size.y = PRESET_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		var tab: int = entry[2]
 		button.pressed.connect(func() -> void: open_quick(tab))
 		buttons.add_child(button)
@@ -754,13 +674,18 @@ func _build_media_page() -> void:
 	Rows.dropdown(subtitles, "Subtitle language", &"subtitle_language", Languages.names())
 	Rows.stepper(subtitles, "Size", &"subtitle_size", 0.5, 2.5, 0.1, {"scale": 100.0, "suffix": "%"})
 	var save_size_row := HBoxContainer.new()
-	save_size_row.add_theme_constant_override("separation", 10)
+	save_size_row.custom_minimum_size.y = VpxTheme.row_height()
+	save_size_row.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	subtitles.add_child(save_size_row)
 	var save_size_label := Label.new()
 	save_size_label.text = "Save size for this format"
+	save_size_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	save_size_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	save_size_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	save_size_row.add_child(save_size_label)
 	var save_size_button := _action_button("Save", "check")
+	save_size_button.theme_type_variation = &"Button"
+	save_size_button.size_flags_vertical = SIZE_SHRINK_CENTER
 	Tooltips.set_text(save_size_button, "Save subtitle size for this projection and 2D / 3D layout")
 	save_size_button.pressed.connect(_save_subtitle_size_for_format)
 	save_size_row.add_child(save_size_button)
@@ -768,8 +693,8 @@ func _build_media_page() -> void:
 	Rows.choice(subtitles, "Colour", &"subtitle_color", PackedStringArray(["White", "Yellow", "Grey"]))
 	Rows.toggle(subtitles, "Background box", &"subtitle_box")
 	Rows.stepper(subtitles, "Distance in 180 / 360", &"subtitle_distance", 1.0, 8.0, 0.25, {"decimals": 2, "suffix": " m"})
-	Rows.stepper(subtitles, "3D depth in front of video", &"subtitle_depth", 0.0, 1.0, 0.05, {"decimals": 2, "suffix": " m"})
-	Rows.toggle(subtitles, "Keep clear of nearest 3D picture", &"subtitle_depth_auto")
+	Rows.stepper(subtitles, "Flat 3D depth in front of video", &"subtitle_depth", 0.0, 0.65, 0.05, {"decimals": 2, "suffix": " m"})
+	Rows.toggle(subtitles, "Keep clear of nearest flat 3D picture", &"subtitle_depth_auto")
 	Rows.hint(subtitles, "Set Size, then choose Save size for this format. Size restores separately for each projection and 2D / 3D layout.")
 	Rows.hint(page, "Subtitle files (.srt .ass .vtt .sup ...) next to the video or in a Subs folder are found automatically. Track choices and delays are remembered per video.")
 
@@ -789,9 +714,16 @@ func _section_after(page: Control, anchor: Control, title: String) -> VBoxContai
 	return rows
 
 
+func _collapsible_after(page: Control, anchor: Control, title: String, expanded := false) -> VBoxContainer:
+	var rows := Rows.collapsible_section(page, title, expanded)
+	var wrapper := rows.get_meta("accordion_group").get_parent() as Control
+	page.move_child(wrapper, anchor.get_index() + 1)
+	return rows
+
+
 func _build_calibration() -> void:
 	var page := pages.get_node("Format") as Control
-	var rows := _section_after(page, page.get_node("LayoutGroup"), "Lens & crop")
+	var rows := _collapsible_after(page, page.get_node("LayoutGroup"), "Lens & crop", false)
 	calibration_rows["equirect_fov"] = Rows.stepper(rows, "180° video field of view", &"equirect_fov", 120.0, 270.0, 5.0, {"suffix": "°", "resettable": true})
 	calibration_rows["lens_k1"] = Rows.stepper(rows, "Fisheye lens curve", &"lens_k1", -0.5, 0.5, 0.01, {"decimals": 2, "resettable": true})
 	calibration_rows["lens_k2"] = Rows.stepper(rows, "Fisheye lens edge", &"lens_k2", -0.5, 0.5, 0.01, {"decimals": 2, "resettable": true})
@@ -805,6 +737,7 @@ func _build_calibration() -> void:
 	reset.text = "Reset lens & crop"
 	Tooltips.set_text(reset, "Reset field of view, lens correction, eye tilt and crop for this video")
 	reset.icon = VpxTheme.icon("reset", 22)
+	reset.custom_minimum_size.y = VpxTheme.min_hit()
 	reset.focus_mode = FOCUS_NONE
 	reset.pressed.connect(func() -> void:
 		player.clear_auto_crop()
@@ -815,6 +748,25 @@ func _build_calibration() -> void:
 
 func _build_picture_extras() -> void:
 	var flat_rows := pages.get_node("Picture/ScreenSection/ScreenGroup/Rows") as Control
+	Rows.stepper(flat_rows, "Rotate / spin", &"flat_rotation", -180.0, 180.0, 1.0, {"fast_step": 15.0, "suffix": "°", "resettable": true})
+	var rot_row := HBoxContainer.new()
+	rot_row.add_theme_constant_override("separation", 8)
+	for spec in [["Rotate -90°", -90.0], ["Rotate +90°", 90.0], ["Rotate 180°", 180.0], ["Reset 0°", 0.0]]:
+		var btn := Button.new()
+		btn.text = str(spec[0])
+		btn.focus_mode = Control.FOCUS_NONE
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.custom_minimum_size.y = VpxTheme.min_hit()
+		var delta_deg: float = float(spec[1])
+		btn.pressed.connect(func() -> void:
+			if delta_deg == 0.0:
+				Settings.apply("flat_rotation", 0.0)
+			else:
+				Settings.rotate_flat(delta_deg))
+		rot_row.add_child(btn)
+	flat_rows.add_child(rot_row)
+	Rows.toggle(flat_rows, "Mirror horizontally", &"flat_flip_h")
+	Rows.toggle(flat_rows, "Mirror vertically", &"flat_flip_v")
 	photo_repeat_row = Rows.choice(flat_rows, "Image view", &"flat_image_repeat", PackedStringArray(["Single", "Repeat 3 × 3", "Repeat 5 × 5"]))
 	var rows := pages.get_node("Picture/QualityGroup/Rows") as Control
 	Rows.choice(rows, "Smooth banding", &"deband", PackedStringArray(["Off", "Low", "Medium", "High"]))
@@ -859,19 +811,42 @@ func _build_appearance() -> void:
 	Rows.hint(rows, "UI size enlarges controls on desktop and the menu in VR. Text size adjusts interface labels independently. Both are saved globally; subtitles keep their own size.")
 
 
+func _build_vr_settings() -> void:
+	var page := pages.get_node("System") as Control
+	var rows := _collapsible_after(page, page.get_node("MenuGroup"), "VR & headset", VpxTheme.is_vr())
+	vr_settings_header = rows.get_meta("accordion_header")
+	vr_settings_wrapper = rows.get_meta("accordion_group").get_parent() as Control
+	vr_settings_wrapper.set_meta("vr_only", true)
+	var playback_rows := page.get_node("PlaybackGroup/Rows")
+	var menu_rows := page.get_node("MenuGroup/Rows")
+	for node_name: String in ["MatchRefresh", "FaceOnOpen", "PauseWhenRemoved", "PauseWhenRemovedHint"]:
+		var node := playback_rows.get_node_or_null(node_name)
+		if node != null:
+			node.reparent(rows, false)
+	for node_name: String in ["MenuFollow", "VideoFollow", "HoverHaptics", "HoverHapticsHint"]:
+		var node := menu_rows.get_node_or_null(node_name)
+		if node != null:
+			node.reparent(rows, false)
+	vr_settings_wrapper.visible = VpxTheme.is_vr()
+
+
 func _build_integrations() -> void:
 	var page := pages.get_node("System") as Control
-	var rows := _section_after(page, page.get_node("PlaybackGroup"), "Apps & web")
+	var rows := _collapsible_after(page, page.get_node("PlaybackGroup"), "Apps & web", false)
 	Rows.toggle(rows, "Remote control API (DeoVR compatible, port %d)" % Settings.REMOTE_PORT, &"remote_control")
 	remote_label = Rows.hint(rows, "")
 	var line := HBoxContainer.new()
-	line.add_theme_constant_override("separation", 10)
+	line.custom_minimum_size.y = VpxTheme.row_height()
+	line.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	rows.add_child(line)
 	web_label = Label.new()
+	web_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	web_label.size_flags_horizontal = SIZE_EXPAND_FILL
 	web_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	line.add_child(web_label)
 	web_button = _action_button("Install / update web tools", "download")
+	web_button.theme_type_variation = &"Button"
+	web_button.size_flags_vertical = SIZE_SHRINK_CENTER
 	web_button.pressed.connect(_install_web_tool)
 	line.add_child(web_button)
 	remote = RemoteControl.new()
@@ -1020,7 +995,6 @@ func show_main() -> void:
 func show_settings() -> void:
 	show_main()
 	show_page(%System)
-	_collapse_rail()
 
 
 func show_page(page: Node) -> void:
@@ -1037,7 +1011,7 @@ func show_page(page: Node) -> void:
 		for page_name: String in NAV_SECTIONS[i]:
 			if page_buttons.has(page_name):
 				var button: Button = page_buttons[page_name]
-				button.visible = selected
+				button.visible = selected and (page_name != "Passthrough" or VpxTheme.is_vr())
 				button.set_pressed_no_signal(page_name == String(page.name))
 	if page == %System:
 		_update_stats()
@@ -1052,7 +1026,7 @@ func _build_presets() -> void:
 		button.button_group = preset_group
 		button.focus_mode = FOCUS_NONE
 		button.size_flags_horizontal = SIZE_EXPAND_FILL
-		button.custom_minimum_size.y = PRESET_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.toggled.connect(func(on: bool) -> void:
 			if on:
 				_on_preset_selected(i))
@@ -1061,15 +1035,17 @@ func _build_presets() -> void:
 
 
 func _build_library_bar() -> void:
+	var hit := VpxTheme.min_hit()
 	for i in SOURCES.size():
 		var button := Button.new()
 		button.text = SOURCES[i][0]
-		button.icon = VpxTheme.icon(SOURCES[i][1], 24)
+		button.icon = VpxTheme.icon(SOURCES[i][1], 22)
 		button.theme_type_variation = &"Chip"
 		button.toggle_mode = true
 		button.button_group = source_group
 		button.focus_mode = FOCUS_NONE
-		button.custom_minimum_size.y = 48
+		button.size_flags_vertical = SIZE_EXPAND_FILL
+		button.custom_minimum_size.y = hit
 		button.toggled.connect(func(on: bool) -> void:
 			if on:
 				_select_source(i))
@@ -1080,6 +1056,8 @@ func _build_library_bar() -> void:
 	var source_row: HBoxContainer = %SourceRow
 	var source_left: Button = %SourceLeft
 	var source_right: Button = %SourceRight
+	source_left.custom_minimum_size = Vector2(hit, hit)
+	source_right.custom_minimum_size = Vector2(hit, hit)
 	var source_range := source_scroll.get_h_scroll_bar()
 	source_left.icon = VpxTheme.icon("chevron_left", 18)
 	source_right.icon = VpxTheme.icon("chevron_right", 18)
@@ -1098,9 +1076,19 @@ func _build_library_bar() -> void:
 	source_right.pressed.connect(func() -> void:
 		source_scroll.scroll_horizontal += int(maxf(48.0, source_scroll.size.x * 0.8)))
 	update_source_navigation.call_deferred()
+	var library_bar: HBoxContainer = sort_button.get_parent()
+	search_button = _action_button("", "search")
+	search_button.custom_minimum_size = Vector2(hit, hit)
+	search_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	search_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	Tooltips.set_text(search_button, "Search the library (Ctrl+F)")
+	search_button.pressed.connect(_open_search)
+	library_bar.add_child(search_button)
+	library_bar.move_child(search_button, sort_button.get_index())
+	sort_button.custom_minimum_size = Vector2(168, hit)
 	sort_button.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	for i in SORTS.size():
-		sort_button.add_icon_item(VpxTheme.icon("sort", 22), SORTS[i])
+		sort_button.add_icon_item(VpxTheme.icon("sort", 20), SORTS[i])
 	sort_button.item_selected.connect(func(index: int) -> void:
 		Settings.apply("library_sort", index)
 		refresh_directory()
@@ -1108,91 +1096,106 @@ func _build_library_bar() -> void:
 			_request_playlist(player.current_path))
 	for pair in [[%GridButton, "grid", Settings.LibraryView.GRID], [%ListButton, "list", Settings.LibraryView.LIST]]:
 		var button: Button = pair[0]
-		button.icon = VpxTheme.icon(pair[1], 26)
+		button.icon = VpxTheme.icon(pair[1], 22)
+		button.custom_minimum_size = Vector2(hit, hit)
 		button.button_group = view_group
 		var view: int = pair[2]
 		button.toggled.connect(func(on: bool) -> void:
 			if on and Settings.library_view != view:
 				Settings.apply("library_view", view)
 				refresh_directory())
-	up_button.icon = VpxTheme.icon("up", 26)
+	new_tab_button = _action_button("", "plus")
+	new_tab_button.custom_minimum_size = Vector2(hit, hit)
+	new_tab_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	new_tab_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	Tooltips.set_text(new_tab_button, "New Library tab (Ctrl+T)")
+	new_tab_button.pressed.connect(func() -> void: library_tabs.new_tab())
+	library_bar.add_child(new_tab_button)
+	up_button.icon = VpxTheme.icon("up", 22)
+	up_button.custom_minimum_size = Vector2(hit, hit)
 
 
 func _refresh_source_labels() -> void:
+	var hit := VpxTheme.min_hit()
 	for i in source_buttons.size():
 		var named := not source_compact or i == Settings.library_source
 		source_buttons[i].text = SOURCES[i][0] if named else ""
-		source_buttons[i].custom_minimum_size.x = 0.0 if named else 64.0
+		source_buttons[i].custom_minimum_size = Vector2(0.0 if named else float(hit), hit)
 
 
 func _build_filter_row() -> void:
-	var row := HFlowContainer.new()
-	row.add_theme_constant_override("h_separation", 10)
-	row.add_theme_constant_override("v_separation", 10)
-	var library: Control = pages.get_node("Library")
-	library.add_child(row)
-	library.move_child(row, library.get_node("LibraryBar").get_index() + 1)
-	search_button = _action_button("Search", "search")
-	search_button.pressed.connect(_open_search)
-	row.add_child(search_button)
-	flat_view_button = _action_button("Flat view", "folder")
-	flat_view_button.toggle_mode = true
-	flat_view_button.tooltip_text = "Show media from this folder and all subfolders; in Recent, hide folders and list only files"
-	flat_view_button.toggled.connect(func(on: bool) -> void:
-		Settings.apply("library_flat_view", on)
-		refresh_directory())
-	row.add_child(flat_view_button)
-	favorites_filter_button = _action_button("Filter favourites", "star")
-	favorites_filter_button.toggle_mode = true
-	favorites_filter_button.tooltip_text = "Show only starred media in this folder; Flat view includes subfolders"
-	favorites_filter_button.toggled.connect(func(on: bool) -> void:
-		Settings.apply("library_favorites_only", on)
-		refresh_directory())
-	row.add_child(favorites_filter_button)
-	unplayed_filter_button = _action_button("Unplayed", "play")
-	unplayed_filter_button.toggle_mode = true
-	unplayed_filter_button.tooltip_text = "Videos and audio with no watched views or listens yet"
-	unplayed_filter_button.toggled.connect(func(on: bool) -> void:
-		Settings.apply("library_unplayed_only", on)
-		refresh_directory())
-	row.add_child(unplayed_filter_button)
-	for button: Button in [search_button, flat_view_button, favorites_filter_button, unplayed_filter_button]:
-		filter_labels[button] = button.text
-		if button != search_button:
-			Tooltips.set_text(button, "%s: %s" % [button.text, button.tooltip_text])
-	clear_recent_button = _action_button("Clear recent", "close")
-	Tooltips.set_text(clear_recent_button, "Clear recent: remove everything from Recent. Favourites, resume positions and view counts stay.")
-	clear_recent_button.pressed.connect(_clear_recent_pressed)
-	filter_labels[clear_recent_button] = clear_recent_button.text
-	row.add_child(clear_recent_button)
+	var hit := VpxTheme.min_hit()
+	var row: HBoxContainer = %PathBar
+	var insert_at := count_label.get_index()
 	query_chip = _action_button("", "close")
+	query_chip.size_flags_vertical = SIZE_SHRINK_CENTER
 	Tooltips.set_text(query_chip, "Clear library search")
 	query_chip.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	query_chip.pressed.connect(func() -> void: _set_query(""))
 	row.add_child(query_chip)
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = SIZE_EXPAND_FILL
-	row.add_child(spacer)
-	var chips := PanelContainer.new()
-	chips.theme_type_variation = &"Segment"
-	row.add_child(chips)
-	var chip_row := HBoxContainer.new()
-	chip_row.add_theme_constant_override("separation", 4)
-	chips.add_child(chip_row)
-	for i in FILTERS.size():
-		var button := Button.new()
-		button.text = FILTERS[i]
-		button.theme_type_variation = &"Chip"
-		button.toggle_mode = true
-		button.button_group = filter_group
-		button.focus_mode = FOCUS_NONE
-		button.custom_minimum_size = Vector2(76, 48)
-		button.toggled.connect(func(on: bool) -> void:
-			if on and Settings.library_filter != i:
-				Settings.apply("library_filter", i)
-				refresh_directory())
-		chip_row.add_child(button)
-		filter_buttons.append(button)
+	row.move_child(query_chip, insert_at)
+	insert_at += 1
+	flat_view_button = _action_button("", "folder")
+	flat_view_button.toggle_mode = true
+	flat_view_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	flat_view_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	flat_view_button.custom_minimum_size = Vector2(hit, hit)
+	Tooltips.set_text(flat_view_button, "Flat view: Show media from this folder and all subfolders; in Recent, hide folders and list only files")
+	flat_view_button.toggled.connect(func(on: bool) -> void:
+		Settings.apply("library_flat_view", on)
+		refresh_directory())
+	row.add_child(flat_view_button)
+	row.move_child(flat_view_button, insert_at)
+	insert_at += 1
+	favorites_filter_button = _action_button("", "star")
+	favorites_filter_button.toggle_mode = true
+	favorites_filter_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	favorites_filter_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	favorites_filter_button.custom_minimum_size = Vector2(hit, hit)
+	Tooltips.set_text(favorites_filter_button, "Filter favourites: Show only starred media in this folder; Flat view includes subfolders")
+	favorites_filter_button.toggled.connect(func(on: bool) -> void:
+		Settings.apply("library_favorites_only", on)
+		refresh_directory())
+	row.add_child(favorites_filter_button)
+	row.move_child(favorites_filter_button, insert_at)
+	insert_at += 1
+	unplayed_filter_button = _action_button("", "play")
+	unplayed_filter_button.toggle_mode = true
+	unplayed_filter_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	unplayed_filter_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	unplayed_filter_button.custom_minimum_size = Vector2(hit, hit)
+	Tooltips.set_text(unplayed_filter_button, "Unplayed: Videos and audio with no watched views or listens yet")
+	unplayed_filter_button.toggled.connect(func(on: bool) -> void:
+		Settings.apply("library_unplayed_only", on)
+		refresh_directory())
+	row.add_child(unplayed_filter_button)
+	row.move_child(unplayed_filter_button, insert_at)
+	insert_at += 1
+	clear_recent_button = _action_button("Clear recent", "close")
+	clear_recent_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	Tooltips.set_text(clear_recent_button, "Clear recent: remove everything from Recent. Favourites, resume positions and view counts stay.")
+	clear_recent_button.pressed.connect(_clear_recent_pressed)
+	filter_labels[clear_recent_button] = clear_recent_button.text
+	row.add_child(clear_recent_button)
+	row.move_child(clear_recent_button, insert_at)
+	insert_at += 1
+	filter_option = OptionButton.new()
+	filter_option.name = "FilterOption"
+	filter_option.theme_type_variation = &"CompactOption"
+	filter_option.focus_mode = FOCUS_NONE
+	filter_option.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
+	filter_option.fit_to_longest_item = false
+	filter_option.size_flags_vertical = SIZE_SHRINK_CENTER
+	filter_option.custom_minimum_size = Vector2(116, hit)
+	Tooltips.set_text(filter_option, "Filter by media format")
+	for item: String in FILTERS:
+		filter_option.add_item(item)
+	filter_option.item_selected.connect(func(index: int) -> void:
+		if Settings.library_filter != index:
+			Settings.apply("library_filter", index)
+			refresh_directory())
+	row.add_child(filter_option)
+	row.move_child(filter_option, insert_at)
 
 
 func _action_button(text: String, icon_name: String) -> Button:
@@ -1214,10 +1217,10 @@ func _action_button(text: String, icon_name: String) -> Button:
 	}.get(text, "")
 	if not tip.is_empty():
 		Tooltips.set_text(button, tip)
-	button.icon = VpxTheme.icon(icon_name, 24)
+	button.icon = VpxTheme.icon(icon_name, 22)
 	button.theme_type_variation = &"Chip"
 	button.focus_mode = FOCUS_NONE
-	button.custom_minimum_size.y = 48
+	button.custom_minimum_size.y = VpxTheme.min_hit()
 	return button
 
 
@@ -1302,8 +1305,10 @@ func _build_settings_search() -> void:
 		query_before_edit = settings_search.field.text
 		keyboard.open("Search settings", query_before_edit, "Part of a setting or action", true))
 	settings_search.selected.connect(func(page: Control, target: Control, heading: Control) -> void:
+		settings_search.expand_ancestors(target, page)
 		show_main()
 		show_page(page)
+		await get_tree().process_frame
 		await get_tree().process_frame
 		if target.focus_mode == FOCUS_ALL:
 			target.grab_focus()
@@ -1312,11 +1317,11 @@ func _build_settings_search() -> void:
 		page_scroll.scroll_vertical = int(maxf(heading.global_position.y - pages.global_position.y, 0.0)))
 	var button := Button.new()
 	button.name = "SettingsSearch"
-	button.text = "Search settings"
+	button.text = "Search"
 	button.icon = VpxTheme.icon("search")
 	button.theme_type_variation = &"NavItem"
 	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	button.custom_minimum_size.y = NAV_HEIGHT
+	button.custom_minimum_size.y = VpxTheme.min_hit()
 	button.tooltip_text = "Search settings (Ctrl + Shift + F)"
 	button.pressed.connect(func() -> void: settings_search.open(pages))
 	tabs.add_child(button)
@@ -1379,11 +1384,26 @@ func _build_seek_extras() -> void:
 			seek_edit_serial += 1
 			player.seek_to(time)
 			seek_slider.set_value_no_signal(time))
+	marks.mouse_entered.connect(func() -> void: marks_hover_active = true)
 	marks.mouse_exited.connect(func() -> void:
-		if not seeking:
-			seek_bubble.visible = false
-			previews.stop(self))
+		marks_hover_active = false
+		_maybe_hide_seek_bubble.call_deferred())
 	player.marks_changed.connect(_refresh_marks)
+	var time_parent := end_time_label.get_parent()
+	if time_parent != null:
+		mark_status_button = Button.new()
+		mark_status_button.flat = true
+		mark_status_button.focus_mode = Control.FOCUS_NONE
+		mark_status_button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		mark_status_button.clip_text = true
+		mark_status_button.custom_minimum_size.x = 0
+		mark_status_button.add_theme_color_override("font_color", VpxTheme.FAVORITE)
+		mark_status_button.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
+		mark_status_button.visible = false
+		Tooltips.set_text(mark_status_button, "Current marker or chapter · click to open Marks")
+		mark_status_button.pressed.connect(func() -> void: open_quick(5))
+		time_parent.add_child(mark_status_button)
+		time_parent.move_child(mark_status_button, end_time_label.get_index() + 1)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", 6)
 	column.mouse_filter = MOUSE_FILTER_IGNORE
@@ -1399,13 +1419,21 @@ func _build_seek_extras() -> void:
 	column.add_child(bubble_label)
 
 
+func _maybe_hide_seek_bubble() -> void:
+	if seeking or seek_hover_active or marks_hover_active:
+		return
+	seek_bubble.visible = false
+	previews.stop(self)
+
+
 func _refresh_marks() -> void:
 	var has_media := player.playback != null
 	marks_length = player.get_stream_length() if has_media else 0.0
 	var timed := has_media and not player.is_live()
 	if scenes != null:
 		scenes.prepare(player)
-	marks.show_marks(marks_length, _grabber_half(), player.chapters if has_media else [], player.bookmarks() if has_media else [], Vector2(player.loop_a, player.loop_b), player.session_start if timed else -1.0, player.last_jump if timed else -1.0, scenes.times if scenes != null else [])
+	var filter_segs: Array = player.marker_segments(player.marker_filter) if timed and not player.marker_filter.is_empty() else []
+	marks.show_marks(marks_length, _grabber_half(), player.chapters if has_media else [], player.bookmarks() if has_media else [], Vector2(player.loop_a, player.loop_b), player.session_start if timed else -1.0, player.jump_marks if timed else [], scenes.times if scenes != null else [], filter_segs)
 
 
 func _open_search() -> void:
@@ -1584,6 +1612,8 @@ func _decorate() -> void:
 		"TuneButton": "Open quick picture and playback controls",
 		"SubtitleButton": "Choose subtitle track or load a subtitle file",
 		"PickButton": "Pick the passthrough key colour from the video",
+		"PanoramaChooseButton": "Choose a panorama, HDRI or EXR image for the scene background",
+		"PanoramaClearButton": "Clear the panorama scene image",
 		"ResetPicture": "Reset screen and picture settings to defaults",
 	}
 	for node_name: String in tips:
@@ -1594,20 +1624,20 @@ func _decorate() -> void:
 	%QuitButton.icon = VpxTheme.icon("power")
 	%PrevButton.icon = VpxTheme.icon("prev")
 	%NextButton.icon = VpxTheme.icon("next")
-	%BackButton.icon = VpxTheme.icon("back", 34)
-	%ForwardButton.icon = VpxTheme.icon("forward", 34)
-	%BackButton.add_theme_constant_override("icon_max_width", 34)
-	%ForwardButton.add_theme_constant_override("icon_max_width", 34)
+	%BackButton.icon = VpxTheme.icon("seek_back_10", 30)
+	%ForwardButton.icon = VpxTheme.icon("seek_forward_10", 30)
 	%PickButton.icon = VpxTheme.icon("pick", 26)
 	%TuneButton.icon = VpxTheme.icon("tune")
 	%SubtitleButton.icon = VpxTheme.icon("subtitles")
 	%ResetPicture.icon = VpxTheme.icon("reset", 26)
 	%ResetAngles.icon = VpxTheme.icon("reset", 26)
 	shuffle_button.icon = VpxTheme.icon("shuffle")
+	for label: Label in [elapsed_label, total_label, end_time_label, volume_label, clock_label, count_label]:
+		VpxTheme.apply_tabular_numerals(label)
 	var thumb_material := ShaderMaterial.new()
 	thumb_material.shader = MediaCard.RoundedShader
 	thumb_material.set_shader_parameter("size", now_thumb.custom_minimum_size)
-	thumb_material.set_shader_parameter("radius", 10.0)
+	thumb_material.set_shader_parameter("radius", float(VpxTheme.radius_sm()))
 	now_thumb.material = thumb_material
 
 
@@ -1644,6 +1674,7 @@ func _sync() -> void:
 	sync_tune_row.visible = keyed
 	sync_cut_title.visible = keyed
 	sync_cut_group.visible = keyed
+	_sync_panorama_scene()
 	for row in [sync_cut_invert, sync_cut_similarity, sync_cut_feather]:
 		row.visible = Settings.cut_enabled
 	var masked := Settings.alpha_mask != Settings.AlphaMask.NONE
@@ -1677,23 +1708,26 @@ func _sync() -> void:
 	for i in source_buttons.size():
 		source_buttons[i].set_pressed_no_signal(i == Settings.library_source)
 	_refresh_source_labels()
-	for i in filter_buttons.size():
-		filter_buttons[i].set_pressed_no_signal(i == Settings.library_filter)
+	if filter_option != null:
+		filter_option.select(clampi(Settings.library_filter, 0, FILTERS.size() - 1))
 	_refresh_query_chip()
 	sync_grid_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.GRID)
 	sync_list_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.LIST)
 	var discovering := Settings.library_source == Settings.LibrarySource.DISCOVER
 	discovery.visible = discovering
-	search_button.get_parent().visible = not discovering
+	search_button.visible = not discovering
+	if filter_option != null:
+		filter_option.visible = not discovering
 	sort_button.visible = not discovering
 	up_button.visible = not discovering
-	flat_view_button.visible = Settings.library_source in [Settings.LibrarySource.FOLDER, Settings.LibrarySource.RECENT]
-	clear_recent_button.visible = Settings.library_source == Settings.LibrarySource.RECENT
+	flat_view_button.visible = not discovering and Settings.library_source in [Settings.LibrarySource.FOLDER, Settings.LibrarySource.RECENT]
+	clear_recent_button.visible = not discovering and Settings.library_source == Settings.LibrarySource.RECENT
 	if not clear_recent_button.visible:
 		_disarm_clear_recent()
 	flat_view_button.set_pressed_no_signal(Settings.library_flat_view)
-	favorites_filter_button.visible = Settings.library_source == Settings.LibrarySource.FOLDER
+	favorites_filter_button.visible = not discovering and Settings.library_source == Settings.LibrarySource.FOLDER
 	favorites_filter_button.set_pressed_no_signal(Settings.library_favorites_only)
+	unplayed_filter_button.visible = not discovering
 	unplayed_filter_button.set_pressed_no_signal(Settings.library_unplayed_only)
 	sort_button.select(clampi(Settings.library_sort, 0, SORTS.size() - 1))
 	_refresh_format_badge()
@@ -1719,6 +1753,8 @@ func _connect_controls() -> void:
 	%QuitButton.pressed.connect(quit_requested.emit)
 	%CloseButton.pressed.connect(close_requested.emit)
 	%PickButton.pressed.connect(pick_requested.emit)
+	%PanoramaChooseButton.pressed.connect(open_panorama_picker)
+	%PanoramaClearButton.pressed.connect(func() -> void: Settings.apply("scene_panorama_path", ""))
 	%TuneButton.pressed.connect(func() -> void: open_quick())
 	%SubtitleButton.pressed.connect(func() -> void: open_quick(QUICK_SUBTITLE_TAB))
 	%ResetPicture.pressed.connect(func() -> void: Settings.reset(PackedStringArray(PICTURE_SETTINGS)))
@@ -1744,10 +1780,10 @@ func _connect_controls() -> void:
 	seek_slider.drag_ended.connect(_on_seek_ended)
 	seek_slider.value_changed.connect(_on_seek_value)
 	seek_slider.gui_input.connect(_on_seek_hover)
+	seek_slider.mouse_entered.connect(func() -> void: seek_hover_active = true)
 	seek_slider.mouse_exited.connect(func() -> void:
-		if not seeking:
-			seek_bubble.visible = false
-			previews.stop(self))
+		seek_hover_active = false
+		_maybe_hide_seek_bubble.call_deferred())
 	for stepper in [key_hue, key_shade]:
 		stepper.value_changed.connect(func(_value: float) -> void:
 			Settings.apply("chroma_key_color", Color.from_hsv(key_hue.value / 360.0, Settings.chroma_key_color.s, key_shade.value / 100.0)))
@@ -1762,7 +1798,6 @@ func _process(delta: float) -> void:
 	if not active:
 		return
 	spirit_level_section.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
-	_update_rail(delta)
 	_update_scroll_bars(delta)
 	_update_transport()
 	clock_timer += delta
@@ -1793,6 +1828,9 @@ func _update_clock() -> void:
 
 func _update_transport() -> void:
 	var has_media := player.playback != null
+	%PlayerBar.visible = not player.current_path.is_empty() or not player.music_path.is_empty()
+	if not %PlayerBar.visible:
+		return
 	var live := player.is_live()
 	speed_button.visible = not live
 	if live and speed_button.get_popup().visible:
@@ -1814,6 +1852,17 @@ func _update_transport() -> void:
 		var now := Time.get_datetime_dict_from_system()
 		var end_minutes := posmod(int((now.hour * 3600 + now.minute * 60 + now.second + remaining) / 60.0), 1440)
 		end_time_label.text = "end %02d:%02d" % [end_minutes / 60, end_minutes % 60]
+	if mark_status_button != null:
+		var cur_pos := seek_slider.value if seeking else (player.stream_position if has_media else 0.0)
+		var mark_name := player.active_mark_name(cur_pos) if has_media and not live else ""
+		if not player.marker_filter.is_empty():
+			mark_status_button.text = "·  %s (watching)" % player.marker_filter
+			mark_status_button.visible = true
+		elif not mark_name.is_empty():
+			mark_status_button.text = "·  %s" % mark_name.left(32)
+			mark_status_button.visible = true
+		else:
+			mark_status_button.visible = false
 	var icon_name := "pause" if playing else "play"
 	if play_button.get_meta("icon_name", "") != icon_name:
 		play_button.set_meta("icon_name", icon_name)
@@ -1897,12 +1946,22 @@ func _show_bubble(value: float, local_x: float) -> void:
 	preview_time = value
 	_ensure_seek_previews()
 	bubble_label.text = _format_time(value, seek_slider.max_value)
-	var bookmark := player.bookmark_name(value) if value in marks.bookmarks else ""
-	if not bookmark.is_empty():
-		bubble_label.text += "  ·  " + bookmark
+	var on_bookmark := false
+	var bookmark := ""
+	for mark: float in marks.bookmarks:
+		if is_equal_approx(value, mark):
+			on_bookmark = true
+			bookmark = player.bookmark_name(mark)
+			break
+	if on_bookmark:
+		bubble_label.text += "  ·  " + (bookmark if not bookmark.is_empty() else "Bookmark")
 	var chapter := player.chapter_title(player.chapter_at(value)) if not player.chapters.is_empty() else ""
-	if not chapter.is_empty():
+	if not chapter.is_empty() and chapter.to_lower() != bookmark.to_lower():
 		bubble_label.text += "  ·  " + chapter
+	elif not on_bookmark:
+		var active_mark := player.active_bookmark_name(value)
+		if not active_mark.is_empty():
+			bubble_label.text += "  ·  " + active_mark
 	for scene: float in marks.scenes:
 		if is_equal_approx(value, scene):
 			bubble_label.text += "  ·  scene change"
@@ -1911,10 +1970,17 @@ func _show_bubble(value: float, local_x: float) -> void:
 		bubble_label.text += "  ·  session start"
 	elif marks.last_jump >= 0.0 and is_equal_approx(value, marks.last_jump):
 		bubble_label.text += "  ·  last jump"
+	else:
+		for jump: float in marks.jump_marks:
+			if is_equal_approx(value, jump):
+				bubble_label.text += "  ·  jump"
+				break
 	_show_preview(value)
 	seek_bubble.reset_size()
 	var origin := seek_slider.get_global_rect().position
-	seek_bubble.position = Vector2(origin.x + local_x - seek_bubble.size.x * 0.5, origin.y - seek_bubble.size.y - 10.0)
+	var max_x := maxf(get_viewport_rect().size.x - seek_bubble.size.x - 8.0, 8.0)
+	var target_x := clampf(origin.x + local_x - seek_bubble.size.x * 0.5, 8.0, max_x)
+	seek_bubble.position = Vector2(target_x, origin.y - seek_bubble.size.y - 10.0)
 	seek_bubble.visible = true
 
 
@@ -2077,6 +2143,7 @@ func _on_opened(path: String) -> void:
 
 func _refresh_now_playing() -> void:
 	now_path = player.current_path
+	%PlayerBar.visible = not now_path.is_empty() or not player.music_path.is_empty()
 	if now_path.is_empty():
 		now_title.text = "Nothing playing"
 		now_thumb.texture = null
@@ -2092,7 +2159,7 @@ func _refresh_now_playing() -> void:
 	var texture := MediaInfo.thumbnail(now_path)
 	if player.is_music_mode() and player.radio.artwork != null:
 		texture = player.radio.artwork
-	now_thumb.custom_minimum_size = Vector2(54, 54) if player.is_music_mode() else Vector2(96, 54)
+	now_thumb.custom_minimum_size = Vector2(40, 40) if player.is_music_mode() else Vector2(64, 36)
 	now_thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED if player.is_music_mode() else TextureRect.STRETCH_SCALE
 	(now_thumb.material as ShaderMaterial).set_shader_parameter("size", now_thumb.custom_minimum_size)
 	now_thumb.texture = texture
@@ -2608,6 +2675,53 @@ func open_file_picker() -> bool:
 	return true
 
 
+func bind_panorama_scene(scene: PanoramaScene) -> void:
+	panorama_scene = scene
+	if panorama_scene != null and not panorama_scene.status_changed.is_connected(_sync_panorama_scene):
+		panorama_scene.status_changed.connect(_sync_panorama_scene)
+	_sync_panorama_scene()
+
+
+func _sync_panorama_scene() -> void:
+	var active := Settings.background == Settings.Background.PANORAMA
+	var path := Settings.scene_panorama_path.strip_edges()
+	var has_path := not path.is_empty()
+	var is_hdr := (panorama_scene != null and panorama_scene.is_hdr) or path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	sync_panorama_row.visible = active
+	sync_panorama_clear.visible = active and has_path
+	sync_panorama_exposure.visible = active and has_path and is_hdr
+	sync_panorama_brightness.visible = active
+	sync_panorama_yaw.visible = active
+	if not has_path:
+		sync_panorama_value.text = "None selected"
+	elif panorama_scene != null and not panorama_scene.status_text.is_empty():
+		sync_panorama_value.text = panorama_scene.status_text
+	else:
+		sync_panorama_value.text = path.get_file()
+
+
+func open_panorama_picker() -> bool:
+	if is_instance_valid(panorama_picker) and not panorama_picker.is_queued_for_deletion():
+		return true
+	var patterns := PackedStringArray()
+	for extension: String in PanoramaFiles.IMAGE_EXTENSIONS:
+		patterns.append("*." + extension)
+	var current_dir := Settings.scene_panorama_path.get_base_dir()
+	var start := current_dir if not current_dir.is_empty() and DirAccess.dir_exists_absolute(current_dir) else (directory if DirAccess.dir_exists_absolute(directory) else OS.get_system_dir(OS.SYSTEM_DIR_PICTURES))
+	if start.is_empty() or not DirAccess.dir_exists_absolute(start):
+		start = PlatformPaths.home()
+	panorama_picker = QuickPanel.SubtitleFilePicker.new()
+	add_child(panorama_picker)
+	panorama_picker.configure(start, PackedStringArray([",".join(patterns) + "; Panoramas, HDRI and EXR"]), "Choose scene image", "Use")
+	panorama_picker.file_selected.connect(func(path: String) -> void:
+		panorama_picker.queue_free()
+		Settings.apply("scene_panorama_path", path)
+		Settings.apply("background", Settings.Background.PANORAMA)
+		status_requested.emit("Scene: " + path.get_file(), false))
+	panorama_picker.canceled.connect(panorama_picker.queue_free)
+	return true
+
+
 func _show_card_menu(position: Vector2, card: Button) -> void:
 	var target: String = card.media_path()
 	if target.is_empty():
@@ -2617,6 +2731,8 @@ func _show_card_menu(position: Vector2, card: Button) -> void:
 	card_popup_is_dir = folder
 	card_popup.clear()
 	card_popup.add_item("Open folder" if folder else "Play", CARD_MENU_PLAY)
+	if not folder and PanoramaFiles.is_image(card_popup_path) and not _is_virtual(card_popup_path) and not card_popup_path.contains("://"):
+		card_popup.add_item("Use as scene background", CARD_MENU_SCENE_BG)
 	card_popup.add_item("Remove from favourites" if Library.is_favorite(card_popup_path) else "Add to favourites", CARD_MENU_FAVORITE)
 	if not _is_virtual(card_popup_path) and not card_popup_path.contains("://"):
 		card_popup.add_item("Show in file manager", CARD_MENU_REVEAL)
@@ -2644,6 +2760,10 @@ func _on_card_menu_selected(id: int) -> void:
 		CARD_MENU_FORGET:
 			Library.forget_recent(target)
 			refresh_directory(false)
+		CARD_MENU_SCENE_BG:
+			Settings.apply("scene_panorama_path", target)
+			Settings.apply("background", Settings.Background.PANORAMA)
+			status_requested.emit("Scene: " + target.get_file(), false)
 
 
 func _clear_recent_pressed() -> void:
@@ -2663,9 +2783,9 @@ func _disarm_clear_recent() -> void:
 	if not clear_recent_armed:
 		return
 	clear_recent_armed = false
-	var compact := search_button.text.is_empty()
-	clear_recent_button.text = "" if compact else filter_labels[clear_recent_button]
-	clear_recent_button.custom_minimum_size.x = 60.0 if compact else 0.0
+	var hit := VpxTheme.min_hit()
+	clear_recent_button.text = "" if source_compact else filter_labels[clear_recent_button]
+	clear_recent_button.custom_minimum_size = Vector2(float(hit) if source_compact else 0.0, hit)
 
 
 func show_recent() -> void:
@@ -2713,8 +2833,9 @@ func refresh_directory(check_paths := true) -> void:
 		folder_grid = _section(GRID_COLUMNS, GRID_SEPARATION, 10, MediaCard.Layout.CHIP)
 		media_grid = _section(GRID_COLUMNS, GRID_SEPARATION, GRID_SEPARATION, MediaCard.Layout.CARD)
 	else:
-		folder_grid = _section(1, 0, file_list.get_theme_constant("separation"), MediaCard.Layout.ROW)
-		media_grid = _section(1, 0, file_list.get_theme_constant("separation"), MediaCard.Layout.ROW)
+		var row_gap := VpxTheme.gap_inner()
+		folder_grid = _section(1, 0, row_gap, MediaCard.Layout.ROW)
+		media_grid = _section(1, 0, row_gap, MediaCard.Layout.ROW)
 	match Settings.library_source:
 		Settings.LibrarySource.RECENT:
 			_list_recent(check_paths)
@@ -2742,9 +2863,18 @@ func refresh_directory(check_paths := true) -> void:
 	library_tabs.capture()
 
 
+func _grid_columns(canvas_width: float) -> int:
+	var rail_w := RAIL_WIDTH_VR if VpxTheme.is_vr() else RAIL_WIDTH_DESKTOP
+	var available := maxf(canvas_width - rail_w - 64.0, 400.0)
+	var card_span := (MediaCard.card_width() + GRID_SEPARATION) * Settings.text_size
+	var max_cols := 4 if VpxTheme.is_vr() else GRID_COLUMNS
+	return clampi(floori(available / maxf(card_span, 160.0)), 2, max_cols)
+
+
 func _section(columns: int, h_separation: int, v_separation: int, layout: MediaCard.Layout) -> VirtualGrid:
 	if layout != MediaCard.Layout.ROW:
-		columns = clampi(floori((accessibility_size.x - 130.0) / (260.0 * Settings.text_size)), 3, GRID_COLUMNS)
+		var width := accessibility_size.x if accessibility_size.x > 0.0 else 1554.0
+		columns = _grid_columns(width)
 	var grid := VirtualGrid.new()
 	grid.layout = layout
 	var height := func(width: float) -> float: return MediaCard.height_for(width, grid.layout)
@@ -3122,14 +3252,14 @@ func _list_network() -> void:
 		entries.append(["Get yt-dlp", "download", _install_web_tool])
 	for entry in entries:
 		var button := _action_button(entry[0], entry[1])
-		button.custom_minimum_size.y = ACTION_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.pressed.connect(func() -> void:
 			entry[2].call()
 			refresh_directory())
 		actions.add_child(button)
 	if not Settings.network_servers.is_empty():
 		var remove := _action_button("Done removing" if removing_servers else "Remove servers", "check" if removing_servers else "trash")
-		remove.custom_minimum_size.y = ACTION_HEIGHT
+		remove.custom_minimum_size.y = VpxTheme.min_hit()
 		remove.pressed.connect(func() -> void:
 			removing_servers = not removing_servers
 			refresh_directory())
@@ -3630,7 +3760,7 @@ func _build_crumbs() -> void:
 			crumb.tooltip_text = "/".join(names.slice(0, i + 1))
 			crumb.theme_type_variation = &"Crumb"
 			crumb.focus_mode = FOCUS_NONE
-			crumb.custom_minimum_size.y = 50
+			crumb.custom_minimum_size.y = VpxTheme.min_hit()
 			_prepare_crumb(crumb, i == names.size() - 1)
 			if i == names.size() - 1:
 				crumb.add_theme_color_override("font_color", VpxTheme.TEXT)
@@ -3645,7 +3775,7 @@ func _build_crumbs() -> void:
 	if Settings.library_source != Settings.LibrarySource.FOLDER:
 		var label := Label.new()
 		label.text = SOURCE_TITLES[Settings.library_source]
-		label.add_theme_font_size_override("font_size", 24)
+		label.add_theme_font_size_override("font_size", VpxTheme.font_body() + 2)
 		label.clip_text = true
 		label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -3720,7 +3850,7 @@ func _crumb(text: String, path: String, is_last := false) -> Button:
 	button.tooltip_text = path if not path.is_empty() else "Computer"
 	button.theme_type_variation = &"Crumb"
 	button.focus_mode = FOCUS_NONE
-	button.custom_minimum_size.y = 50
+	button.custom_minimum_size.y = VpxTheme.min_hit()
 	button.add_theme_constant_override("icon_max_width", 22)
 	_prepare_crumb(button, is_last)
 	if path.is_empty():
@@ -3797,7 +3927,7 @@ func _make_focusable(node: Variant, recursive := true) -> void:
 
 func handle_key(event: InputEventKey) -> bool:
 	var modal_picker: Control
-	var candidates: Array = [recovery.picker if recovery != null else null, backup_picker, open_picker, quick.picker]
+	var candidates: Array = [recovery.picker if recovery != null else null, backup_picker, open_picker, panorama_picker, quick.picker]
 	for candidate: Variant in candidates:
 		if is_instance_valid(candidate) and candidate.visible and not candidate.is_queued_for_deletion():
 			modal_picker = candidate
@@ -4119,7 +4249,8 @@ func _build_speed_control() -> void:
 	speed_button.name = "PlaybackSpeed"
 	speed_button.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	speed_button.theme_type_variation = &"CompactOption"
-	speed_button.custom_minimum_size = Vector2(120, 52)
+	speed_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	speed_button.custom_minimum_size = Vector2(96, VpxTheme.min_hit())
 	speed_button.tooltip_text = "Playback speed · 1× resets normal speed · other speeds stretch the audio and lower its quality"
 	for speed: float in SPEEDS:
 		speed_button.add_item("%.2f×" % speed)
@@ -4139,19 +4270,24 @@ func _build_media_rename() -> void:
 	media_rename.player = player
 	media_rename.ui = self
 	add_child(media_rename)
-	var rows := Rows.section(pages.get_node("Format"), "Rename from current format")
+	var rows := Rows.collapsible_section(pages.get_node("Format"), "Rename from current format", false)
 	rename_name = LineEdit.new()
-	rename_name.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+	rename_name.custom_minimum_size.y = VpxTheme.row_height()
 	rename_name.placeholder_text = "Proposed filename"
 	rows.add_child(rename_name)
 	var actions := HBoxContainer.new()
+	actions.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	rows.add_child(actions)
 	var edit_name := _action_button("Edit name", "keyboard")
+	edit_name.theme_type_variation = &"Button"
+	edit_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	edit_name.pressed.connect(func() -> void:
 		keyboard_purpose = "rename_media"
 		keyboard.open("Edit proposed filename", rename_name.text, "Keep format tags and extension"))
 	actions.add_child(edit_name)
 	rename_button = _action_button("Rename file", "format")
+	rename_button.theme_type_variation = &"Button"
+	rename_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	Tooltips.set_text(rename_button, "Rename this local file and matching subtitle sidecars using the proposed filename")
 	rename_button.pressed.connect(func() -> void:
 		rename_button.disabled = true
@@ -4160,6 +4296,8 @@ func _build_media_rename() -> void:
 		rename_status.text = ("Renamed: " + result.get("name", rename_name.text)) if result["ok"] else result["error"])
 	actions.add_child(rename_button)
 	var undo := _action_button("Undo rename", "reset")
+	undo.theme_type_variation = &"Button"
+	undo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	undo.pressed.connect(func() -> void:
 		var result: Dictionary = await media_rename.undo()
 		_refresh_rename()
@@ -4196,7 +4334,7 @@ func _refresh_rename() -> void:
 
 
 func _build_view_profiles() -> void:
-	var rows := Rows.section(pages.get_node("System"), "Viewing profiles")
+	var rows := Rows.collapsible_section(pages.get_node("System"), "Viewing profiles", false)
 	var controls = load("res://scripts/profile_controls.gd").new()
 	controls.manager = true
 	controls.name_requested.connect(func(renaming: bool) -> void:
@@ -4209,8 +4347,9 @@ func _build_view_profiles() -> void:
 func _build_position_reset() -> void:
 	var rows := Rows.section(pages.get_node("Angles"), "Picture position")
 	var reset := _action_button("Reset picture position", "recenter")
+	reset.theme_type_variation = &"Button"
 	Tooltips.set_text(reset, "Reset picture orientation and photo pan")
-	reset.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+	reset.custom_minimum_size.y = VpxTheme.min_hit()
 	reset.pressed.connect(reset_position_requested.emit)
 	rows.add_child(reset)
 
@@ -4219,14 +4358,14 @@ func _build_spirit_level() -> void:
 	var page := pages.get_node("Angles")
 	var section := VBoxContainer.new()
 	spirit_level_section = section
-	section.add_theme_constant_override("separation", 10)
+	section.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	page.add_child(section)
 	page.move_child(section, 0)
 	spirit_level = SpiritLevel.new()
 	section.add_child(spirit_level)
 	var reset := _action_button("Reset to Level", "angles")
 	reset.theme_type_variation = &"Button"
-	reset.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+	reset.custom_minimum_size.y = VpxTheme.min_hit()
 	reset.pressed.connect(level_requested.emit)
 	section.add_child(reset)
 	Rows.toggle(Rows.section(pages.get_node("Controls"), "Spirit level"), "Show spirit level while dragging", &"show_level")
@@ -4234,7 +4373,7 @@ func _build_spirit_level() -> void:
 
 
 func _build_format_help() -> void:
-	var rows := Rows.section(pages.get_node("Controls"), "Filename format guide")
+	var rows := Rows.collapsible_section(pages.get_node("Controls"), "Filename format guide", false)
 	for example: Array in FormatDetector.FILENAME_EXAMPLES:
 		Rows.hint(rows, "%s — %s" % [example[0], example[1]])
 	Rows.hint(rows, "Use spaces, underscores, dots or dashes around tags. SBS / LR = side by side; OU / TB = top and bottom. RL / BT reverse the eyes. Saved file choices override detection; explicit media metadata overrides filename tags. Untagged files keep your manual session format. A renamed download cannot restore a projection that was flattened by the source.")
@@ -4242,19 +4381,20 @@ func _build_format_help() -> void:
 
 
 func _build_settings_backup() -> void:
-	var rows := Rows.section(pages.get_node("System"), "Settings backup")
+	var rows := Rows.collapsible_section(pages.get_node("System"), "Settings backup", false)
 	var include := CheckButton.new()
 	include.text = "Include library data"
+	include.custom_minimum_size.y = VpxTheme.row_height()
 	Tooltips.set_text(include, "Also export or import formats, bookmarks, favourites and resume positions")
 	rows.add_child(include)
 	var status := Rows.hint(rows, "Library data includes formats, bookmarks, favourites and resume positions. Passwords and generated caches are excluded. Import creates a rollback backup first.")
 	var buttons := HBoxContainer.new()
-	buttons.add_theme_constant_override("separation", 10)
+	buttons.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	rows.add_child(buttons)
 	for importing: bool in [false, true]:
 		var button := _action_button("Import settings" if importing else "Export settings", "folder" if importing else "download")
 		button.theme_type_variation = &"Button"
-		button.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+		button.custom_minimum_size.y = VpxTheme.min_hit()
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		buttons.add_child(button)
 		button.pressed.connect(func() -> void:
@@ -4292,20 +4432,167 @@ func close_pickers() -> void:
 		backup_picker.cancel()
 	if is_instance_valid(open_picker) and not open_picker.is_queued_for_deletion():
 		open_picker.cancel()
+	if is_instance_valid(panorama_picker) and not panorama_picker.is_queued_for_deletion():
+		panorama_picker.cancel()
 
 
-func _apply_accessibility() -> void:
+func apply_profile(vr: bool) -> void:
+	VpxTheme.set_profile(vr, self)
+	refresh_profile()
+	refresh_adaptive_layout()
+
+
+func refresh_profile() -> void:
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	var sheet_margin := get_node_or_null("Sheet/Margin") as MarginContainer
+	if sheet_margin != null:
+		var sp := VpxTheme.sheet_padding()
+		for side in ["left", "top", "right", "bottom"]:
+			sheet_margin.add_theme_constant_override("margin_" + side, sp)
+	if rail_container != null:
+		var rail_pad := VpxTheme.island_padding()
+		rail_container.custom_minimum_size.x = RAIL_WIDTH_VR if vr else RAIL_WIDTH_DESKTOP
+		rail_container.add_theme_stylebox_override("panel", VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad))
+	if now_thumb != null and now_thumb.material is ShaderMaterial:
+		(now_thumb.material as ShaderMaterial).set_shader_parameter("radius", float(VpxTheme.radius_sm()))
+	var brand := %Rail.get_node_or_null("Brand") as Control
+	if brand != null:
+		brand.custom_minimum_size.y = hit
+	%Logo.custom_minimum_size = Vector2(36, 36) if vr else Vector2(28, 28)
+	var icon_sz := VpxTheme.icon_size()
+	for i in nav_buttons.size():
+		nav_buttons[i].custom_minimum_size.y = hit
+		nav_buttons[i].icon = VpxTheme.icon(NAV_ICONS[i], icon_sz)
+	for button: Button in [%ModeButton, %CloseButton, %QuitButton]:
+		button.custom_minimum_size.y = hit
+	var search_nav := tabs.get_node_or_null("SettingsSearch") as Button
+	if search_nav != null:
+		search_nav.custom_minimum_size.y = hit
+		search_nav.icon = VpxTheme.icon("search", icon_sz)
+	%ModeButton.icon = VpxTheme.icon("vr" if desktop_display_mode else "display", icon_sz)
+	%CloseButton.icon = VpxTheme.icon("close", icon_sz)
+	%QuitButton.icon = VpxTheme.icon("power", icon_sz)
+	for page_name: String in page_buttons:
+		var tab: Button = page_buttons[page_name]
+		tab.custom_minimum_size.y = hit
+		if page_name == "Passthrough":
+			tab.visible = tab.visible and vr
+	if not vr and %Passthrough.visible:
+		show_page(pages.get_node("Format"))
+	if vr_settings_wrapper != null:
+		vr_settings_wrapper.visible = vr
+		if vr and vr_settings_header != null:
+			vr_settings_header.button_pressed = true
+	var page_gap := VpxTheme.gap_group()
+	var inner_gap := VpxTheme.gap_inner()
+	for page in pages.get_children():
+		if page is VBoxContainer and page != %Library:
+			page.add_theme_constant_override("separation", page_gap)
+			_refresh_settings_spacing(page)
+	for section in [%ScreenSection, %MaskSection, photo_pan_section]:
+		if section != null:
+			section.add_theme_constant_override("separation", page_gap)
+	if spirit_level_section != null:
+		spirit_level_section.add_theme_constant_override("separation", inner_gap)
+	%PresetGrid.add_theme_constant_override("h_separation", inner_gap)
+	%PresetGrid.add_theme_constant_override("v_separation", inner_gap)
+	%KeyRow.add_theme_constant_override("separation", inner_gap)
+	%TuneRow.add_theme_constant_override("separation", inner_gap)
+	if rename_name != null:
+		rename_name.custom_minimum_size.y = VpxTheme.row_height()
+	%Library.add_theme_constant_override("separation", inner_gap)
+	file_list.add_theme_constant_override("separation", inner_gap)
+	%SourceLeft.custom_minimum_size = Vector2(hit, hit)
+	%SourceRight.custom_minimum_size = Vector2(hit, hit)
+	if search_button != null:
+		search_button.custom_minimum_size = Vector2(hit, hit)
+	if new_tab_button != null:
+		new_tab_button.custom_minimum_size = Vector2(hit, hit)
+	if sort_button != null:
+		sort_button.custom_minimum_size = Vector2(180 if vr else 156, hit)
+	if filter_option != null:
+		filter_option.custom_minimum_size = Vector2(124 if vr else 108, hit)
+	for button: Button in [%GridButton, %ListButton, up_button, flat_view_button, favorites_filter_button, unplayed_filter_button]:
+		if button != null:
+			button.custom_minimum_size = Vector2(hit, hit)
+	for button: Button in source_buttons:
+		button.custom_minimum_size.y = hit
+	if query_chip != null:
+		query_chip.custom_minimum_size.y = hit
+	for child in crumbs.get_children():
+		if child is Button:
+			child.custom_minimum_size.y = hit
+		elif child is Label:
+			child.add_theme_font_size_override("font_size", VpxTheme.font_body() + 2)
+	for button: Button in preset_buttons:
+		button.custom_minimum_size.y = hit
+	for button: Button in [%ResetPicture, %ResetAngles, %PickButton, %PanoramaChooseButton, %PanoramaClearButton]:
+		button.custom_minimum_size.y = hit
+	%KeyRow.custom_minimum_size.y = VpxTheme.row_height()
+	%ColorSwatch.custom_minimum_size = Vector2(96 if vr else 76, hit)
+	for button: Button in [%PrevButton, %BackButton, %ForwardButton, %NextButton, favorite_button, shuffle_button, end_button, %TuneButton, %SubtitleButton, mute_button]:
+		button.custom_minimum_size = Vector2(hit, hit)
+	play_button.custom_minimum_size = Vector2(hit + 10, hit + 10)
+	seek_slider.custom_minimum_size.y = hit
+	volume_slider.custom_minimum_size.y = hit
+	if speed_button != null:
+		speed_button.custom_minimum_size = Vector2(108 if vr else 92, hit)
+	if library_tabs != null:
+		library_tabs.refresh_profile()
+	if quick != null:
+		quick.refresh_profile()
+	if settings_search != null:
+		settings_search.refresh_profile()
+	accessibility_size = Vector2.ZERO
+	refresh_adaptive_layout()
+	_sync_player_bar_padding.call_deferred()
+
+
+func _sync_player_bar_padding() -> void:
+	var bar := %PlayerBar as PanelContainer
+	if bar == null:
+		return
+	var row := bar.get_node_or_null("BarRows/ControlRow") as Control
+	var margin := bar.get_node_or_null("BarRows/ControlRow/LeftMargin") as MarginContainer
+	if row == null or margin == null:
+		return
+	var pad := roundi(maxf(0.0, (row.size.y - %PrevButton.size.y) * 0.5))
+	if margin.get_theme_constant("margin_left") != pad:
+		margin.add_theme_constant_override("margin_left", pad)
+
+
+func _refresh_settings_spacing(node: Node) -> void:
+	var inner_gap := VpxTheme.gap_inner()
+	var hit := VpxTheme.min_hit()
+	if node is PanelContainer and node.theme_type_variation == &"SectionCard":
+		if node.get_child_count() > 0 and node.get_child(0) is VBoxContainer:
+			node.get_child(0).add_theme_constant_override("separation", inner_gap)
+	elif node is Button and node.theme_type_variation == &"CollapsibleHeader":
+		node.custom_minimum_size.y = hit
+		node.icon = VpxTheme.icon("chevron_down" if node.button_pressed else "chevron_right", 20 if VpxTheme.is_vr() else 16)
+		if node.get_parent() is VBoxContainer:
+			node.get_parent().add_theme_constant_override("separation", VpxTheme.gap_tight())
+	for child in node.get_children():
+		_refresh_settings_spacing(child)
+
+
+func refresh_adaptive_layout() -> void:
 	var viewport := get_viewport() as SubViewport
 	if viewport == null:
 		return
-	var wanted := Vector2(1554, 960) if get_tree().root.use_xr else Vector2(1554, 960) / Settings.ui_size
+	var wanted := Vector2(viewport.size_2d_override) if viewport.size_2d_override != Vector2i.ZERO else Vector2(viewport.size)
+	if wanted.x <= 0.0 or wanted.y <= 0.0:
+		wanted = Vector2(1554, 960)
+	if get_tree().root.use_xr and not wanted.is_equal_approx(Vector2(1554, 960)):
+		wanted = Vector2(1554, 960)
+		viewport.size_2d_override = Vector2i(wanted)
 	var changed := not wanted.is_equal_approx(accessibility_size) or not is_equal_approx(accessibility_text_size, Settings.text_size)
 	if not changed:
 		return
 	accessibility_size = wanted
 	accessibility_text_size = Settings.text_size
-	viewport.size_2d_override = Vector2i(wanted)
-	var columns := clampi(floori((wanted.x - 130.0) / (260.0 * Settings.text_size)), 3, GRID_COLUMNS)
+	var columns := _grid_columns(wanted.x)
 	for grid in [folder_grid, media_grid]:
 		if is_instance_valid(grid):
 			if grid.layout != MediaCard.Layout.ROW:
@@ -4315,10 +4602,15 @@ func _apply_accessibility() -> void:
 			grid._relayout()
 	%PresetGrid.columns = mini(5, columns)
 	var compact := wanted.x < FILTER_LABELS_MIN_WIDTH or Settings.text_size > 1.2
-	for button in filter_labels:
-		button.text = "" if compact else filter_labels[button]
-		button.custom_minimum_size.x = 60.0 if compact else 0.0
 	source_compact = compact
 	_refresh_source_labels()
-	volume_slider.custom_minimum_size.x = 90.0 if wanted.x < 1400.0 else 170.0
-	end_label.visible = wanted.x >= 1400.0 and Settings.text_size <= 1.2
+	var hit := VpxTheme.min_hit()
+	if clear_recent_button != null and not clear_recent_armed:
+		clear_recent_button.text = "" if compact else filter_labels.get(clear_recent_button, "Clear recent")
+		clear_recent_button.custom_minimum_size = Vector2(float(hit) if compact else 0.0, hit)
+	volume_slider.custom_minimum_size.x = 84.0 if wanted.x < 1360.0 else 130.0
+	end_label.visible = wanted.x >= 1460.0 and Settings.text_size <= 1.15
+
+
+func _apply_accessibility() -> void:
+	refresh_adaptive_layout()

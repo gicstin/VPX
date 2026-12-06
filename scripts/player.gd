@@ -18,6 +18,9 @@ const POSITION_SAVE_INTERVAL := 5.0
 const BOOKMARK_MERGE := 2.0
 const BOOKMARK_NAME_MAX := 64
 const BOOKMARK_HISTORY_MAX := 32
+const JUMP_MARKS_MAX := 16
+const JUMP_MERGE_SECONDS := 2.0
+const BOOKMARK_WORDS := ["Intro", "Outro", "Opening", "Ending", "Credits", "Scene", "Highlight", "Favourite", "Skip", "Recap", "Trailer", "Interview", "Talk", "Action", "Fight", "Music", "Song", "Dance", "Party", "Funny", "Boring", "Best", "Start", "Middle", "End", "Part 1", "Part 2", "After credits", "Bonus"]
 const CHAPTER_BACK_GRACE := 3.0
 const LOOP_MIN_LENGTH := 0.5
 const SLEEP_FADE := 20.0
@@ -72,6 +75,10 @@ var tracks: MediaTracks = MediaTracks.new()
 var chapters: Array = []
 var session_start := -1.0
 var last_jump := -1.0
+var jump_marks: Array[float] = []
+var marker_filter := ""
+var marker_filter_segments: Array[Dictionary] = []
+var marker_seek_cooldown := 0.0
 var loop_a := -1.0
 var loop_b := -1.0
 var sleep_left := 0.0
@@ -140,7 +147,9 @@ func _process(delta: float) -> void:
 	if current_path.is_empty() or paused or not is_playing():
 		return
 	if loop_b > loop_a and loop_a >= 0.0 and stream_position >= loop_b:
-		seek_to(loop_a)
+		seek_to(loop_a, false)
+	elif not marker_filter.is_empty():
+		_update_marker_filter(delta)
 	save_timer += delta
 	if save_timer >= POSITION_SAVE_INTERVAL:
 		save_timer = 0.0
@@ -334,6 +343,10 @@ func open(path: String, options := {}) -> bool:
 		load_changed.emit(load_state.duplicate(true))
 		session_start = stream_position
 		last_jump = -1.0
+		jump_marks.clear()
+		marker_filter = ""
+		marker_filter_segments.clear()
+		marker_seek_cooldown = 0.0
 		marks_changed.emit()
 	elif load_state.get("status") != "failed":
 		if image != null:
@@ -705,6 +718,154 @@ func bookmark_name(time: float) -> String:
 	return title if title is String else ""
 
 
+func active_bookmark_name(time: float) -> String:
+	var times := bookmarks()
+	for i in range(times.size() - 1, -1, -1):
+		if float(times[i]) <= time + 0.05:
+			return bookmark_name(float(times[i]))
+	return ""
+
+
+func active_mark_name(time: float) -> String:
+	for mark: float in bookmarks():
+		if absf(mark - time) <= 0.15:
+			var name := bookmark_name(mark)
+			if not name.is_empty():
+				return name
+	var ch := chapter_at(time)
+	if ch >= 0:
+		var title := chapter_title(ch)
+		if not title.is_empty():
+			return title
+	return active_bookmark_name(time)
+
+
+func named_marker_names() -> PackedStringArray:
+	var result := PackedStringArray()
+	var used := {}
+	for time: float in bookmarks():
+		var name := bookmark_name(time).strip_edges()
+		if not name.is_empty() and not used.has(name.to_lower()):
+			used[name.to_lower()] = true
+			result.append(name)
+	for chapter: Dictionary in chapters:
+		var title: String = str(chapter.get("title", "")).strip_edges()
+		if not title.is_empty() and not used.has(title.to_lower()):
+			used[title.to_lower()] = true
+			result.append(title)
+	return result
+
+
+func marker_segments(filter_name: String) -> Array[Dictionary]:
+	var query := filter_name.strip_edges().to_lower()
+	if query.is_empty():
+		return []
+	var length := get_stream_length()
+	var boundaries: Array[float] = []
+	for t: float in bookmarks():
+		boundaries.append(t)
+	for chapter: Dictionary in chapters:
+		boundaries.append(float(chapter["start"]))
+	if length > 0.0:
+		boundaries.append(length)
+	boundaries.sort()
+	var raw: Array[Dictionary] = []
+	for t: float in bookmarks():
+		var name := bookmark_name(t).strip_edges()
+		if name.to_lower() == query:
+			var end_t := _next_boundary(boundaries, t, length)
+			if end_t > t + 0.1:
+				raw.append({"start": t, "end": end_t, "title": name})
+	for i in chapters.size():
+		var title: String = str(chapters[i].get("title", "")).strip_edges()
+		if title.to_lower() == query:
+			var start_t := float(chapters[i]["start"])
+			var end_t := float(chapters[i + 1]["start"]) if i + 1 < chapters.size() else length
+			if end_t > start_t + 0.1:
+				raw.append({"start": start_t, "end": end_t, "title": title})
+	raw.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["start"]) < float(b["start"]))
+	var merged: Array[Dictionary] = []
+	for seg in raw:
+		if not merged.is_empty() and float(seg["start"]) <= float(merged[-1]["end"]) + 0.25:
+			merged[-1]["end"] = maxf(float(merged[-1]["end"]), float(seg["end"]))
+		else:
+			merged.append(seg)
+	return merged
+
+
+func _next_boundary(boundaries: Array[float], start: float, fallback: float) -> float:
+	for b in boundaries:
+		if b > start + 0.25:
+			return b
+	return fallback
+
+
+func _refresh_marker_filter_cache() -> void:
+	if marker_filter.is_empty():
+		marker_filter_segments.clear()
+		return
+	marker_filter_segments = marker_segments(marker_filter)
+	if marker_filter_segments.is_empty():
+		marker_filter = ""
+
+
+func set_marker_filter(filter_name: String) -> bool:
+	var clean := filter_name.strip_edges()
+	if clean.is_empty():
+		clear_marker_filter()
+		return true
+	var segments := marker_segments(clean)
+	if segments.is_empty():
+		return false
+	marker_filter = clean
+	marker_filter_segments = segments
+	marker_seek_cooldown = 0.0
+	var pos := stream_position
+	var inside := false
+	for seg in segments:
+		if pos >= float(seg["start"]) - 0.5 and pos < float(seg["end"]) - 0.15:
+			inside = true
+			break
+	if not inside and can_seek():
+		marker_seek_cooldown = 0.8
+		seek_to(float(segments[0]["start"]), false)
+	marks_changed.emit()
+	return true
+
+
+func clear_marker_filter() -> void:
+	if marker_filter.is_empty():
+		return
+	marker_filter = ""
+	marker_filter_segments.clear()
+	marker_seek_cooldown = 0.0
+	marks_changed.emit()
+
+
+func _update_marker_filter(delta: float) -> void:
+	if marker_seek_cooldown > 0.0:
+		marker_seek_cooldown = maxf(marker_seek_cooldown - delta, 0.0)
+		return
+	if marker_filter_segments.is_empty():
+		marker_filter_segments = marker_segments(marker_filter)
+	if marker_filter_segments.is_empty():
+		marker_filter = ""
+		marks_changed.emit()
+		return
+	var pos := stream_position
+	for i in marker_filter_segments.size():
+		var start_t := float(marker_filter_segments[i]["start"])
+		var end_t := float(marker_filter_segments[i]["end"])
+		if pos >= start_t - 0.5 and pos < end_t - 0.15:
+			return
+		if pos < start_t - 0.5:
+			marker_seek_cooldown = 0.8
+			seek_to(start_t, false)
+			return
+	marker_seek_cooldown = 0.8
+	seek_to(float(marker_filter_segments[0]["start"]), false)
+
+
 func bookmark_name_history() -> PackedStringArray:
 	var result := PackedStringArray()
 	var used := {}
@@ -764,6 +925,7 @@ func rename_bookmark(time: float, text: String) -> bool:
 		Library.erase_pref(path, "bookmark_names")
 	else:
 		Library.set_pref(path, "bookmark_names", names)
+	_refresh_marker_filter_cache()
 	marks_changed.emit()
 	return true
 
@@ -781,6 +943,7 @@ func add_bookmark() -> float:
 	times.sort()
 	Library.set_pref(path, "bookmarks", times)
 	Log.info("bookmark at %.1f s" % time)
+	_refresh_marker_filter_cache()
 	marks_changed.emit()
 	return time
 
@@ -800,6 +963,7 @@ func remove_bookmark(time: float) -> void:
 		Library.erase_pref(path, "bookmarks")
 	else:
 		Library.set_pref(path, "bookmarks", times)
+	_refresh_marker_filter_cache()
 	marks_changed.emit()
 
 
@@ -812,7 +976,12 @@ func mark_times() -> Array:
 
 
 func step_mark(direction: int) -> bool:
-	var times := mark_times()
+	var times: Array = []
+	if not marker_filter.is_empty():
+		for seg in marker_segments(marker_filter):
+			times.append(float(seg["start"]))
+	else:
+		times = mark_times()
 	if times.is_empty():
 		return false
 	var position := stream_position
@@ -1316,7 +1485,7 @@ func restart() -> void:
 		play()
 
 
-func seek_to(seconds: float) -> void:
+func seek_to(seconds: float, record_jump := true) -> void:
 	if not can_seek():
 		return
 	var target := clampf(seconds, 0.0, get_stream_length())
@@ -1327,7 +1496,13 @@ func seek_to(seconds: float) -> void:
 	observed_progress = -1
 	if not is_playing():
 		play()
-	if not is_equal_approx(last_jump, target):
+	if record_jump and not is_equal_approx(last_jump, target):
+		for i in range(jump_marks.size() - 1, -1, -1):
+			if absf(jump_marks[i] - target) < JUMP_MERGE_SECONDS:
+				jump_marks.remove_at(i)
+		jump_marks.append(target)
+		while jump_marks.size() > JUMP_MARKS_MAX:
+			jump_marks.pop_front()
 		last_jump = target
 		marks_changed.emit()
 	stream_position = target

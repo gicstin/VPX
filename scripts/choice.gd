@@ -12,6 +12,7 @@ func _build() -> void:
 	var segment := PanelContainer.new()
 	segment.theme_type_variation = &"Segment"
 	segment.size_flags_horizontal = SIZE_EXPAND_FILL
+	segment.size_flags_vertical = SIZE_SHRINK_CENTER
 	row = GridContainer.new()
 	row.columns = maxi(options.size(), 1)
 	row.add_theme_constant_override("h_separation", 4)
@@ -22,7 +23,7 @@ func _build() -> void:
 		var button := make_button(options[i], 0)
 		button.theme_type_variation = &"Chip"
 		Tooltips.set_text(button, title + ": " + options[i])
-		button.custom_minimum_size.y = ROW_HEIGHT - 8
+		button.custom_minimum_size.y = _hit_size()
 		button.toggle_mode = true
 		button.button_group = group
 		button.size_flags_horizontal = SIZE_EXPAND_FILL
@@ -34,6 +35,13 @@ func _build() -> void:
 		row.add_child(button)
 		buttons.append(button)
 	add_child(segment)
+
+
+func _on_profile_changed() -> void:
+	var hit := _hit_size()
+	for button in buttons:
+		button.custom_minimum_size.y = hit
+	_layout_options()
 
 
 func _label_expands() -> bool:

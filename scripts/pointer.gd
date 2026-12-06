@@ -42,6 +42,10 @@ const AIM_MIN_CUTOFF := 0.5
 const AIM_SPEED_GAIN := 0.2
 const AIM_SPEED_CUTOFF := 3.0
 const CLICK_UNLOCK_DEGREES := 2.5
+const DRAG_DEADZONE_DEGREES := 0.35
+const SLIDER_FINE_BAND_PX := 36.0
+const SLIDER_FINE_MAX_PX := 180.0
+const SLIDER_FINE_MIN_SCALE := 0.18
 const LASER_FREE_LENGTH := 3.0
 
 @export var panel: Node3D
@@ -87,6 +91,12 @@ var hit_panel: Node3D
 var target_viewport: SubViewport
 var pressed_viewport: SubViewport
 var pressed_panel: Node3D
+var drag_anchor_dir := Vector3.FORWARD
+var drag_anchor_uv := Vector2(-1, -1)
+var drag_moved := false
+var drag_slider: HSlider
+var drag_slider_uv := Vector2(-1, -1)
+var drag_last_raw_uv := Vector2(-1, -1)
 
 
 func _ready() -> void:
@@ -194,7 +204,8 @@ func _process(delta: float) -> void:
 		_scale_laser(LASER_FREE_LENGTH)
 		return
 	_scale_laser(global_position.distance_to(hit.point))
-	last_uv = hit.uv
+	var effective_uv: Vector2 = _filter_drag_uv(hit.uv)
+	last_uv = effective_uv
 	if active:
 		_push_motion(last_uv)
 		_hover_feedback()
@@ -239,6 +250,14 @@ func _surface_hit(surface: Node3D, surface_viewport: SubViewport, captured := fa
 	var origin := surface.to_local(ray.global_transform.origin)
 	var tip := surface.to_local(ray.to_global(ray.target_position))
 	var direction := tip - origin
+	var radius_var: Variant = surface.get("curve_radius")
+	var radius := float(radius_var) if radius_var != null else 0.0
+	if radius > 0.0:
+		return _curved_surface_hit(surface, surface_viewport, origin, direction, radius, captured)
+	return _flat_surface_hit(surface, surface_viewport, origin, direction, captured)
+
+
+func _flat_surface_hit(surface: Node3D, surface_viewport: SubViewport, origin: Vector3, direction: Vector3, captured: bool) -> Dictionary:
 	if absf(direction.z) < 0.0001:
 		return _miss()
 	var t := -origin.z / direction.z
@@ -251,6 +270,82 @@ func _surface_hit(surface: Node3D, surface_viewport: SubViewport, captured := fa
 		return _miss()
 	var point := surface.to_global(local)
 	return {"uv": uv, "point": point, "panel": surface, "viewport": surface_viewport, "distance": global_position.distance_to(point)}
+
+
+func _curved_surface_hit(surface: Node3D, surface_viewport: SubViewport, origin: Vector3, direction: Vector3, radius: float, captured: bool) -> Dictionary:
+	var ox := origin.x
+	var oz := origin.z - radius
+	var dx := direction.x
+	var dz := direction.z
+	var a := dx * dx + dz * dz
+	if a < 1e-8:
+		return _flat_surface_hit(surface, surface_viewport, origin, direction, captured) if captured else _miss()
+	var b := 2.0 * (ox * dx + oz * dz)
+	var c := ox * ox + oz * oz - radius * radius
+	var disc := b * b - 4.0 * a * c
+	if disc < 0.0:
+		return _flat_surface_hit(surface, surface_viewport, origin, direction, captured) if captured else _miss()
+	var sqrt_disc := sqrt(disc)
+	var t1 := (-b - sqrt_disc) / (2.0 * a)
+	var t2 := (-b + sqrt_disc) / (2.0 * a)
+	var size: Vector2 = surface.panel_size
+	var arc := size.x / radius
+	var fallback := _miss()
+	for t: float in [t1, t2]:
+		if t < 0.0 or t > 1.0:
+			continue
+		var local := origin + direction * t
+		var angle := atan2(local.x, radius - local.z)
+		var uv := Vector2(0.5 + angle / arc, (size.y * 0.5 - local.y) / size.y)
+		if uv.x >= 0.0 and uv.x <= 1.0 and uv.y >= 0.0 and uv.y <= 1.0:
+			var point := surface.to_global(local)
+			return {"uv": uv, "point": point, "panel": surface, "viewport": surface_viewport, "distance": global_position.distance_to(point)}
+		if captured and absf(angle) < PI * 0.5 and fallback.uv == Vector2(-1, -1):
+			var point := surface.to_global(local)
+			fallback = {"uv": uv, "point": point, "panel": surface, "viewport": surface_viewport, "distance": global_position.distance_to(point)}
+	if captured:
+		if fallback.uv != Vector2(-1, -1):
+			return fallback
+		return _flat_surface_hit(surface, surface_viewport, origin, direction, true)
+	return _miss()
+
+
+func _filter_drag_uv(raw_uv: Vector2) -> Vector2:
+	if not is_instance_valid(pressed_viewport) or raw_uv == Vector2(-1, -1):
+		return raw_uv
+	if drag_anchor_uv == Vector2(-1, -1):
+		return raw_uv
+	if not drag_moved:
+		var angle := rad_to_deg(drag_anchor_dir.angle_to(aim_direction()))
+		if angle <= DRAG_DEADZONE_DEGREES:
+			return drag_anchor_uv
+		drag_moved = true
+		drag_last_raw_uv = raw_uv
+		drag_slider_uv = drag_anchor_uv
+	if is_instance_valid(drag_slider) and target_viewport != null:
+		var canvas := Vector2(target_viewport.size_2d_override if target_viewport.size_2d_override != Vector2i.ZERO else target_viewport.size)
+		var slider_rect := drag_slider.get_global_rect()
+		var dy := absf(raw_uv.y * canvas.y - slider_rect.get_center().y)
+		var scale := 1.0
+		if dy > SLIDER_FINE_BAND_PX:
+			var t := clampf((dy - SLIDER_FINE_BAND_PX) / maxf(SLIDER_FINE_MAX_PX - SLIDER_FINE_BAND_PX, 1.0), 0.0, 1.0)
+			scale = lerpf(1.0, SLIDER_FINE_MIN_SCALE, t)
+		var delta_x := (raw_uv.x - drag_last_raw_uv.x) * scale
+		drag_last_raw_uv = raw_uv
+		drag_slider_uv = Vector2(clampf(drag_slider_uv.x + delta_x, 0.0, 1.0), raw_uv.y)
+		return drag_slider_uv
+	return raw_uv
+
+
+func _hovered_slider(dest: SubViewport) -> HSlider:
+	if dest == null:
+		return null
+	var node: Node = dest.gui_get_hovered_control()
+	while node != null:
+		if node is HSlider:
+			return node as HSlider
+		node = node.get_parent()
+	return null
 
 
 func _miss() -> Dictionary:
@@ -307,9 +402,18 @@ func _push_button(uv: Vector2, is_pressed: bool) -> void:
 	if is_pressed:
 		pressed_viewport = destination
 		pressed_panel = hit_panel
+		drag_anchor_dir = aim_direction()
+		drag_anchor_uv = uv
+		drag_last_raw_uv = uv
+		drag_slider_uv = uv
+		drag_moved = false
+		drag_slider = _hovered_slider(destination)
 	else:
 		pressed_viewport = null
 		pressed_panel = null
+		drag_anchor_uv = Vector2(-1, -1)
+		drag_moved = false
+		drag_slider = null
 	destination.push_input(event, true)
 
 

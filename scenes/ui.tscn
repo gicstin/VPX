@@ -24,10 +24,10 @@ theme_type_variation = &"Sheet"
 
 [node name="Margin" type="MarginContainer" parent="Sheet"]
 layout_mode = 2
-theme_override_constants/margin_left = 22
-theme_override_constants/margin_top = 20
-theme_override_constants/margin_right = 22
-theme_override_constants/margin_bottom = 18
+theme_override_constants/margin_left = 12
+theme_override_constants/margin_top = 12
+theme_override_constants/margin_right = 12
+theme_override_constants/margin_bottom = 12
 
 [node name="Layout" type="VBoxContainer" parent="Sheet/Margin"]
 layout_mode = 2
@@ -39,20 +39,21 @@ size_flags_vertical = 3
 theme_override_constants/separation = 20
 
 [node name="Rail" type="VBoxContainer" parent="Sheet/Margin/Layout/Body"]
+unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(228, 0)
-theme_override_constants/separation = 12
+custom_minimum_size = Vector2(224, 0)
+theme_override_constants/separation = 10
 
 [node name="Brand" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/Rail"]
 layout_mode = 2
-custom_minimum_size = Vector2(0, 52)
-theme_override_constants/separation = 12
-alignment = 1
+custom_minimum_size = Vector2(0, 46)
+theme_override_constants/separation = 10
+alignment = 0
 
 [node name="Logo" type="TextureRect" parent="Sheet/Margin/Layout/Body/Rail/Brand"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(46, 46)
+custom_minimum_size = Vector2(36, 36)
 size_flags_vertical = 4
 expand_mode = 1
 stretch_mode = 5
@@ -132,6 +133,7 @@ theme_override_constants/separation = 10
 custom_minimum_size = Vector2(48, 0)
 layout_mode = 2
 size_flags_horizontal = 3
+size_flags_vertical = 4
 theme_type_variation = &"Segment"
 
 [node name="SourceNavigation" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar/Sources"]
@@ -141,11 +143,13 @@ theme_override_constants/separation = 0
 [node name="SourceLeft" type="Button" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar/Sources/SourceNavigation"]
 unique_name_in_owner = true
 visible = false
-custom_minimum_size = Vector2(32, 48)
+custom_minimum_size = Vector2(38, 38)
 layout_mode = 2
+size_flags_vertical = 4
 tooltip_text = "Scroll sources left"
 focus_mode = 0
-flat = true
+theme_type_variation = &"FlatIcon"
+icon_alignment = 1
 
 [node name="SourceScroll" type="ScrollContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar/Sources/SourceNavigation"]
 unique_name_in_owner = true
@@ -157,16 +161,19 @@ vertical_scroll_mode = 0
 [node name="SourceRow" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar/Sources/SourceNavigation/SourceScroll"]
 unique_name_in_owner = true
 layout_mode = 2
+size_flags_vertical = 3
 theme_override_constants/separation = 4
 
 [node name="SourceRight" type="Button" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar/Sources/SourceNavigation"]
 unique_name_in_owner = true
 visible = false
-custom_minimum_size = Vector2(32, 48)
+custom_minimum_size = Vector2(38, 38)
 layout_mode = 2
+size_flags_vertical = 4
 tooltip_text = "Scroll sources right"
 focus_mode = 0
-flat = true
+theme_type_variation = &"FlatIcon"
+icon_alignment = 1
 
 [node name="BarSpacer" type="Control" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar"]
 visible = false
@@ -177,7 +184,8 @@ mouse_filter = 2
 [node name="SortButton" type="OptionButton" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/LibraryBar"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(200, 56)
+custom_minimum_size = Vector2(156, 38)
+size_flags_vertical = 4
 theme_type_variation = &"CompactOption"
 focus_mode = 0
 fit_to_longest_item = false
@@ -210,13 +218,15 @@ toggle_mode = true
 icon_alignment = 1
 
 [node name="PathBar" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library"]
+unique_name_in_owner = true
 layout_mode = 2
 theme_override_constants/separation = 8
 
 [node name="UpButton" type="Button" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/PathBar"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(56, 50)
+custom_minimum_size = Vector2(38, 38)
+size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"IconButton"
 icon_alignment = 1
@@ -224,6 +234,7 @@ icon_alignment = 1
 [node name="CrumbScroll" type="ScrollContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Library/PathBar"]
 layout_mode = 2
 size_flags_horizontal = 3
+size_flags_vertical = 4
 horizontal_scroll_mode = 3
 vertical_scroll_mode = 0
 
@@ -283,11 +294,11 @@ text = "LAYOUT"
 
 [node name="LayoutGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/LayoutGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="AutoDetect" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/LayoutGroup/Rows"]
 layout_mode = 2
@@ -340,11 +351,11 @@ text = "360° PHOTOS"
 
 [node name="PhotoGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/PhotoGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="PanoramaSource" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/PhotoGroup/Rows"]
 layout_mode = 2
@@ -376,11 +387,11 @@ text = "FLAT SCREEN"
 
 [node name="ScreenGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/ScreenSection"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/ScreenSection/ScreenGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Size" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/ScreenSection/ScreenGroup/Rows"]
 layout_mode = 2
@@ -411,11 +422,11 @@ text = "COLOUR"
 
 [node name="ColourGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/ColourGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Brightness" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/ColourGroup/Rows"]
 layout_mode = 2
@@ -474,11 +485,11 @@ text = "EDGES & PHOTOS"
 
 [node name="QualityGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/QualityGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="EdgeFade" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/QualityGroup/Rows"]
 layout_mode = 2
@@ -528,11 +539,11 @@ text = "ORIENTATION"
 
 [node name="OrientationGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Angles"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Angles/OrientationGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Yaw" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Angles/OrientationGroup/Rows"]
 layout_mode = 2
@@ -625,18 +636,101 @@ text = "BACKGROUND"
 
 [node name="BackgroundGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Background" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
 layout_mode = 2
 script = ExtResource("3")
 title = "Behind the video"
 setting = &"background"
-options = PackedStringArray("Chroma key", "Passthrough", "Black", "Cinema")
+options = PackedStringArray("Chroma key", "Passthrough", "Black", "Cinema", "Panorama")
+
+[node name="PanoramaSceneRow" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+custom_minimum_size = Vector2(0, 60)
+theme_override_constants/separation = 12
+
+[node name="PanoramaSceneLabel" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows/PanoramaSceneRow"]
+layout_mode = 2
+text = "Scene image"
+vertical_alignment = 1
+
+[node name="PanoramaSceneValue" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows/PanoramaSceneRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_type_variation = &"Hint"
+text = "None selected"
+horizontal_alignment = 2
+vertical_alignment = 1
+text_overrun_behavior = 3
+
+[node name="PanoramaChooseButton" type="Button" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows/PanoramaSceneRow"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(0, 56)
+size_flags_vertical = 4
+focus_mode = 0
+text = "Choose…"
+
+[node name="PanoramaClearButton" type="Button" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows/PanoramaSceneRow"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+custom_minimum_size = Vector2(0, 56)
+size_flags_vertical = 4
+focus_mode = 0
+text = "Clear"
+
+[node name="PanoramaExposure" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+script = ExtResource("2")
+title = "HDR exposure"
+setting = &"scene_panorama_exposure"
+min_value = -8.0
+max_value = 8.0
+step = 0.5
+fast_step = 1.0
+decimals = 1
+suffix = " EV"
+resettable = true
+
+[node name="PanoramaBrightness" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+script = ExtResource("2")
+title = "Scene brightness"
+setting = &"scene_panorama_brightness"
+min_value = 0.1
+max_value = 1.5
+step = 0.05
+fast_step = 0.2
+display_scale = 100.0
+suffix = "%"
+resettable = true
+
+[node name="PanoramaYaw" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+script = ExtResource("2")
+title = "Scene rotation"
+setting = &"scene_panorama_yaw"
+min_value = -180.0
+max_value = 180.0
+step = 5.0
+fast_step = 30.0
+suffix = "°"
+resettable = true
 
 [node name="KeyRow" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows"]
 unique_name_in_owner = true
@@ -648,6 +742,7 @@ theme_override_constants/separation = 12
 layout_mode = 2
 size_flags_horizontal = 3
 text = "Key colour"
+vertical_alignment = 1
 
 [node name="ColorSwatch" type="Panel" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/BackgroundGroup/Rows/KeyRow"]
 unique_name_in_owner = true
@@ -659,6 +754,7 @@ size_flags_vertical = 4
 unique_name_in_owner = true
 layout_mode = 2
 custom_minimum_size = Vector2(0, 56)
+size_flags_vertical = 4
 focus_mode = 0
 text = "Pick from video"
 
@@ -702,11 +798,11 @@ text = "CUT OUT A COLOUR"
 [node name="CutGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough"]
 unique_name_in_owner = true
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/CutGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Cut" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/CutGroup/Rows"]
 layout_mode = 2
@@ -759,11 +855,11 @@ text = "ALPHA MASK"
 
 [node name="MaskGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/MaskSection"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/MaskSection/MaskGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="MaskThreshold" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Passthrough/MaskSection/MaskGroup/Rows"]
 unique_name_in_owner = true
@@ -812,11 +908,11 @@ text = "PLAYBACK"
 
 [node name="PlaybackGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/PlaybackGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="Decode" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/PlaybackGroup/Rows"]
 layout_mode = 2
@@ -870,11 +966,11 @@ text = "MENU"
 
 [node name="MenuGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="HideMenu" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup/Rows"]
 layout_mode = 2
@@ -950,7 +1046,7 @@ text = "DIAGNOSTICS"
 
 [node name="InfoGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="InfoLabel" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/InfoGroup"]
 unique_name_in_owner = true
@@ -969,11 +1065,11 @@ text = "CONTROLLER"
 
 [node name="HandsGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Controls"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Controls/HandsGroup"]
 layout_mode = 2
-theme_override_constants/separation = 6
+theme_override_constants/separation = 8
 
 [node name="DragSensitivity" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Controls/HandsGroup/Rows"]
 layout_mode = 2
@@ -1015,7 +1111,7 @@ text = "CHEAT SHEET"
 
 [node name="CheatGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Controls"]
 layout_mode = 2
-theme_type_variation = &"Group"
+theme_type_variation = &"SectionCard"
 
 [node name="CheatSheet" type="GridContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Controls/CheatGroup"]
 unique_name_in_owner = true
@@ -1026,84 +1122,30 @@ columns = 2
 
 [node name="PlayerBar" type="PanelContainer" parent="Sheet/Margin/Layout"]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
 theme_type_variation = &"PlayerBar"
 
 [node name="BarRows" type="VBoxContainer" parent="Sheet/Margin/Layout/PlayerBar"]
 layout_mode = 2
-theme_override_constants/separation = 8
-
-[node name="NowRow" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows"]
-layout_mode = 2
-theme_override_constants/separation = 14
-
-[node name="NowThumb" type="TextureRect" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow"]
-unique_name_in_owner = true
-layout_mode = 2
-custom_minimum_size = Vector2(96, 54)
-size_flags_vertical = 4
-expand_mode = 1
-
-[node name="NowText" type="VBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow"]
-layout_mode = 2
-size_flags_horizontal = 3
-theme_override_constants/separation = 0
-alignment = 1
-
-[node name="NowTitle" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow/NowText"]
-unique_name_in_owner = true
-layout_mode = 2
-theme_override_font_sizes/font_size = 24
-text = "Nothing playing"
-clip_text = true
-text_overrun_behavior = 3
-
-[node name="StatsLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow/NowText"]
-unique_name_in_owner = true
-layout_mode = 2
-theme_type_variation = &"Caption"
-theme_override_font_sizes/font_size = 18
-clip_text = true
-text_overrun_behavior = 3
-
-[node name="FormatBadge" type="PanelContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow"]
-unique_name_in_owner = true
-layout_mode = 2
-size_flags_vertical = 4
-theme_type_variation = &"AccentBadge"
-
-[node name="FormatLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow/FormatBadge"]
-unique_name_in_owner = true
-layout_mode = 2
-theme_type_variation = &"AccentBadgeLabel"
-theme_override_font_sizes/font_size = 20
-
-[node name="EndTimeLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/NowRow"]
-unique_name_in_owner = true
-layout_mode = 2
-size_flags_vertical = 4
-theme_type_variation = &"Caption"
-theme_override_font_sizes/font_size = 20
-text = "end 22:32"
-horizontal_alignment = 2
-visible = false
+theme_override_constants/separation = 6
 
 [node name="SeekRow" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows"]
 layout_mode = 2
-theme_override_constants/separation = 14
+theme_override_constants/separation = 12
 
 [node name="ElapsedLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/SeekRow"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(104, 0)
-theme_override_font_sizes/font_size = 22
+custom_minimum_size = Vector2(82, 0)
+theme_type_variation = &"Caption"
 text = "0:00"
 horizontal_alignment = 2
 
 [node name="SeekSlider" type="HSlider" parent="Sheet/Margin/Layout/PlayerBar/BarRows/SeekRow"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(0, 52)
+custom_minimum_size = Vector2(0, 44)
 size_flags_horizontal = 3
 size_flags_vertical = 4
 focus_mode = 0
@@ -1113,117 +1155,166 @@ scrollable = false
 [node name="TotalLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/SeekRow"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(104, 0)
+custom_minimum_size = Vector2(82, 0)
 theme_type_variation = &"Caption"
-theme_override_font_sizes/font_size = 22
 text = "0:00"
+
+[node name="EndTimeLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/SeekRow"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+size_flags_vertical = 4
+theme_type_variation = &"Caption"
+text = "end 22:32"
+horizontal_alignment = 2
 
 [node name="ControlRow" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows"]
 layout_mode = 2
-theme_override_constants/separation = 12
+theme_override_constants/separation = 14
 
-[node name="LeftGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
+[node name="LeftMargin" type="MarginContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
 layout_mode = 2
-size_flags_horizontal = 3
-theme_override_constants/separation = 8
+theme_override_constants/margin_left = 11
 
-[node name="FavoriteGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftGroup"]
+[node name="LeftGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin"]
 layout_mode = 2
-theme_override_constants/separation = 0
+theme_override_constants/separation = 6
 
-[node name="FavoriteButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftGroup/FavoriteGroup"]
+[node name="PrevButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin/LeftGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
-size_flags_vertical = 4
-focus_mode = 0
-theme_type_variation = &"FlatIcon"
-toggle_mode = true
-icon_alignment = 1
-
-[node name="ShuffleButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftGroup"]
-unique_name_in_owner = true
-layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
-size_flags_vertical = 4
-focus_mode = 0
-theme_type_variation = &"FlatIcon"
-toggle_mode = true
-icon_alignment = 1
-
-[node name="EndButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftGroup"]
-unique_name_in_owner = true
-layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
-size_flags_vertical = 4
-focus_mode = 0
-theme_type_variation = &"FlatIcon"
-toggle_mode = true
-icon_alignment = 1
-
-[node name="EndLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftGroup"]
-unique_name_in_owner = true
-layout_mode = 2
-theme_type_variation = &"Caption"
-
-[node name="CenterGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
-layout_mode = 2
-theme_override_constants/separation = 12
-
-[node name="PrevButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
-unique_name_in_owner = true
-layout_mode = 2
-custom_minimum_size = Vector2(64, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"IconButton"
 icon_alignment = 1
 
-[node name="BackButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+[node name="BackButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin/LeftGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(64, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"IconButton"
 icon_alignment = 1
 
-[node name="PlayButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+[node name="PlayButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin/LeftGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(76, 76)
+custom_minimum_size = Vector2(54, 54)
+size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"PlayButton"
 icon_alignment = 1
 
-[node name="ForwardButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+[node name="ForwardButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin/LeftGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(64, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"IconButton"
 icon_alignment = 1
 
-[node name="NextButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+[node name="NextButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/LeftMargin/LeftGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(64, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"IconButton"
 icon_alignment = 1
 
-[node name="RightGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
+[node name="CenterGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
 layout_mode = 2
 size_flags_horizontal = 3
 theme_override_constants/separation = 10
+
+[node name="NowThumb" type="TextureRect" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+custom_minimum_size = Vector2(64, 36)
+size_flags_vertical = 4
+expand_mode = 1
+
+[node name="NowText" type="VBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 0
+alignment = 1
+
+[node name="NowTitle" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup/NowText"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Nothing playing"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="StatsLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup/NowText"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_type_variation = &"Caption"
+clip_text = true
+text_overrun_behavior = 3
+
+[node name="FormatBadge" type="PanelContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+size_flags_vertical = 4
+theme_type_variation = &"AccentBadge"
+
+[node name="FormatLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/CenterGroup/FormatBadge"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_type_variation = &"AccentBadgeLabel"
+
+[node name="RightGroup" type="HBoxContainer" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow"]
+layout_mode = 2
+theme_override_constants/separation = 6
 alignment = 2
+
+[node name="FavoriteButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(44, 44)
+size_flags_vertical = 4
+focus_mode = 0
+theme_type_variation = &"FlatIcon"
+toggle_mode = true
+icon_alignment = 1
+
+[node name="ShuffleButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(44, 44)
+size_flags_vertical = 4
+focus_mode = 0
+theme_type_variation = &"FlatIcon"
+toggle_mode = true
+icon_alignment = 1
+
+[node name="EndButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(44, 44)
+size_flags_vertical = 4
+focus_mode = 0
+theme_type_variation = &"FlatIcon"
+toggle_mode = true
+icon_alignment = 1
+
+[node name="EndLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_type_variation = &"Caption"
 
 [node name="TuneButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"FlatIcon"
@@ -1232,7 +1323,7 @@ icon_alignment = 1
 [node name="SubtitleButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"FlatIcon"
@@ -1241,7 +1332,7 @@ icon_alignment = 1
 [node name="MuteButton" type="Button" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(60, 60)
+custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
 theme_type_variation = &"FlatIcon"
@@ -1251,7 +1342,7 @@ icon_alignment = 1
 [node name="VolumeSlider" type="HSlider" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(170, 52)
+custom_minimum_size = Vector2(100, 44)
 size_flags_vertical = 4
 focus_mode = 0
 step = 5.0
@@ -1261,7 +1352,7 @@ scrollable = false
 [node name="VolumeLabel" type="Label" parent="Sheet/Margin/Layout/PlayerBar/BarRows/ControlRow/RightGroup"]
 unique_name_in_owner = true
 layout_mode = 2
-custom_minimum_size = Vector2(66, 0)
+custom_minimum_size = Vector2(54, 0)
 theme_type_variation = &"Caption"
 text = "100%"
 

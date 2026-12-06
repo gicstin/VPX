@@ -6,6 +6,7 @@ var ui
 var views: Array[Dictionary] = []
 var active := 0
 var bar: TabBar
+var add_button: Button
 var restore_serial := 0
 var pending_scroll := -1
 
@@ -13,9 +14,10 @@ var pending_scroll := -1
 func setup(owner_ui) -> void:
 	ui = owner_ui
 	name = "LibraryTabs"
+	add_theme_constant_override("separation", VpxTheme.gap_tight())
 	bar = TabBar.new()
 	bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	bar.custom_minimum_size.y = 48
+	bar.custom_minimum_size.y = VpxTheme.min_hit()
 	bar.max_tab_width = 300
 	bar.tab_close_display_policy = TabBar.CLOSE_BUTTON_SHOW_ALWAYS
 	bar.tab_changed.connect(select)
@@ -28,18 +30,30 @@ func setup(owner_ui) -> void:
 				close(index)
 				bar.accept_event())
 	add_child(bar)
-	var add := Button.new()
-	add.text = "+"
-	add.custom_minimum_size = Vector2(48, 48)
-	add.tooltip_text = "New Library tab (Ctrl+T)"
-	add.pressed.connect(new_tab)
-	add_child(add)
+	add_button = Button.new()
+	add_button.icon = VpxTheme.icon("plus", 22)
+	add_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	add_button.theme_type_variation = &"IconButton"
+	add_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	add_button.custom_minimum_size = Vector2(VpxTheme.min_hit(), VpxTheme.min_hit())
+	add_button.tooltip_text = "New Library tab (Ctrl+T)"
+	add_button.pressed.connect(new_tab)
+	add_child(add_button)
 	views.append(_snapshot())
 	_rebuild()
 	ui.file_scroll.get_v_scroll_bar().value_changed.connect(func(_value: float) -> void:
 		if pending_scroll < 0:
 			views[active] = _snapshot()
 			_save())
+
+
+func refresh_profile() -> void:
+	add_theme_constant_override("separation", VpxTheme.gap_tight())
+	var hit := VpxTheme.min_hit()
+	if bar != null:
+		bar.custom_minimum_size.y = hit
+	if add_button != null:
+		add_button.custom_minimum_size = Vector2(hit, hit)
 
 
 func restore() -> void:
@@ -109,6 +123,7 @@ func _rebuild() -> void:
 		bar.set_tab_title(index, title)
 		bar.set_tab_tooltip(index, (path if source == Settings.LibrarySource.FOLDER else title) + "\nClose tab: Ctrl+W or middle click")
 	bar.tab_close_display_policy = TabBar.CLOSE_BUTTON_SHOW_ALWAYS if views.size() > 1 else TabBar.CLOSE_BUTTON_SHOW_NEVER
+	visible = views.size() > 1
 	bar.current_tab = active
 	bar.set_block_signals(false)
 

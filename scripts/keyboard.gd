@@ -38,7 +38,7 @@ func _ready() -> void:
 	center.set_anchors_preset(PRESET_FULL_RECT)
 	add_child(center)
 	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.SURFACE, 26, 24, 20))
+	panel.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, 26, 24, 20))
 	panel.custom_minimum_size.x = PANEL_WIDTH
 	center.add_child(panel)
 	var layout := VBoxContainer.new()
@@ -210,13 +210,12 @@ func _refresh_suggestions() -> void:
 			continue
 		used[suggestion.to_lower()] = true
 		suggest_row.add_child(_suggestion(suggestion))
-	suggest_row.visible = not suggestions.is_empty()
+	suggest_row.visible = suggest_row.get_child_count() > 0
 
 
 func _suggestion(text: String) -> Button:
 	var chip := Button.new()
 	chip.text = text.left(SUGGESTION_MAX_CHARS)
-	chip.clip_text = true
 	chip.focus_mode = FOCUS_NONE
 	chip.custom_minimum_size = Vector2(0, SUGGESTION_HEIGHT)
 	chip.add_theme_font_size_override("font_size", 22)

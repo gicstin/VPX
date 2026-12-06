@@ -11,4 +11,5 @@ func _init() -> void:
 
 func _build() -> Control:
 	strip = SpiritLevel.new()
+	strip.interactive = false
 	return strip

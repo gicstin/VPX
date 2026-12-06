@@ -3,6 +3,9 @@ extends Control
 signal selected(page: Control, target: Control, heading: Control)
 signal keyboard_requested
 
+var frame: PanelContainer
+var close_button: Button
+var keyboard_button: Button
 var field: LineEdit
 var results: VBoxContainer
 var status: Label
@@ -21,12 +24,12 @@ func _ready() -> void:
 	var center := CenterContainer.new()
 	center.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	add_child(center)
-	var frame := PanelContainer.new()
-	frame.custom_minimum_size = Vector2(1040, 680)
-	frame.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.SURFACE, 22, 24, 20))
+	frame = PanelContainer.new()
+	frame.custom_minimum_size = Vector2(1040, 680) if VpxTheme.is_vr() else Vector2(860, 560)
+	frame.add_theme_stylebox_override("panel", VpxTheme.elevated_bar_style(22, 24, 20))
 	center.add_child(frame)
 	var body := VBoxContainer.new()
-	body.add_theme_constant_override("separation", 12)
+	body.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	frame.add_child(body)
 	var header := HBoxContainer.new()
 	body.add_child(header)
@@ -34,26 +37,28 @@ func _ready() -> void:
 	title.text = "Search settings"
 	title.size_flags_horizontal = SIZE_EXPAND_FILL
 	header.add_child(title)
-	var close := Button.new()
-	close.text = "Close"
-	close.custom_minimum_size.y = 54
-	close.pressed.connect(self.close)
-	header.add_child(close)
+	close_button = Button.new()
+	close_button.text = "Close"
+	close_button.custom_minimum_size.y = VpxTheme.min_hit()
+	close_button.pressed.connect(self.close)
+	header.add_child(close_button)
 	var input := HBoxContainer.new()
+	input.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	body.add_child(input)
 	field = LineEdit.new()
 	field.placeholder_text = "Search settings, controls and actions"
 	field.clear_button_enabled = true
-	field.custom_minimum_size.y = 60
+	field.custom_minimum_size.y = VpxTheme.row_height()
 	field.size_flags_horizontal = SIZE_EXPAND_FILL
 	field.text_changed.connect(func(_text: String) -> void: _refresh())
 	field.text_submitted.connect(func(_text: String) -> void: _focus_result())
 	input.add_child(field)
-	var keyboard := Button.new()
-	keyboard.text = "Keyboard"
-	Tooltips.set_text(keyboard, "Search settings with the on-screen keyboard")
-	keyboard.pressed.connect(func() -> void: keyboard_requested.emit())
-	input.add_child(keyboard)
+	keyboard_button = Button.new()
+	keyboard_button.text = "Keyboard"
+	keyboard_button.custom_minimum_size.y = VpxTheme.row_height()
+	Tooltips.set_text(keyboard_button, "Search settings with the on-screen keyboard")
+	keyboard_button.pressed.connect(func() -> void: keyboard_requested.emit())
+	input.add_child(keyboard_button)
 	status = Label.new()
 	status.theme_type_variation = &"Hint"
 	body.add_child(status)
@@ -68,11 +73,25 @@ func _ready() -> void:
 		margin.add_theme_constant_override("margin_" + side, VpxTheme.FOCUS_ROOM)
 	scroll.add_child(margin)
 	VpxTheme.bleed_scroll(scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
-	VpxTheme.scroll_fade(scroll, 16.0, VpxTheme.SURFACE)
+	VpxTheme.scroll_fade(scroll, 16.0, VpxTheme.SURFACE_1)
 	results = VBoxContainer.new()
 	results.size_flags_horizontal = SIZE_EXPAND_FILL
-	results.add_theme_constant_override("separation", 8)
+	results.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	margin.add_child(results)
+
+
+func refresh_profile() -> void:
+	if frame != null:
+		frame.custom_minimum_size = Vector2(1040, 680) if VpxTheme.is_vr() else Vector2(860, 560)
+		frame.add_theme_stylebox_override("panel", VpxTheme.elevated_bar_style(22, 24, 20))
+	if close_button != null:
+		close_button.custom_minimum_size.y = VpxTheme.min_hit()
+	if field != null:
+		field.custom_minimum_size.y = VpxTheme.row_height()
+	if keyboard_button != null:
+		keyboard_button.custom_minimum_size.y = VpxTheme.row_height()
+	if results != null:
+		results.add_theme_constant_override("separation", VpxTheme.gap_inner())
 
 
 func open(source: Control) -> void:
@@ -103,7 +122,8 @@ func _index(node: Node, page: Control) -> void:
 	var children := node.get_children()
 	for i in children.size():
 		var child: Node = children[i]
-		if child is Label and child.theme_type_variation == &"SectionTitle" and i + 1 < children.size():
+		var is_section: bool = (child is Label and child.theme_type_variation == &"SectionTitle") or (child is Button and child.theme_type_variation == &"CollapsibleHeader")
+		if is_section and i + 1 < children.size():
 			var target := children[i + 1] as Control
 			if target != null:
 				var terms := _terms(target, true)
@@ -134,13 +154,33 @@ func _normalize(text: String) -> String:
 	return text.to_lower().replace("colour", "color").replace("favourite", "favorite").replace("visualiser", "visualizer").replace("\n", " ")
 
 
+func _is_accordion_group(node: Control) -> bool:
+	return node is PanelContainer and node.get_child_count() > 0 and node.get_child(0).has_meta("accordion_header")
+
+
 func _available(target: Control, page: Control) -> bool:
 	var node := target
-	while node != page:
-		if not node.visible:
+	while node != null and node != page:
+		if not node.visible and not _is_accordion_group(node) and not node.get_meta("vr_only", false):
 			return false
 		node = node.get_parent() as Control
 	return true
+
+
+static func expand_ancestors(target: Control, page: Control) -> void:
+	var node := target
+	while node != null and node != page:
+		if node.get_meta("vr_only", false):
+			node.visible = true
+		if node.has_meta("accordion_header"):
+			var header := node.get_meta("accordion_header") as Button
+			if header != null and not header.button_pressed:
+				header.button_pressed = true
+		elif node is PanelContainer and node.get_child_count() > 0 and node.get_child(0).has_meta("accordion_header"):
+			var header := node.get_child(0).get_meta("accordion_header") as Button
+			if header != null and not header.button_pressed:
+				header.button_pressed = true
+		node = node.get_parent() as Control
 
 
 func _matching_target(node: Control, words: PackedStringArray) -> Control:
@@ -195,9 +235,10 @@ func _refresh() -> void:
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		button.clip_text = true
 		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-		button.custom_minimum_size.y = 88
+		button.custom_minimum_size.y = 88 if VpxTheme.is_vr() else 68
 		button.disabled = not available
 		button.pressed.connect(func() -> void:
+			expand_ancestors(target, page)
 			close()
 			selected.emit(page, target, heading))
 		results.add_child(button)

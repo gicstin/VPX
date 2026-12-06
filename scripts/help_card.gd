@@ -30,7 +30,7 @@ func _init() -> void:
 
 func _build() -> Control:
 	var root := PanelContainer.new()
-	root.add_theme_stylebox_override("panel", VpxTheme.flat(Color(VpxTheme.BACKGROUND, CARD_ALPHA), 20, 24, 12))
+	root.add_theme_stylebox_override("panel", VpxTheme.outlined(Color(VpxTheme.SURFACE_1, CARD_ALPHA), VpxTheme.RIM_BORDER, 1, 20, 24, 12))
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", 8)
 	root.add_child(column)

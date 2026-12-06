@@ -2,16 +2,52 @@ extends RefCounted
 
 
 static func section(parent: Control, title: String) -> VBoxContainer:
+	return section_card(parent, title)
+
+
+static func section_card(parent: Control, title: String, subtitle := "") -> VBoxContainer:
 	var label := Label.new()
 	label.text = title.to_upper()
 	label.theme_type_variation = &"SectionTitle"
 	parent.add_child(label)
 	var group := PanelContainer.new()
-	group.theme_type_variation = &"Group"
+	group.theme_type_variation = &"SectionCard"
 	parent.add_child(group)
 	var rows := VBoxContainer.new()
-	rows.add_theme_constant_override("separation", 6)
+	rows.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	group.add_child(rows)
+	if not subtitle.is_empty():
+		hint(rows, subtitle)
+	return rows
+
+
+static func collapsible_section(parent: Control, title: String, expanded := false) -> VBoxContainer:
+	var wrapper := VBoxContainer.new()
+	wrapper.add_theme_constant_override("separation", VpxTheme.gap_tight())
+	parent.add_child(wrapper)
+	var header := Button.new()
+	header.theme_type_variation = &"CollapsibleHeader"
+	header.toggle_mode = true
+	header.button_pressed = expanded
+	header.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	header.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
+	header.text = title.to_upper()
+	header.icon = VpxTheme.icon("chevron_down" if expanded else "chevron_right", 20 if VpxTheme.is_vr() else 16)
+	header.custom_minimum_size.y = VpxTheme.min_hit()
+	header.focus_mode = Control.FOCUS_NONE
+	wrapper.add_child(header)
+	var group := PanelContainer.new()
+	group.theme_type_variation = &"SectionCard"
+	group.visible = expanded
+	wrapper.add_child(group)
+	var rows := VBoxContainer.new()
+	rows.add_theme_constant_override("separation", VpxTheme.gap_inner())
+	group.add_child(rows)
+	rows.set_meta("accordion_header", header)
+	rows.set_meta("accordion_group", group)
+	header.toggled.connect(func(on: bool) -> void:
+		group.visible = on
+		header.icon = VpxTheme.icon("chevron_down" if on else "chevron_right", 20 if VpxTheme.is_vr() else 16))
 	return rows
 
 
@@ -27,8 +63,15 @@ static func stepper(parent: Control, title: String, setting: StringName, min_val
 	row.decimals = options.get("decimals", 0)
 	row.suffix = options.get("suffix", "")
 	row.resettable = options.get("resettable", false)
+	row.show_slider = options.get("slider", false)
 	parent.add_child(row)
 	return row
+
+
+static func slider_stepper(parent: Control, title: String, setting: StringName, min_value: float, max_value: float, step: float, options := {}) -> Stepper:
+	var opts := options.duplicate()
+	opts["slider"] = true
+	return stepper(parent, title, setting, min_value, max_value, step, opts)
 
 
 static func choice(parent: Control, title: String, setting: StringName, options: PackedStringArray) -> Choice:

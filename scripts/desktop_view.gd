@@ -1,10 +1,15 @@
 extends CanvasLayer
 
 const SeekPreviews := preload("res://scripts/seek_previews.gd")
-const MENU_FILL := 0.94
+const MENU_FILL := 0.97
+const MIN_CANVAS := Vector2(960.0, 560.0)
+const MAX_CANVAS := Vector2(2048.0, 1280.0)
+const MAX_BACKING := Vector2(4096.0, 2560.0)
+const SUPERSAMPLE := 2.0
 const MENU_REVEAL_SCALE := 0.97
 const BACKDROP_ALPHA := 0.4
 const OSD_BOTTOM_MARGIN := 0.04
+const OSD_TOP_MARGIN := 0.035
 const LOOK_SPEED := 0.003
 const CLICK_SLOP := 6.0
 const CURSOR_IDLE_SECONDS := 2.0
@@ -49,6 +54,8 @@ var idle := 0.0
 var osd_cooldown := 0.0
 var sphere_fov := SPHERE_FOV
 var resync_frames := 0
+var last_canvas := Vector2i.ZERO
+var last_backing := Vector2i.ZERO
 
 
 func _ready() -> void:
@@ -184,21 +191,53 @@ func _process(delta: float) -> void:
 			_position_seek_preview()
 
 
+func _sync_viewport(window: Vector2) -> void:
+	if not main.desktop_mode or main.get_viewport().use_xr:
+		return
+	var fill := (window * MENU_FILL).floor()
+	var ui_scale_pref := clampf(Settings.ui_size, 0.8, 1.25)
+	var logical := Vector2(
+		clampf(fill.x / ui_scale_pref, MIN_CANVAS.x, MAX_CANVAS.x),
+		clampf(fill.y / ui_scale_pref, MIN_CANVAS.y, MAX_CANVAS.y)
+	).round()
+	var fit := minf(fill.x / logical.x, fill.y / logical.y)
+	var display := (logical * fit).round()
+	var raw_backing := display * SUPERSAMPLE
+	var cap := minf(1.0, minf(MAX_BACKING.x / maxf(raw_backing.x, 1.0), MAX_BACKING.y / maxf(raw_backing.y, 1.0)))
+	var backing := (raw_backing * cap).round()
+	var logical_i := Vector2i(maxi(int(logical.x), 1), maxi(int(logical.y), 1))
+	var backing_i := Vector2i(maxi(int(backing.x), 1), maxi(int(backing.y), 1))
+	if ui_viewport.msaa_2d != Viewport.MSAA_4X:
+		ui_viewport.msaa_2d = Viewport.MSAA_4X
+	var changed := ui_viewport.size_2d_override != logical_i or ui_viewport.size != backing_i
+	if not changed:
+		return
+	last_canvas = logical_i
+	last_backing = backing_i
+	ui_viewport.size_2d_override = logical_i
+	ui_viewport.size = backing_i
+	if main.ui != null and main.ui.has_method("refresh_adaptive_layout"):
+		main.ui.call("refresh_adaptive_layout")
+
+
 func ui_scale(window: Vector2) -> float:
-	var canvas := Vector2(ui_viewport.size_2d_override)
-	return minf(window.x / canvas.x, window.y / canvas.y) * MENU_FILL
+	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
+	var fill := (window * MENU_FILL).floor()
+	return minf(fill.x / canvas.x, fill.y / canvas.y)
 
 
 func _layout_menu(window: Vector2) -> void:
+	_sync_viewport(window)
 	var shown: bool = panel.visible
 	menu_rect.visible = shown
 	backdrop.visible = shown
 	if not shown:
 		return
 	var reveal: float = panel.reveal
-	var canvas := Vector2(ui_viewport.size_2d_override)
-	menu_rect.size = canvas * ui_scale(window) * lerpf(MENU_REVEAL_SCALE, 1.0, reveal)
-	menu_rect.position = ((window - menu_rect.size) * 0.5).round()
+	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
+	var display := (canvas * ui_scale(window)).round()
+	menu_rect.size = display if reveal >= 0.999 else (display * lerpf(MENU_REVEAL_SCALE, 1.0, reveal)).round()
+	menu_rect.position = ((window - menu_rect.size) * 0.5).floor()
 	menu_rect.modulate.a = panel.base_opacity * reveal
 	backdrop.size = window
 	backdrop.color.a = BACKDROP_ALPHA * reveal
@@ -208,8 +247,10 @@ func _layout_osd(window: Vector2) -> void:
 	osd_rect.visible = osd.visible
 	if not osd.visible:
 		return
-	osd_rect.size = Vector2(osd.viewport.size_2d_override) * ui_scale(window)
-	osd_rect.position = Vector2((window.x - osd_rect.size.x) * 0.5, window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y).round()
+	var osd_scale := clampf(minf(window.x / 1554.0, window.y / 960.0) * Settings.ui_size, 0.55, 1.25)
+	osd_rect.size = (Vector2(osd.viewport.size_2d_override) * osd_scale).round()
+	var y := clampf(window.y * OSD_TOP_MARGIN, 16.0, 36.0) if not osd.progress.visible else window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y
+	osd_rect.position = Vector2((window.x - osd_rect.size.x) * 0.5, y).round()
 	osd_rect.modulate.a = osd.opacity
 
 
@@ -294,7 +335,9 @@ func _menu_input(mouse: InputEventMouse) -> bool:
 	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
 		menu_pressed = button.pressed
 	var rect := menu_rect.get_rect()
-	var canvas := Vector2(ui_viewport.size_2d_override)
+	if rect.size.x < 1.0 or rect.size.y < 1.0:
+		return true
+	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
 	var forwarded := mouse.duplicate() as InputEventMouse
 	forwarded.position = (mouse.position - rect.position) / rect.size * canvas
 	forwarded.global_position = forwarded.position
@@ -446,19 +489,47 @@ func _seek_at(position: Vector2, force := false) -> void:
 
 
 func _update_seek_preview(position: Vector2) -> void:
-	if not Settings.seek_previews or panel.visible or not _over_osd(position) or not _near_seek_bar(position):
+	var has_marks := not player.bookmarks().is_empty() or not player.chapters.is_empty()
+	if (not Settings.seek_previews and not has_marks) or panel.visible or not _over_osd(position) or not _near_seek_bar(position):
 		_hide_seek_preview()
 		return
-	previews.prepare(player)
-	if previews.path != player.current_path or previews.path.is_empty():
+	var length := player.get_stream_length()
+	if length <= 0.0:
 		_hide_seek_preview()
 		return
+	if Settings.seek_previews:
+		previews.prepare(player)
 	var bar: Rect2 = osd.progress.get_global_rect()
-	var fraction := clampf((_osd_local(position).x - bar.position.x) / maxf(bar.size.x, 1.0), 0.0, 1.0)
-	preview_time = fraction * player.get_stream_length()
+	var local_x := _osd_local(position).x - bar.position.x
+	var fraction := clampf(local_x / maxf(bar.size.x, 1.0), 0.0, 1.0)
+	preview_time = fraction * length
+	var snapped := -1.0
+	var best_px := 12.0
+	for mark: float in player.bookmarks():
+		var px := absf(local_x - clampf(mark / length, 0.0, 1.0) * bar.size.x)
+		if px < best_px:
+			best_px = px
+			snapped = mark
+	if snapped < 0.0:
+		for ch: Dictionary in player.chapters:
+			var st := float(ch["start"])
+			if st <= 0.5:
+				continue
+			var px := absf(local_x - clampf(st / length, 0.0, 1.0) * bar.size.x)
+			if px < best_px:
+				best_px = px
+				snapped = st
+	if snapped >= 0.0:
+		preview_time = snapped
 	var total := int(preview_time)
-	preview_label.text = "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]
-	_show_preview_frame()
+	var time_text := "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]
+	var mark_name := player.active_mark_name(preview_time)
+	preview_label.text = "%s  ·  %s" % [time_text, mark_name.left(28)] if not mark_name.is_empty() else time_text
+	if Settings.seek_previews and previews.path == player.current_path and not previews.path.is_empty():
+		preview_image.visible = true
+		_show_preview_frame()
+	else:
+		preview_image.visible = false
 	preview_panel.visible = true
 	preview_panel.reset_size()
 	_position_seek_preview()

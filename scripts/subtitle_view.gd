@@ -21,9 +21,10 @@ const BOLD_EMBOLDEN := 0.7
 const OUTLINE_RATIO := 0.14
 const RENDER_PASSES := 2
 const EYE_DISTANCE := 0.063
-const MAX_LIFT := 1.2
-const LIFT_APPROACH := 8.0
-const LIFT_RECEDE := 1.5
+const MAX_LIFT := 0.65
+const AUTO_MARGIN := 0.06
+const LIFT_APPROACH := 4.5
+const LIFT_RECEDE := 2.5
 
 var player: VPXPlayer
 var screen: MeshInstance3D
@@ -115,12 +116,14 @@ func _make_label(grow: Control.GrowDirection) -> RichTextLabel:
 
 
 func _process(delta: float) -> void:
-	var cues: Array = player.tracks.active_cues() if screen.visible and not suppressed and not player.current_path.is_empty() else []
+	var screen_shown: bool = screen.visible or bool(screen.get("hidden_by_layer"))
+	var cues: Array = player.tracks.active_cues() if screen_shown and not suppressed and not player.current_path.is_empty() else []
 	if cues.is_empty():
 		if visible:
 			visible = false
 			shown_key = ""
 			textures.clear()
+		lift = 0.0
 		screen.depth_probe.wanted = false
 		return
 	_update_geometry()
@@ -129,6 +132,7 @@ func _process(delta: float) -> void:
 	if size_format_key != format_key:
 		size_format_key = format_key
 		shown_key = ""
+		lift = 0.0
 	var key := _cue_key(cues)
 	if key != shown_key:
 		shown_key = key
@@ -254,7 +258,10 @@ func _place(delta: float) -> void:
 	if _flat():
 		var base := screen.global_transform.translated_local(Vector3(0.0, 0.0, SURFACE_LIFT))
 		var target := _target_lift()
-		lift = lerpf(lift, target, 1.0 - exp(-delta * (LIFT_APPROACH if target > lift else LIFT_RECEDE)))
+		if not _depth_enabled():
+			lift = 0.0
+		else:
+			lift = lerpf(lift, target, 1.0 - exp(-delta * (LIFT_APPROACH if target > lift else LIFT_RECEDE)))
 		var head := camera.global_position
 		var shrink := 1.0 - lift / maxf(head.distance_to(base.origin), 0.5)
 		global_transform = Transform3D(base.basis.scaled(Vector3.ONE * shrink), head + (base.origin - head) * shrink)
@@ -285,7 +292,9 @@ func _target_lift() -> float:
 	var probe: DepthProbe = screen.depth_probe
 	if Settings.subtitle_depth_auto and probe.valid:
 		var shift: float = probe.disparity + Settings.stereo_depth / maxf(Settings.screen_size, 1.0)
-		total += scene_lift(screen.displayed_zoom * shift * picture.x, camera.global_position.distance_to(screen.global_position))
+		var probe_lift := scene_lift(screen.displayed_zoom * shift * picture.x, camera.global_position.distance_to(screen.global_position))
+		if probe_lift > 0.0:
+			total = maxf(total, probe_lift + AUTO_MARGIN)
 	return minf(total, MAX_LIFT)
 
 

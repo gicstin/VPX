@@ -5,7 +5,7 @@ const COLUMNS := 16
 const INTERVAL := 0.2
 const D_MIN := -0.08
 const D_MAX := 0.03
-const MIN_COLUMNS := 2
+const MIN_COLUMNS := 4
 const MIN_ROW_SHARE := 0.25
 const STALE_AFTER := 1.5
 
@@ -37,6 +37,7 @@ func configure(swapped: bool) -> void:
 	material.set_shader_parameter("stereo_layout", Settings.stereo)
 	material.set_shader_parameter("swap_eyes", swapped)
 	material.set_shader_parameter("crop", Settings.crop_rect())
+	material.set_shader_parameter("alpha_mask", Settings.alpha_mask)
 	probed_serial = -1
 
 
@@ -73,4 +74,4 @@ func _on_bytes(bytes: PackedByteArray, swapped: bool) -> void:
 	found.sort()
 	valid = found.size() >= MIN_COLUMNS
 	if valid:
-		disparity = found[1]
+		disparity = found[found.size() / 4]

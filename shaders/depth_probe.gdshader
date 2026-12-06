@@ -6,6 +6,7 @@ render_mode blend_disabled;
 uniform int stereo_layout = 0;
 uniform bool swap_eyes = false;
 uniform vec4 crop = vec4(0.0);
+uniform int alpha_mask = 0;
 
 const int COLUMNS = 16;
 const int ROWS = 4;
@@ -30,6 +31,8 @@ vec2 eye_uv(vec2 uv, bool right_view)
 {
 	bool right = right_view != swap_eyes;
 	uv = crop.xy + clamp(uv, 0.0, 1.0) * (1.0 - crop.xy - crop.zw);
+	if (alpha_mask == 1)
+		uv.y *= 0.5;
 	if (stereo_layout == 1)
 		return vec2(uv.x * 0.5 + (right ? 0.5 : 0.0), uv.y);
 	if (stereo_layout == 2)

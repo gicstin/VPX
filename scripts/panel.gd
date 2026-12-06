@@ -4,8 +4,10 @@ const REST_BELOW_GAZE := 11.0
 const PITCH_LIMIT := 40.0
 const REVEAL_RATE := 20.0
 const REVEAL_SCALE := 0.97
+const CURVE_SEGMENTS := 32
 
-@export var panel_size := Vector2(1.9425, 1.2)
+@export var panel_size := Vector2(1.8, 1.112)
+@export var curve_radius := 1.9
 @export var viewport: SubViewport
 
 var base_opacity := 1.0
@@ -17,16 +19,70 @@ var closing := false
 
 
 func _ready() -> void:
-	var mesh := QuadMesh.new()
-	mesh.size = panel_size
-	quad.mesh = mesh
+	quad.mesh = _build_mesh()
 	var material := ShaderMaterial.new()
 	material.shader = preload("res://shaders/ui_panel.gdshader")
 	material.set_shader_parameter("panel_texture", viewport.get_texture())
 	quad.material_override = material
 	material.render_priority = 16
+	_update_collision()
+
+
+func _build_mesh() -> Mesh:
+	if curve_radius <= 0.0:
+		var flat := QuadMesh.new()
+		flat.size = panel_size
+		return flat
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var half_h := panel_size.y * 0.5
+	var arc := panel_size.x / curve_radius
+	var tops: Array[Vector3] = []
+	var bottoms: Array[Vector3] = []
+	var normals: Array[Vector3] = []
+	var us: Array[float] = []
+	for i in CURVE_SEGMENTS + 1:
+		var u := float(i) / float(CURVE_SEGMENTS)
+		var angle := (u - 0.5) * arc
+		var x := curve_radius * sin(angle)
+		var z := curve_radius * (1.0 - cos(angle))
+		tops.append(Vector3(x, half_h, z))
+		bottoms.append(Vector3(x, -half_h, z))
+		normals.append(Vector3(-sin(angle), 0.0, cos(angle)))
+		us.append(u)
+	for i in CURVE_SEGMENTS:
+		st.set_normal(normals[i])
+		st.set_uv(Vector2(us[i], 0.0))
+		st.add_vertex(tops[i])
+		st.set_normal(normals[i + 1])
+		st.set_uv(Vector2(us[i + 1], 0.0))
+		st.add_vertex(tops[i + 1])
+		st.set_normal(normals[i + 1])
+		st.set_uv(Vector2(us[i + 1], 1.0))
+		st.add_vertex(bottoms[i + 1])
+		st.set_normal(normals[i])
+		st.set_uv(Vector2(us[i], 0.0))
+		st.add_vertex(tops[i])
+		st.set_normal(normals[i + 1])
+		st.set_uv(Vector2(us[i + 1], 1.0))
+		st.add_vertex(bottoms[i + 1])
+		st.set_normal(normals[i])
+		st.set_uv(Vector2(us[i], 1.0))
+		st.add_vertex(bottoms[i])
+	return st.commit()
+
+
+func _update_collision() -> void:
 	var box := BoxShape3D.new()
-	box.size = Vector3(panel_size.x, panel_size.y, 0.002)
+	if curve_radius > 0.0:
+		var half_arc := minf(panel_size.x * 0.5 / curve_radius, PI * 0.49)
+		var chord := 2.0 * curve_radius * sin(half_arc)
+		var sagitta := curve_radius * (1.0 - cos(half_arc))
+		box.size = Vector3(chord + 0.02, panel_size.y + 0.02, sagitta + 0.04)
+		shape.position = Vector3(0.0, 0.0, sagitta * 0.5)
+	else:
+		box.size = Vector3(panel_size.x, panel_size.y, 0.002)
+		shape.position = Vector3.ZERO
 	shape.shape = box
 
 

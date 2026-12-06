@@ -12,29 +12,72 @@ const COMPACT_BUTTON_WIDTH := 60
 @export var compact := false
 
 var stale := false
+var title_label: Label
 
 
 func _ready() -> void:
-	custom_minimum_size.y = ROW_HEIGHT
-	add_theme_constant_override("separation", 12)
+	custom_minimum_size.y = _row_height()
+	add_theme_constant_override("separation", VpxTheme.gap_inner())
 	if compact:
 		alignment = ALIGNMENT_CENTER
 	if not title.is_empty():
-		var label := Label.new()
-		label.text = title
-		label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		label.custom_minimum_size.x = COMPACT_LABEL_WIDTH if compact else LABEL_WIDTH
+		title_label = Label.new()
+		title_label.text = title
+		title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		title_label.size_flags_vertical = SIZE_FILL
+		title_label.custom_minimum_size.x = _label_width()
+		_apply_label_padding()
 		if not compact:
-			label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			label.tooltip_text = title
+			title_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			title_label.tooltip_text = title
 		if _label_expands() and not compact:
-			label.size_flags_horizontal = SIZE_EXPAND_FILL
-		add_child(label)
+			title_label.size_flags_horizontal = SIZE_EXPAND_FILL
+		add_child(title_label)
 	_build()
 	if setting != &"":
 		Settings.changed.connect(_on_settings_changed)
 		visibility_changed.connect(_on_visibility_changed)
 		_pull()
+
+
+func refresh_profile() -> void:
+	custom_minimum_size.y = _row_height()
+	add_theme_constant_override("separation", VpxTheme.gap_inner())
+	if title_label != null:
+		title_label.custom_minimum_size.x = _label_width()
+		_apply_label_padding()
+	_on_profile_changed()
+
+
+func _apply_label_padding() -> void:
+	if title_label == null:
+		return
+	var pad_v := 6 if VpxTheme.is_vr() else 4
+	var box := StyleBoxEmpty.new()
+	box.content_margin_top = pad_v
+	box.content_margin_bottom = pad_v
+	title_label.add_theme_stylebox_override("normal", box)
+
+
+func _on_profile_changed() -> void:
+	pass
+
+
+func _row_height() -> int:
+	return VpxTheme.row_height()
+
+
+func _hit_size() -> int:
+	return VpxTheme.min_hit()
+
+
+func _label_width() -> int:
+	return COMPACT_LABEL_WIDTH if compact else (LABEL_WIDTH if VpxTheme.is_vr() else 250)
+
+
+func _button_width() -> int:
+	var base := COMPACT_BUTTON_WIDTH if compact else (72 if VpxTheme.is_vr() else 48)
+	return maxi(_hit_size(), base)
 
 
 func _build() -> void:
@@ -71,7 +114,9 @@ func _label_expands() -> bool:
 func make_button(text: String, width: int) -> Button:
 	var button := Button.new()
 	button.text = text
-	button.custom_minimum_size = Vector2(width, ROW_HEIGHT)
+	var min_w := maxi(width, _hit_size()) if width > 0 else 0
+	button.custom_minimum_size = Vector2(min_w, _hit_size())
+	button.size_flags_vertical = SIZE_SHRINK_CENTER
 	button.focus_mode = FOCUS_NONE
 	return button
 

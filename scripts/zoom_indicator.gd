@@ -31,7 +31,7 @@ func _ready() -> void:
 
 func _build() -> Control:
 	var root := PanelContainer.new()
-	root.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.OVERLAY, 22, 24, 12))
+	root.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.OVERLAY, VpxTheme.RIM_BORDER, 1, 22, 24, 12))
 	var rows := VBoxContainer.new()
 	rows.add_theme_constant_override("separation", 8)
 	root.add_child(rows)

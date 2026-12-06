@@ -144,7 +144,26 @@ func _process(delta: float) -> void:
 func _geometry_key() -> String:
 	if Settings.projection != Settings.ProjectionMode.FLAT:
 		return "sphere"
-	return "flat %d %.5f %s %d" % [Settings.stereo, player.content_aspect(), Settings.screen_curve > 0.001, _flat_tiles()]
+	return "flat %d %.5f %.1f %s %d" % [Settings.stereo, player.content_aspect(), snappedf(Settings.flat_rotation, 0.1), Settings.screen_curve > 0.001, _flat_tiles()]
+
+
+func flat_source_aspect() -> float:
+	var aspect := player.content_aspect()
+	if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE:
+		aspect *= 0.5
+	elif Settings.stereo == Settings.Stereo.OVER_UNDER:
+		aspect *= 2.0
+	return maxf(aspect, 0.05)
+
+
+func flat_rotated_aspect() -> float:
+	var src := flat_source_aspect()
+	if absf(Settings.flat_rotation) <= 0.001:
+		return src
+	var theta := deg_to_rad(Settings.flat_rotation)
+	var c := absf(cos(theta))
+	var s := absf(sin(theta))
+	return (src * c + s) / maxf(src * s + c, 0.05)
 
 
 func _flat_tiles() -> int:
@@ -158,7 +177,7 @@ func refresh() -> void:
 		if key == "sphere":
 			mesh = _sphere_mesh()
 		else:
-			mesh = _flat_mesh(player.content_aspect())
+			mesh = _flat_mesh(flat_rotated_aspect())
 	apply_angles()
 	mesh.surface_set_material(0, material)
 	material.render_priority = -16
@@ -185,6 +204,10 @@ func refresh() -> void:
 	material.set_shader_parameter("stereo_vertical", float(Settings.stereo_vertical))
 	material.set_shader_parameter("picture_zoom", displayed_zoom)
 	material.set_shader_parameter("flat_repeat", _flat_tiles())
+	material.set_shader_parameter("flat_rotation", float(Settings.flat_rotation))
+	material.set_shader_parameter("flat_source_aspect", flat_source_aspect())
+	material.set_shader_parameter("flat_flip_h", Settings.flat_flip_h)
+	material.set_shader_parameter("flat_flip_v", Settings.flat_flip_v)
 	material.set_shader_parameter("photo_pan", Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
 	material.set_shader_parameter("alpha_mask", Settings.AlphaMask.NONE if player.is_image() else Settings.alpha_mask)
 	material.set_shader_parameter("mask_threshold", float(Settings.mask_threshold))
@@ -203,11 +226,7 @@ func refresh() -> void:
 
 func _flat_mesh(aspect: float) -> QuadMesh:
 	var quad := QuadMesh.new()
-	if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE:
-		aspect *= 0.5
-	elif Settings.stereo == Settings.Stereo.OVER_UNDER:
-		aspect *= 2.0
-	quad.size = Vector2(Settings.flat_screen_width(), Settings.flat_screen_width() / aspect) * float(_flat_tiles())
+	quad.size = Vector2(Settings.flat_screen_width(), Settings.flat_screen_width() / maxf(aspect, 0.05)) * float(_flat_tiles())
 	if Settings.screen_curve > 0.001 and _flat_tiles() == 1:
 		quad.subdivide_width = CURVE_SEGMENTS
 	return quad
@@ -441,6 +460,20 @@ func hit_from_ray(world_origin: Vector3, world_dir: Vector3) -> Dictionary:
 				return {"ok": false}
 			local = origin + direction * t
 			view_uv = Vector2((local.x + size.x * 0.5) / size.x, (size.y * 0.5 - local.y) / size.y)
+		if Settings.flat_flip_h:
+			view_uv.x = 1.0 - view_uv.x
+		if Settings.flat_flip_v:
+			view_uv.y = 1.0 - view_uv.y
+		if absf(Settings.flat_rotation) > 0.001:
+			var theta := deg_to_rad(Settings.flat_rotation)
+			var c := cos(theta)
+			var s := sin(theta)
+			var src_a := flat_source_aspect()
+			var w_rot := src_a * absf(c) + absf(s)
+			var h_rot := src_a * absf(s) + absf(c)
+			var q := (view_uv - Vector2(0.5, 0.5)) * Vector2(w_rot, h_rot)
+			var src := Vector2(q.x * c + q.y * s, -q.x * s + q.y * c)
+			view_uv = Vector2(0.5 + src.x / src_a, 0.5 + src.y)
 	else:
 		var d := direction.normalized()
 		var b := origin.dot(d)

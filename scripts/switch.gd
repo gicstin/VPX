@@ -7,26 +7,54 @@ const ICON_ROLES := ["icon_normal_color", "icon_hover_color", "icon_pressed_colo
 var button: Button
 
 
+func _switch_icon_height() -> int:
+	return SWITCH_HEIGHT if VpxTheme.is_vr() else 28
+
+
 func _build() -> void:
-	button = make_button("", 110)
+	button = make_button("", 110 if VpxTheme.is_vr() else 84)
 	button.theme_type_variation = &"FlatIcon"
 	button.toggle_mode = true
 	button.icon_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	button.add_theme_constant_override("icon_max_width", 64)
+	button.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
+	button.add_theme_constant_override("h_separation", 0)
+	button.add_theme_constant_override("icon_max_width", 64 if VpxTheme.is_vr() else 52)
 	for role in ICON_ROLES:
 		button.add_theme_color_override(role, Color.WHITE)
-	for state in ["normal", "pressed"]:
-		var empty := StyleBoxEmpty.new()
-		empty.content_margin_left = 12
-		empty.content_margin_right = 12
-		empty.content_margin_top = 8
-		empty.content_margin_bottom = 8
-		button.add_theme_stylebox_override(state, empty)
+	_apply_switch_styles()
 	button.toggled.connect(func(on: bool) -> void:
 		_show(on)
 		write(on))
 	add_child(button)
 	gui_input.connect(_on_row_input)
+
+
+func _apply_switch_styles() -> void:
+	if button == null:
+		return
+	var r := VpxTheme.radius_sm()
+	for state in ["normal", "pressed", "disabled"]:
+		var empty := StyleBoxEmpty.new()
+		empty.content_margin_left = 8
+		empty.content_margin_right = 2
+		empty.content_margin_top = 4
+		empty.content_margin_bottom = 4
+		button.add_theme_stylebox_override(state, empty)
+	for state in ["hover", "hover_pressed"]:
+		var box := VpxTheme.hover(VpxTheme.RAISED if state == "hover" else VpxTheme.ACCENT_SOFT, r, 0, 0)
+		box.content_margin_left = 8
+		box.content_margin_right = 2
+		box.content_margin_top = 4
+		box.content_margin_bottom = 4
+		button.add_theme_stylebox_override(state, box)
+
+
+func _on_profile_changed() -> void:
+	if button != null:
+		button.custom_minimum_size = Vector2(maxi(110 if VpxTheme.is_vr() else 84, _hit_size()), _hit_size())
+		button.add_theme_constant_override("icon_max_width", 64 if VpxTheme.is_vr() else 52)
+		_apply_switch_styles()
+		_show(button.button_pressed)
 
 
 func _on_row_input(event: InputEvent) -> void:
@@ -37,7 +65,7 @@ func _on_row_input(event: InputEvent) -> void:
 
 
 func _show(on: bool) -> void:
-	button.icon = VpxTheme.icon("switch_on" if on else "switch_off", SWITCH_HEIGHT)
+	button.icon = VpxTheme.icon("switch_on" if on else "switch_off", _switch_icon_height())
 	Tooltips.set_text(button, ("Disable " if on else "Enable ") + title)
 
 

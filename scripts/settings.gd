@@ -8,7 +8,7 @@ enum ProjectionMode { FLAT, EQUIRECT_360, EQUIRECT_180, FISHEYE, EAC, CUBEMAP }
 enum VisualizerGrab { DEFAULT, SCENE_AND_AUDIO, AUDIO_ONLY }
 enum Stereo { MONO, SIDE_BY_SIDE, OVER_UNDER }
 enum AlphaMask { NONE, PACKED_CORNERS, STACKED_BELOW }
-enum Background { CHROMA_KEY, PASSTHROUGH, BLACK, CINEMA }
+enum Background { CHROMA_KEY, PASSTHROUGH, BLACK, CINEMA, PANORAMA }
 enum DecodeMode { AUTO, HARDWARE, SOFTWARE }
 enum EndAction { STOP, REPEAT, NEXT_FILE }
 enum PlaybackPriority { SMOOTH, SHARP }
@@ -140,6 +140,7 @@ const STEREO_LIMITS := {
 	&"upmix_ambience": Vector2(0, 1),
 }
 const SCREEN_PLACEMENT_VERSION := 1
+const SUBTITLE_DEPTH_VERSION := 1
 const SCREEN_DISTANCE := 3.0
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 8.0
@@ -157,8 +158,8 @@ const FORMAT_PRESETS := [
 	["360 OU", ProjectionMode.EQUIRECT_360, Stereo.OVER_UNDER],
 	["Fisheye SBS", ProjectionMode.FISHEYE, Stereo.SIDE_BY_SIDE],
 ]
-const FORMAT_PROPERTIES := ["projection", "stereo", "swap_eyes", "fisheye_fov", "alpha_mask", "stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "photo_pan_x", "photo_pan_y", "equirect_fov", "eye_roll", "lens_k1", "lens_k2", "crop_left", "crop_top", "crop_right", "crop_bottom"]
-const VIEW_ADJUST := {"stereo_depth": 0.0, "stereo_vertical": 0.0, "picture_zoom": 1.0, "single_eye": false, "photo_pan_x": 0.0, "photo_pan_y": 0.0, "equirect_fov": 180.0, "eye_roll": 0.0, "lens_k1": 0.0, "lens_k2": 0.0, "crop_left": 0.0, "crop_top": 0.0, "crop_right": 0.0, "crop_bottom": 0.0}
+const FORMAT_PROPERTIES := ["projection", "stereo", "swap_eyes", "fisheye_fov", "alpha_mask", "stereo_depth", "stereo_vertical", "picture_zoom", "flat_rotation", "flat_flip_h", "flat_flip_v", "single_eye", "photo_pan_x", "photo_pan_y", "equirect_fov", "eye_roll", "lens_k1", "lens_k2", "crop_left", "crop_top", "crop_right", "crop_bottom"]
+const VIEW_ADJUST := {"stereo_depth": 0.0, "stereo_vertical": 0.0, "picture_zoom": 1.0, "flat_rotation": 0.0, "flat_flip_h": false, "flat_flip_v": false, "single_eye": false, "photo_pan_x": 0.0, "photo_pan_y": 0.0, "equirect_fov": 180.0, "eye_roll": 0.0, "lens_k1": 0.0, "lens_k2": 0.0, "crop_left": 0.0, "crop_top": 0.0, "crop_right": 0.0, "crop_bottom": 0.0}
 const CALIBRATION := ["equirect_fov", "eye_roll", "lens_k1", "lens_k2", "crop_left", "crop_top", "crop_right", "crop_bottom"]
 const DEBAND_PARAMS := [Vector2(0.0, 0.0), Vector2(1.6 / 255.0, 10.0), Vector2(2.6 / 255.0, 16.0), Vector2(4.0 / 255.0, 24.0)]
 const REMOTE_PORT := 23554
@@ -179,6 +180,9 @@ var alpha_mask := AlphaMask.NONE
 var stereo_depth := 0.0
 var stereo_vertical := 0.0
 var picture_zoom := 1.0
+var flat_rotation := 0.0
+var flat_flip_h := false
+var flat_flip_v := false
 var single_eye := false
 var flat_image_repeat := 0
 var flat_video_pan := false
@@ -245,6 +249,10 @@ var remote_control := false
 var sleep_timer := SleepTimer.OFF
 var playback_speed := 1.0
 var background := Background.PASSTHROUGH
+var scene_panorama_path := ""
+var scene_panorama_exposure := 0.0
+var scene_panorama_brightness := 0.85
+var scene_panorama_yaw := 0.0
 var chroma_key_color := Color8(0, 30, 60)
 var cut_enabled := false
 var cut_invert := false
@@ -308,8 +316,8 @@ var subtitle_offset := 0.0
 var subtitle_color := 0
 var subtitle_box := false
 var subtitle_distance := 2.5
-var subtitle_depth := 0.25
-var subtitle_depth_auto := true
+var subtitle_depth := 0.0
+var subtitle_depth_auto := false
 var audio_delay := 0.0
 var subtitle_delay := 0.0
 var format_path := ""
@@ -565,6 +573,11 @@ func apply(property: StringName, value: Variant) -> void:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
 		value = clampf(float(value), ZOOM_MIN, ZOOM_MAX)
+	if property in [&"scene_panorama_exposure", &"scene_panorama_brightness", &"scene_panorama_yaw"]:
+		if not (value is float or value is int) or not is_finite(float(value)):
+			return
+		var scene_limits := {&"scene_panorama_exposure": Vector2(-8.0, 8.0), &"scene_panorama_brightness": Vector2(0.1, 2.0), &"scene_panorama_yaw": Vector2(-180.0, 180.0)}
+		value = clampf(float(value), scene_limits[property].x, scene_limits[property].y)
 	if STEREO_LIMITS.has(property):
 		if not (value is int or value is float) or not is_finite(float(value)):
 			return
@@ -682,6 +695,15 @@ func reset(properties: PackedStringArray) -> void:
 
 func flat_screen_width() -> float:
 	return 2.0 * SCREEN_DISTANCE * tan(deg_to_rad(screen_size) * 0.5)
+
+
+func rotate_flat(delta_degrees: float) -> void:
+	var angle := wrapf(flat_rotation + delta_degrees + 180.0, 0.0, 360.0) - 180.0
+	if is_equal_approx(angle, -180.0):
+		angle = 180.0
+	if absf(angle) < 0.05:
+		angle = 0.0
+	apply("flat_rotation", snappedf(angle, 0.5))
 
 
 func flat_image_tiles() -> int:
@@ -803,8 +825,17 @@ func load_config() -> void:
 	_validate_visualizer()
 	_validate_spatial()
 	_validate_stereo()
+	background = clampi(int(background), Background.CHROMA_KEY, Background.PANORAMA)
+	scene_panorama_exposure = clampf(scene_panorama_exposure, -8.0, 8.0) if is_finite(scene_panorama_exposure) else 0.0
+	scene_panorama_brightness = clampf(scene_panorama_brightness, 0.1, 2.0) if is_finite(scene_panorama_brightness) else 0.85
+	scene_panorama_yaw = clampf(scene_panorama_yaw, -180.0, 180.0) if is_finite(scene_panorama_yaw) else 0.0
 	if int(config.get_value("player", "screen_placement_version", 0)) < SCREEN_PLACEMENT_VERSION:
 		face_on_open = false
+		save_config()
+	if int(config.get_value("player", "subtitle_depth_version", 0)) < SUBTITLE_DEPTH_VERSION:
+		if is_equal_approx(subtitle_depth, 0.25):
+			subtitle_depth = 0.0
+		subtitle_depth_auto = false
 		save_config()
 	if not config.has_section_key("player", "screen_size") and config.has_section_key("player", "screen_width"):
 		var legacy_width := float(config.get_value("player", "screen_width"))
@@ -832,6 +863,7 @@ func flush() -> Error:
 	for property in _persisted():
 		config.set_value("player", property, get(property))
 	config.set_value("player", "screen_placement_version", SCREEN_PLACEMENT_VERSION)
+	config.set_value("player", "subtitle_depth_version", SUBTITLE_DEPTH_VERSION)
 	var error := config.save(CONFIG_PATH + ".tmp")
 	if error == OK:
 		error = DirAccess.rename_absolute(ProjectSettings.globalize_path(CONFIG_PATH + ".tmp"), ProjectSettings.globalize_path(CONFIG_PATH))
@@ -846,6 +878,7 @@ func flush() -> Error:
 func _persisted() -> PackedStringArray:
 	return PackedStringArray([
 		"projection", "stereo", "swap_eyes", "fisheye_fov", "alpha_mask", "background",
+		"scene_panorama_path", "scene_panorama_exposure", "scene_panorama_brightness", "scene_panorama_yaw",
 		"chroma_key_color", "cut_enabled", "cut_invert", "cut_similarity",
 		"cut_feather", "mask_threshold", "mask_trim", "mask_darken", "edge_fade", "screen_size", "screen_curve", "brightness", "hdr_exposure",
 		"sharpness_level", "gamma", "saturation", "angle_yaw", "angle_pitch", "angle_roll",

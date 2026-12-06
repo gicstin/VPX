@@ -534,18 +534,27 @@ class SpectrumCanvas extends Control:
 	var scope_indices := PackedInt32Array()
 	var gradient_state: Array = []
 	var gradients := {}
-	var background := VpxTheme.flat(VpxTheme.OVERLAY, 18, 12, 10)
+	var background := _make_background()
 	var font := ThemeDB.fallback_font
+
+	static func _make_background() -> StyleBoxFlat:
+		return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), VpxTheme.RIM_BORDER, 1, VpxTheme.radius_lg(), 12, 10)
+
+	func refresh_profile() -> void:
+		background = _make_background()
+		queue_redraw()
 
 	func _draw() -> void:
 		if not embedded:
 			draw_style_box(background, Rect2(Vector2.ZERO, size))
-			draw_string(font, Vector2(16, 27), title, HORIZONTAL_ALIGNMENT_LEFT, size.x - 32, 20, VpxTheme.TEXT)
+			draw_string(font, Vector2(16, 27), title, HORIZONTAL_ALIGNMENT_LEFT, size.x - 32, VpxTheme.font_small(), VpxTheme.TEXT)
 		var top := 10.0 if embedded else 44.0
 		var area := Rect2(16.0, top, size.x - 32.0, size.y - top - (6.0 if embedded else 12.0))
 		if oscilloscope:
+			draw_line(Vector2(area.position.x, area.get_center().y), Vector2(area.end.x, area.get_center().y), VpxTheme.RIM_BORDER, 1.0, true)
 			_draw_scope(area)
 		elif not levels.is_empty():
+			draw_line(Vector2(area.position.x, area.end.y), Vector2(area.end.x, area.end.y), VpxTheme.RIM_BORDER, 1.0, true)
 			_draw_spectrum(area)
 
 	func _draw_spectrum(area: Rect2) -> void:

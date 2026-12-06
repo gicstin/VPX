@@ -2,12 +2,14 @@ class_name FloatPanel
 extends Node3D
 
 const TEXTURE_DENSITY := 1000.0
-const FADE_IN_RATE := 22.0
-const FADE_OUT_RATE := 28.0
+const FADE_IN_RATE := 25.0
+const FADE_OUT_RATE := 12.0
 const FADE_SNAP := 0.004
-const SLIDE := 0.025
+const SLIDE := 0.02
 const SUPERSAMPLE := 2.0
 const START_SCALE := 0.96
+const PILL_SURFACE := Color(0.1216, 0.1451, 0.1882, 0.90)
+const RIM_BORDER := Color(1.0, 1.0, 1.0, 0.08)
 
 static var frame := Basis.IDENTITY
 
@@ -16,6 +18,8 @@ var texture_density := TEXTURE_DENSITY
 var distance := 1.4
 var drop := 0.32
 var tilt := -15.0
+var fade_in_rate := FADE_IN_RATE
+var fade_out_rate := FADE_OUT_RATE
 var viewport: SubViewport
 var content: Control
 var quad: MeshInstance3D
@@ -83,7 +87,7 @@ func _process(delta: float) -> void:
 	if not visible:
 		return
 	if opacity != target_opacity:
-		var rate := FADE_IN_RATE if target_opacity > opacity else FADE_OUT_RATE
+		var rate := fade_in_rate if target_opacity > opacity else fade_out_rate
 		opacity = lerpf(opacity, target_opacity, 1.0 - exp(-delta * rate))
 		if absf(opacity - target_opacity) < FADE_SNAP:
 			opacity = target_opacity

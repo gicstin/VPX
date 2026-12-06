@@ -2,6 +2,7 @@ extends Control
 
 const OVERSCAN_ROWS := 1
 const BUILD_BUDGET_USEC := 3000
+const MediaCard := preload("res://scripts/media_card.gd")
 
 var columns := 1
 var layout := 0
@@ -130,7 +131,7 @@ func first_built() -> Control:
 func page_rows() -> int:
 	if scroll == null:
 		return 1
-	return maxi(floori(scroll.size.y / (_row_height() + v_separation)), 1)
+	return maxi(floori(scroll.size.y / maxf(_row_height() + v_separation, 1.0)), 1)
 
 
 func _build_order(window: Vector2i) -> Array[int]:
@@ -144,7 +145,22 @@ func _build_order(window: Vector2i) -> Array[int]:
 	return order
 
 
+func _sync_columns() -> void:
+	if layout == MediaCard.Layout.ROW:
+		columns = 1
+		return
+	if size.x <= 0.0:
+		return
+	var min_card := MediaCard.card_width() * VpxTheme.text_size
+	var span := maxf(min_card + h_separation, 160.0)
+	var max_cols := 4 if VpxTheme.is_vr() else 6
+	var min_cols := 1 if size.x < min_card * 2.0 + h_separation else 2
+	columns = clampi(floori((size.x + h_separation) / span), min_cols, max_cols)
+
+
 func _cell_width() -> float:
+	if size.x <= 0.0:
+		return MediaCard.card_width() if layout != MediaCard.Layout.ROW else 1.0
 	return maxf((size.x - h_separation * (columns - 1)) / columns, 1.0)
 
 
@@ -157,6 +173,7 @@ func _row_count() -> int:
 
 
 func _update_height() -> void:
+	visible = not items.is_empty()
 	var rows := _row_count()
 	custom_minimum_size.y = maxf(rows * _row_height() + maxi(rows - 1, 0) * v_separation, 0.0)
 
@@ -165,6 +182,8 @@ func _view_rows() -> Vector2i:
 	if scroll == null:
 		return Vector2i(0, _row_count())
 	var pitch := _row_height() + v_separation
+	if pitch <= 0.0:
+		return Vector2i(0, _row_count())
 	var top := scroll.get_global_rect().position.y - get_global_rect().position.y
 	var first := floori(top / pitch)
 	var last := floori((top + scroll.size.y) / pitch) + 1
@@ -186,10 +205,17 @@ func _place(index: int, control: Control) -> void:
 
 
 func _relayout() -> void:
+	_sync_columns()
 	_complete_window = Vector2i(-1, -1)
 	_update_height()
 	for index: int in built:
 		_place(index, built[index])
+
+
+func refresh_profile() -> void:
+	if layout == MediaCard.Layout.ROW:
+		v_separation = VpxTheme.gap_inner()
+	_relayout()
 
 
 func _drop(index: int) -> void:

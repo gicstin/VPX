@@ -1,8 +1,14 @@
 extends FloatPanel
 
 const SeekPreviews := preload("res://scripts/seek_previews.gd")
-const BAR_RECT := Rect2(48, 322, 1004, 30)
-const HIT_RECT := Rect2(36, 300, 1028, 78)
+const SeekMarks := preload("res://scripts/seek_marks.gd")
+const BAR_RECT := Rect2(48, 332, 1004, 10)
+const BAR_CENTER_Y := 337.0
+const HIT_RECT := Rect2(36, 293, 1028, 88)
+const FINE_SCRUB_MAX_DY := 180.0
+const FINE_SCRUB_BAND_DY := 38.0
+const FINE_SCRUB_MIN_SCALE := 0.15
+const SCRUB_DEADZONE_DEGREES := 0.35
 const PREVIEW_WIDTH := 382.0
 const SEEK_DWELL_MSEC := 120
 const HOVER_EXIT_MSEC := 120
@@ -11,17 +17,20 @@ const PREVIEW_REQUEST_MSEC := 120
 const CURSOR_DEADZONE_PIXELS := 1.5
 const CURSOR_FOLLOW_RATE := 20.0
 const PREVIEW_FADE_SECONDS := 0.14
+const SURFACE_ALPHA := 0.92
 
 var player: VPXPlayer
 var previews: SeekPreviews
 var progress: ProgressBar
-var cursor: ColorRect
+var marks: SeekMarks
+var cursor: Panel
 var current_label: Label
 var hint_label: Label
 var preview_panel: Panel
 var preview_image: TextureRect
 var preview_next_image: TextureRect
 var preview_label: Label
+var tabular_font: FontVariation
 var hover_time := -1.0
 var hover_started := 0
 var last_hover_hit := 0
@@ -32,6 +41,12 @@ var preview_requested_at := 0
 var preview_fade := -1.0
 var active := false
 var progress_tick := 0.0
+var scrub_engaged := false
+var scrub_moved := false
+var scrub_anchor_dir := Vector3.FORWARD
+var scrub_fraction := 0.0
+var last_raw_fraction := 0.0
+var fine_scrub_active := false
 
 
 func _init() -> void:
@@ -50,43 +65,56 @@ func _ready() -> void:
 	Settings.changed.connect(_on_settings_changed)
 
 
+func _surface_box(radius: int) -> StyleBoxFlat:
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_2, SURFACE_ALPHA), VpxTheme.RIM_BORDER, 1, radius, 0, 0)
+
+
 func _build() -> Control:
 	var root := Control.new()
 	root.custom_minimum_size = Vector2(1100, 420)
+	tabular_font = FontVariation.new()
+	tabular_font.base_font = ThemeDB.fallback_font
+	tabular_font.opentype_features = {"tnum": 1}
 	var card := Panel.new()
-	card.position = Vector2(0, 262)
-	card.size = Vector2(1100, 140)
-	card.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.OVERLAY, 22, 0, 0))
+	card.position = Vector2(0, 266)
+	card.size = Vector2(1100, 134)
+	card.add_theme_stylebox_override("panel", _surface_box(22))
 	root.add_child(card)
 	current_label = Label.new()
-	current_label.position = Vector2(48, 277)
+	current_label.position = Vector2(48, 281)
 	current_label.size = Vector2(360, 32)
+	current_label.add_theme_font_override("font", tabular_font)
 	current_label.add_theme_font_size_override("font_size", 23)
 	root.add_child(current_label)
 	hint_label = Label.new()
-	hint_label.position = Vector2(420, 277)
+	hint_label.position = Vector2(420, 281)
 	hint_label.size = Vector2(632, 32)
 	hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	hint_label.add_theme_font_size_override("font_size", 22)
+	hint_label.add_theme_font_size_override("font_size", 21)
 	hint_label.add_theme_color_override("font_color", VpxTheme.MUTED)
-	hint_label.text = "Point at bar · release trigger to seek"
+	hint_label.text = "Aim to scrub · move vertically for fine scrub"
 	root.add_child(hint_label)
 	progress = ProgressBar.new()
 	progress.position = BAR_RECT.position
 	progress.size = BAR_RECT.size
 	progress.show_percentage = false
-	progress.add_theme_stylebox_override("background", VpxTheme.flat(VpxTheme.TRACK, 12, 0, 0))
-	progress.add_theme_stylebox_override("fill", VpxTheme.accent_flat(12, 0, 0))
+	progress.add_theme_stylebox_override("background", VpxTheme.flat(VpxTheme.TRACK, 5, 0, 0))
+	progress.add_theme_stylebox_override("fill", VpxTheme.accent_flat(5, 0, 0))
 	root.add_child(progress)
-	cursor = ColorRect.new()
+	marks = SeekMarks.new()
+	marks.interactive = false
+	marks.position = Vector2(BAR_RECT.position.x, BAR_RECT.position.y - 12)
+	marks.size = Vector2(BAR_RECT.size.x, 34)
+	root.add_child(marks)
+	cursor = Panel.new()
 	cursor.position = Vector2(BAR_RECT.position.x, BAR_RECT.position.y - 9)
-	cursor.size = Vector2(5, BAR_RECT.size.y + 18)
-	cursor.color = VpxTheme.ACCENT_HOVER
+	cursor.size = Vector2(8, BAR_RECT.size.y + 18)
+	cursor.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.ACCENT_HOVER, 4, 0, 0))
 	cursor.visible = false
 	root.add_child(cursor)
 	preview_panel = Panel.new()
 	preview_panel.size = Vector2(PREVIEW_WIDTH, 252)
-	preview_panel.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.OVERLAY, 16, 0, 0))
+	preview_panel.add_theme_stylebox_override("panel", _surface_box(16))
 	preview_panel.visible = false
 	root.add_child(preview_panel)
 	var image_back := ColorRect.new()
@@ -111,6 +139,7 @@ func _build() -> Control:
 	preview_label.position = Vector2(15, 219)
 	preview_label.size = Vector2(352, 25)
 	preview_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	preview_label.add_theme_font_override("font", tabular_font)
 	preview_label.add_theme_font_size_override("font_size", 22)
 	preview_panel.add_child(preview_label)
 	return root
@@ -154,7 +183,12 @@ func _refresh_progress() -> void:
 	var length := player.get_stream_length()
 	progress.max_value = maxf(length, 1.0)
 	progress.value = player.stream_position
-	current_label.text = "%s / %s" % [format_time(player.stream_position), format_time(length)]
+	var timed := not player.is_live()
+	var filter_segs: Array = player.marker_segments(player.marker_filter) if timed and not player.marker_filter.is_empty() else []
+	marks.show_marks(length, 0.0, player.chapters, player.bookmarks(), Vector2(player.loop_a, player.loop_b), player.session_start if timed else -1.0, player.jump_marks if timed else [], [], filter_segs)
+	var mark_name := player.active_mark_name(player.stream_position) if timed else ""
+	var time_text := "%s / %s" % [format_time(player.stream_position), format_time(length)]
+	current_label.text = "%s  ·  %s" % [time_text, mark_name.left(24)] if not mark_name.is_empty() else time_text
 	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 
@@ -172,9 +206,23 @@ func hit_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 		return {"ok": false}
 	var local := local_origin + local_direction * distance_to_plane
 	var pixels := Vector2((local.x / panel_size.x + 0.5) * 1100.0, (0.5 - local.y / panel_size.y) * 420.0)
-	if not HIT_RECT.has_point(pixels):
-		return {"ok": false}
-	return {"ok": true, "point": quad.to_global(local), "fraction": clampf((pixels.x - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0)}
+	var dy := absf(pixels.y - BAR_CENTER_Y)
+	var in_hit := HIT_RECT.has_point(pixels)
+	if not in_hit:
+		if not scrub_engaged or pixels.x < HIT_RECT.position.x - 40.0 or pixels.x > HIT_RECT.end.x + 40.0 or dy > FINE_SCRUB_MAX_DY:
+			return {"ok": false}
+	return {"ok": true, "point": quad.to_global(local), "fraction": clampf((pixels.x - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0), "dy": dy}
+
+
+func _fine_scrub_scale(dy: float) -> float:
+	if dy <= FINE_SCRUB_BAND_DY:
+		return 1.0
+	var t := clampf((dy - FINE_SCRUB_BAND_DY) / maxf(FINE_SCRUB_MAX_DY - FINE_SCRUB_BAND_DY, 1.0), 0.0, 1.0)
+	return lerpf(1.0, FINE_SCRUB_MIN_SCALE, t)
+
+
+func seek_time() -> float:
+	return hover_time
 
 
 func update_hover(origin: Vector3, direction: Vector3) -> void:
@@ -185,7 +233,28 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 		return
 	var now := Time.get_ticks_msec()
 	last_hover_hit = now
-	var fraction: float = hit.fraction
+	var raw_fraction: float = hit.fraction
+	var dy: float = float(hit.get("dy", 0.0))
+	var ray_dir := direction.normalized()
+	if not scrub_engaged:
+		scrub_engaged = true
+		scrub_moved = false
+		scrub_anchor_dir = ray_dir
+		scrub_fraction = raw_fraction
+		last_raw_fraction = raw_fraction
+		fine_scrub_active = false
+	else:
+		if not scrub_moved:
+			var lateral_angle := rad_to_deg(scrub_anchor_dir.angle_to(ray_dir))
+			if lateral_angle > SCRUB_DEADZONE_DEGREES:
+				scrub_moved = true
+				last_raw_fraction = raw_fraction
+		if scrub_moved:
+			var scale := _fine_scrub_scale(dy)
+			fine_scrub_active = scale < 0.95
+			scrub_fraction = clampf(scrub_fraction + (raw_fraction - last_raw_fraction) * scale, 0.0, 1.0)
+			last_raw_fraction = raw_fraction
+	var fraction := scrub_fraction
 	var raw_x := BAR_RECT.position.x + fraction * BAR_RECT.size.x - cursor.size.x * 0.5
 	if hover_time < 0.0:
 		hover_started = now
@@ -195,14 +264,24 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 		preview_panel.position = Vector2(clampf(raw_x - PREVIEW_WIDTH * 0.5, 0.0, 1100.0 - PREVIEW_WIDTH), 0.0)
 		preview_panel.visible = true
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	hover_time = fraction * player.get_stream_length()
+	var length := player.get_stream_length()
+	var raw_time := fraction * length
+	var local_bar_x := fraction * BAR_RECT.size.x
+	var snapped := marks.mark_at(Vector2(local_bar_x, 17.0))
+	hover_time = snapped if snapped >= 0.0 else raw_time
+	if snapped >= 0.0 and length > 0.0:
+		raw_x = BAR_RECT.position.x + clampf(snapped / length, 0.0, 1.0) * BAR_RECT.size.x - cursor.size.x * 0.5
+	var wanted_hint := "Fine scrub · release trigger to seek" if fine_scrub_active else "Aim to scrub · move vertically for fine scrub"
+	if hint_label.text != wanted_hint:
+		hint_label.text = wanted_hint
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if absf(raw_x - cursor_target_x) >= CURSOR_DEADZONE_PIXELS:
 		cursor_target_x = raw_x
 		var shown_fraction := clampf((raw_x + cursor.size.x * 0.5 - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0)
-		preview_label.text = format_time(shown_fraction * player.get_stream_length())
+		preview_label.text = _format_preview_label(snapped if snapped >= 0.0 else shown_fraction * length)
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	elif preview_label.text.is_empty():
-		preview_label.text = format_time(hover_time)
+		preview_label.text = _format_preview_label(hover_time)
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if preview_request_x < 0.0 or (absf(raw_x - preview_request_x) >= PREVIEW_MOVE_PIXELS and now - preview_requested_at >= PREVIEW_REQUEST_MSEC):
 		preview_request_x = raw_x
@@ -247,6 +326,9 @@ func clear_hover() -> void:
 	preview_request_x = -1.0
 	preview_request_time = -1.0
 	preview_requested_at = 0
+	scrub_engaged = false
+	scrub_moved = false
+	fine_scrub_active = false
 	cursor.visible = false
 	preview_panel.visible = false
 	_clear_preview_image()
@@ -259,19 +341,29 @@ func ready_to_seek() -> bool:
 	return hover_time >= 0.0 and Time.get_ticks_msec() - hover_started >= SEEK_DWELL_MSEC
 
 
+func _format_preview_label(seconds: float, extra := "") -> String:
+	var text := format_time(seconds)
+	var mark_name := player.active_mark_name(seconds)
+	if not mark_name.is_empty():
+		text += " · " + mark_name.left(24)
+	if not extra.is_empty():
+		text += " · " + extra
+	return text
+
+
 func _show_preview_frame() -> void:
 	if preview_request_time < 0.0:
 		return
 	if not Settings.seek_previews or previews.path != player.current_path:
-		preview_label.text = "%s · %s" % [format_time(preview_request_time), previews.status(preview_request_time)]
+		preview_label.text = _format_preview_label(preview_request_time, previews.status(preview_request_time))
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		return
 	var frame: Texture2D = previews.frame(preview_request_time, self)
 	if frame == null:
-		preview_label.text = "%s · %s" % [format_time(preview_request_time), previews.status(preview_request_time)]
+		preview_label.text = _format_preview_label(preview_request_time, previews.status(preview_request_time))
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		return
-	preview_label.text = format_time(preview_request_time)
+	preview_label.text = _format_preview_label(preview_request_time)
 	if frame == preview_next_image.texture:
 		return
 	if frame == preview_image.texture:
@@ -303,7 +395,7 @@ func _on_preview_ready(path: String) -> void:
 
 
 func _on_settings_changed() -> void:
-	cursor.color = VpxTheme.ACCENT_HOVER
+	cursor.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.ACCENT_HOVER, 4, 0, 0))
 	if not active:
 		return
 	var previous_path := previews.path

@@ -103,8 +103,8 @@ func _source_eye_size() -> Vector2:
 func _layer_sizes() -> Vector2i:
 	var source := _source_eye_size()
 	if Settings.projection == Settings.ProjectionMode.FLAT:
-		var width := minf(source.x, Settings.screen_size * PIXELS_PER_DEGREE)
-		var height := width / maxf(player.content_aspect() / (2.0 if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE else (0.5 if Settings.stereo == Settings.Stereo.OVER_UNDER else 1.0)), 0.1)
+		var width := minf(maxf(source.x, source.y) if absf(Settings.flat_rotation) > 0.001 else source.x, Settings.screen_size * PIXELS_PER_DEGREE)
+		var height := width / maxf(screen.flat_rotated_aspect(), 0.1)
 		return _clamp_size(Vector2(width, height))
 	var span := _span_degrees()
 	var source_density := source.x / span
