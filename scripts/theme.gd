@@ -4,26 +4,26 @@ enum Profile { DESKTOP, VR }
 
 const Icons := preload("res://scripts/icons.gd")
 
-const SURFACE_0 := Color("0c0c0c")
-const SURFACE_1 := Color("141414")
-const SURFACE_2 := Color("1e1e1e")
-const SURFACE_3 := Color("282828")
-const RIM_BORDER := Color(1.0, 1.0, 1.0, 0.10)
+const SURFACE_0 := Color("0a0d12")
+const SURFACE_1 := Color("11161f")
+const SURFACE_2 := Color("19202d")
+const SURFACE_3 := Color("232c3d")
+const RIM_BORDER := Color(0.84, 0.92, 1.0, 0.13)
 const BORDER_SUBTLE := RIM_BORDER
-const BORDER_STRONG := Color(1.0, 1.0, 1.0, 0.24)
+const BORDER_STRONG := Color(0.86, 0.94, 1.0, 0.28)
 const SUCCESS := Color("34d399")
 const DANGER := Color("f87171")
 
 const BACKGROUND := SURFACE_0
 const SURFACE := SURFACE_1
-const FIELD := Color("101010")
+const FIELD := Color("0d1118")
 const RAISED := SURFACE_3
-const HOVER := Color("333333")
+const HOVER := Color("2d384c")
 const LIST := SURFACE_2
-const BORDER := Color("787878")
-const TRACK := Color("5c5c5c")
+const BORDER := Color("6a7891")
+const TRACK := Color("435066")
 const DEFAULT_ACCENT := Color("70c9dc")
-const DEFAULT_TONES := [Color("a0deeb"), Color("203b43"), Color("0c0c0c"), Color("8ed1be")]
+const DEFAULT_TONES := [Color("a0deeb"), Color("183440"), Color("090c11"), Color("8ed1be")]
 const ACCENT_PRESETS := [
 	["Cyan", Color("70c9dc")],
 	["Blue", Color("82a8ff")],
@@ -34,15 +34,16 @@ const ACCENT_PRESETS := [
 	["Green", Color("8fd694")],
 	["Silver", Color("cfd6dd")],
 ]
-const TEXT := Color("f4f4f4")
-const MUTED := Color("b5b5b5")
+const TEXT := Color("f4f6fa")
+const MUTED := Color("a8b3c4")
 const WARNING := Color("fbbf24")
-const FAINT := Color("787878")
+const FAINT := Color("69758a")
 const FOCUS := Color("f3ce85")
 const FAVORITE := Color("e8bd72")
-const SCRIM := Color("080808f0")
-const SHADOW := Color("00000073")
-const OVERLAY_ALPHA := 0.96
+const SCRIM := Color("07090ee8")
+const SHADOW := Color("0000008c")
+const OVERLAY_ALPHA := 0.92
+const SHEET_ALPHA := 0.88
 const OVERLAY := Color(BACKGROUND, OVERLAY_ALPHA)
 const TRANSPARENT := Color(0, 0, 0, 0)
 const FONT_SIZE := 26
@@ -232,6 +233,58 @@ static func set_accent(color: Color) -> void:
 	accent_boxes = boxes
 
 
+static func extract_accent(image: Image) -> Color:
+	if image == null or image.is_empty():
+		return Color(0, 0, 0, 0)
+	var width := image.get_width()
+	var height := image.get_height()
+	if width <= 0 or height <= 0:
+		return Color(0, 0, 0, 0)
+	var step_x := maxi(width / 16, 1)
+	var step_y := maxi(height / 16, 1)
+	var bins := PackedFloat32Array()
+	bins.resize(24)
+	var sum_r := PackedFloat32Array()
+	sum_r.resize(24)
+	var sum_g := PackedFloat32Array()
+	sum_g.resize(24)
+	var sum_b := PackedFloat32Array()
+	sum_b.resize(24)
+	var total_weight := 0.0
+	for y in range(0, height, step_y):
+		for x in range(0, width, step_x):
+			var c := image.get_pixel(x, y)
+			if c.a < 0.5:
+				continue
+			var s := c.s
+			var v := c.v
+			if s < 0.16 or v < 0.14 or v > 0.97:
+				continue
+			var weight := pow(s, 1.5) * sin(clampf(v, 0.1, 0.95) * PI)
+			if weight <= 0.001:
+				continue
+			var idx := clampi(int(floor(c.h * 24.0)) % 24, 0, 23)
+			bins[idx] += weight
+			sum_r[idx] += c.r * weight
+			sum_g[idx] += c.g * weight
+			sum_b[idx] += c.b * weight
+			total_weight += weight
+	if total_weight < 0.05:
+		return Color(0, 0, 0, 0)
+	var best_idx := 0
+	var best_w := -1.0
+	for i in 24:
+		var neighborhood := bins[i] + 0.35 * (bins[(i + 23) % 24] + bins[(i + 1) % 24])
+		if neighborhood > best_w:
+			best_w = neighborhood
+			best_idx = i
+	var w := maxf(bins[best_idx], 0.0001)
+	var avg := Color(sum_r[best_idx] / w, sum_g[best_idx] / w, sum_b[best_idx] / w, 1.0)
+	var sat := clampf(avg.s, 0.42, 0.66)
+	var val := clampf(avg.v, 0.80, 0.92)
+	return Color.from_hsv(avg.h, sat, val, 1.0)
+
+
 static func accent_tone(tone: StringName) -> Color:
 	match tone:
 		&"hover":
@@ -352,20 +405,24 @@ static func section_card_style(radius := -1, margin_h := -1, margin_v := -1) -> 
 	var pad := island_padding()
 	var mh := margin_h if margin_h >= 0 else pad
 	var mv := margin_v if margin_v >= 0 else pad
-	return outlined(SURFACE_1, RIM_BORDER, 1, r, mh, mv)
+	var box := outlined(Color(SURFACE_1, 0.88), RIM_BORDER, 1, r, mh, mv)
+	box.border_width_top = 1
+	return box
 
 
 static func nav_active_style(hovered := false) -> StyleBoxFlat:
 	var box := _nav_style(ACCENT_SOFT)
 	box.border_color = ACCENT_HOVER if hovered else ACCENT
 	box.set_border_width_all(1)
+	box.shadow_color = Color(ACCENT, 0.16)
+	box.shadow_size = 8
 	return box
 
 
 static func pill_badge_style(accent := false) -> StyleBoxFlat:
 	if accent:
 		return outlined(ACCENT_SOFT, ACCENT, 1, 999, 10, 2)
-	return outlined(SURFACE_2, RIM_BORDER, 1, 999, 10, 2)
+	return outlined(Color(SURFACE_2, 0.92), RIM_BORDER, 1, 999, 10, 2)
 
 
 static func elevated_bar_style(radius := -1, margin_h := -1, margin_v := -1) -> StyleBoxFlat:
@@ -373,9 +430,11 @@ static func elevated_bar_style(radius := -1, margin_h := -1, margin_v := -1) -> 
 	var pad := island_padding()
 	var mh := margin_h if margin_h >= 0 else pad
 	var mv := margin_v if margin_v >= 0 else pad
-	var box := outlined(SURFACE_1, RIM_BORDER, 1, r, mh, mv)
+	var border := RIM_BORDER.lerp(Color(ACCENT.r, ACCENT.g, ACCENT.b, 0.24), 0.35)
+	var box := outlined(Color(SURFACE_1, 0.92), border, 1, r, mh, mv)
 	box.shadow_color = SHADOW
-	box.shadow_size = 12
+	box.shadow_size = 16
+	box.shadow_offset = Vector2(0, 4)
 	return box
 
 
@@ -598,10 +657,16 @@ static func _icon_buttons(theme: Theme) -> void:
 	for state in ["hover", "hover_pressed", "pressed"]:
 		theme.set_stylebox(state, "ValueButton", hover(TRANSPARENT, r, 0, 0))
 	theme.set_type_variation("PlayButton", "Button")
-	theme.set_stylebox("normal", "PlayButton", flat(ACCENT, 40, 0, 0))
-	theme.set_stylebox("hover", "PlayButton", outlined(ACCENT_HOVER, ON_ACCENT, 3, 40, 0, 0))
+	var play_normal := flat(ACCENT, 40, 0, 0)
+	play_normal.shadow_color = Color(ACCENT, 0.32)
+	play_normal.shadow_size = 10
+	var play_hover := outlined(ACCENT_HOVER, ON_ACCENT, 3, 40, 0, 0)
+	play_hover.shadow_color = Color(ACCENT_HOVER, 0.44)
+	play_hover.shadow_size = 14
+	theme.set_stylebox("normal", "PlayButton", play_normal)
+	theme.set_stylebox("hover", "PlayButton", play_hover)
 	theme.set_stylebox("pressed", "PlayButton", flat(ACCENT_HOVER, 40, 0, 0))
-	theme.set_stylebox("hover_pressed", "PlayButton", outlined(ACCENT_HOVER, ON_ACCENT, 3, 40, 0, 0))
+	theme.set_stylebox("hover_pressed", "PlayButton", play_hover)
 	_button_colors(theme, "PlayButton", ON_ACCENT, ON_ACCENT, 4, 40)
 	theme.set_constant("icon_max_width", "PlayButton", 36 if is_vr() else 26)
 
@@ -641,10 +706,20 @@ static func _chips(theme: Theme) -> void:
 static func _cards(theme: Theme) -> void:
 	var r_card := radius_md()
 	theme.set_type_variation("Card", "Button")
-	theme.set_stylebox("normal", "Card", outlined(SURFACE_2, RIM_BORDER, 1, r_card, 0, 0))
-	theme.set_stylebox("hover", "Card", outlined(SURFACE_3, ACCENT_HOVER, 3, r_card, 0, 0))
-	theme.set_stylebox("pressed", "Card", outlined(ACCENT_SOFT, ACCENT, 3, r_card, 0, 0))
-	theme.set_stylebox("hover_pressed", "Card", outlined(ACCENT_SOFT, ACCENT_HOVER, 3, r_card, 0, 0))
+	var card_normal := outlined(Color(SURFACE_2, 0.88), RIM_BORDER, 1, r_card, 0, 0)
+	var card_hover := outlined(Color(SURFACE_3, 0.96), ACCENT_HOVER, 2, r_card, 0, 0)
+	card_hover.shadow_color = Color(ACCENT, 0.22)
+	card_hover.shadow_size = 12
+	var card_pressed := outlined(ACCENT_SOFT, ACCENT, 2, r_card, 0, 0)
+	card_pressed.shadow_color = Color(ACCENT, 0.28)
+	card_pressed.shadow_size = 14
+	var card_hover_pressed := outlined(ACCENT_SOFT, ACCENT_HOVER, 2, r_card, 0, 0)
+	card_hover_pressed.shadow_color = Color(ACCENT_HOVER, 0.34)
+	card_hover_pressed.shadow_size = 16
+	theme.set_stylebox("normal", "Card", card_normal)
+	theme.set_stylebox("hover", "Card", card_hover)
+	theme.set_stylebox("pressed", "Card", card_pressed)
+	theme.set_stylebox("hover_pressed", "Card", card_hover_pressed)
 	_button_colors(theme, "Card", TEXT, TEXT, 4, r_card)
 	theme.set_type_variation("Badge", "PanelContainer")
 	theme.set_stylebox("panel", "Badge", flat(SCRIM, 8 if is_vr() else 6, 8, 1))
@@ -771,8 +846,8 @@ static func _labels(theme: Theme) -> void:
 	heading.content_margin_top = 12 if is_vr() else 8
 	theme.set_stylebox("normal", "SectionTitle", heading)
 	theme.set_type_variation("NavSection", "SectionTitle")
-	var nav_heading := flat(TRANSPARENT, 0, 18, 4)
-	nav_heading.content_margin_left = 64
+	var nav_heading := flat(TRANSPARENT, 0, 12, 4)
+	nav_heading.content_margin_left = 12
 	nav_heading.content_margin_right = 0
 	nav_heading.content_margin_top = 24 if is_vr() else 16
 	theme.set_stylebox("normal", "NavSection", nav_heading)
@@ -791,13 +866,16 @@ static func _labels(theme: Theme) -> void:
 
 static func _panels(theme: Theme) -> void:
 	var pad := island_padding()
-	theme.set_stylebox("panel", "PanelContainer", outlined(SURFACE_1, RIM_BORDER, 1, radius_lg(), pad, pad))
+	theme.set_stylebox("panel", "PanelContainer", outlined(Color(SURFACE_1, 0.90), RIM_BORDER, 1, radius_lg(), pad, pad))
 	theme.set_type_variation("Sheet", "PanelContainer")
-	theme.set_stylebox("panel", "Sheet", outlined(SURFACE_0, RIM_BORDER, 1, radius_sheet(), 0, 0))
+	var sheet := outlined(Color(SURFACE_0, SHEET_ALPHA), BORDER_STRONG, 1, radius_sheet(), 0, 0)
+	sheet.shadow_color = SHADOW
+	sheet.shadow_size = 24
+	theme.set_stylebox("panel", "Sheet", sheet)
 	theme.set_type_variation("Rail", "PanelContainer")
 	theme.set_stylebox("panel", "Rail", flat(TRANSPARENT, 0, 0, 0))
 	theme.set_type_variation("RailOverlay", "Panel")
-	var rail_overlay := outlined(SURFACE_0, RIM_BORDER, 1, radius_lg(), 0, 0)
+	var rail_overlay := outlined(Color(SURFACE_0, 0.94), RIM_BORDER, 1, radius_lg(), 0, 0)
 	rail_overlay.shadow_color = SHADOW
 	rail_overlay.shadow_size = 18
 	theme.set_stylebox("panel", "RailOverlay", rail_overlay)

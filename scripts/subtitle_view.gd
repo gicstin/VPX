@@ -29,6 +29,8 @@ const LIFT_RECEDE := 2.5
 var player: VPXPlayer
 var screen: MeshInstance3D
 var camera: Node3D
+var origin: XROrigin3D
+var video_layer: Node
 var viewport: SubViewport
 var bottom_label: RichTextLabel
 var top_label: RichTextLabel
@@ -36,6 +38,10 @@ var bitmap_layer: Control
 var quad: MeshInstance3D
 var mesh: QuadMesh
 var material: ShaderMaterial
+var xr_layer: OpenXRCompositionLayer
+var xr_layer_kind := ""
+var xr_layer_native := false
+var xr_layer_unsupported := false
 var shown_key := ""
 var picture := Vector2.ONE
 var canvas_size := Vector2i.ZERO
@@ -46,6 +52,9 @@ var render_passes := 0
 var size_format_key := ""
 var suppressed := false
 var lift := 0.0
+var osd_clearance := 0.0
+var _shown_clearance := 0.0
+var _applied_clearance := -1.0
 
 
 func _ready() -> void:
@@ -77,6 +86,7 @@ func _ready() -> void:
 	material.render_priority = 8
 	quad.material_override = material
 	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.extra_cull_margin = 2.0
 	add_child(quad)
 	visible = false
 	Settings.changed.connect(func() -> void: shown_key = "")
@@ -123,6 +133,7 @@ func _process(delta: float) -> void:
 			visible = false
 			shown_key = ""
 			textures.clear()
+		_teardown_xr_layer()
 		lift = 0.0
 		screen.depth_probe.wanted = false
 		return
@@ -136,12 +147,98 @@ func _process(delta: float) -> void:
 	var key := _cue_key(cues)
 	if key != shown_key:
 		shown_key = key
+		_applied_clearance = -1.0
 		_render(cues)
+	_update_osd_clearance(delta)
+	visible = true
+	_place(delta)
+	_sync_xr_layer()
 	if render_passes > 0:
 		render_passes -= 1
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	visible = true
-	_place(delta)
+
+
+func _exit_tree() -> void:
+	_teardown_xr_layer()
+
+
+func needs_3d_overlay() -> bool:
+	return visible and xr_layer_unsupported
+
+
+func _sync_xr_layer() -> void:
+	var layer_active := video_layer != null and video_layer.has_method("is_active") and bool(video_layer.call("is_active"))
+	if not visible or not layer_active or origin == null or not get_viewport().use_xr:
+		_teardown_xr_layer()
+		quad.visible = true
+		return
+	var bend: float = float(screen.curve_inverse_radius()) if _flat() else 0.0
+	var kind := "cylinder" if bend > 0.0001 else "quad"
+	if xr_layer == null or xr_layer_kind != kind:
+		_teardown_xr_layer()
+		if kind == "cylinder":
+			xr_layer = OpenXRCompositionLayerCylinder.new()
+		else:
+			xr_layer = OpenXRCompositionLayerQuad.new()
+		xr_layer_kind = kind
+		xr_layer.layer_viewport = viewport
+		xr_layer.sort_order = 1
+		xr_layer.enable_hole_punch = false
+		xr_layer.alpha_blend = true
+		xr_layer.eye_visibility = OpenXRCompositionLayer.EYE_VISIBILITY_BOTH
+		xr_layer.swapchain_state_min_filter = OpenXRCompositionLayer.FILTER_LINEAR
+		xr_layer.swapchain_state_mag_filter = OpenXRCompositionLayer.FILTER_LINEAR
+		origin.add_child(xr_layer)
+		xr_layer_native = xr_layer.is_natively_supported()
+		if not xr_layer_native:
+			_teardown_xr_layer()
+			xr_layer_unsupported = true
+			quad.visible = true
+			return
+		xr_layer_unsupported = false
+		render_passes = maxi(render_passes, RENDER_PASSES)
+	quad.visible = false
+	var to_origin := origin.global_transform.affine_inverse()
+	if xr_layer is OpenXRCompositionLayerCylinder:
+		var cylinder := xr_layer as OpenXRCompositionLayerCylinder
+		var radius := 1.0 / maxf(bend, 0.0001)
+		var width := mesh.size.x
+		var height := maxf(mesh.size.y, 0.01)
+		cylinder.radius = radius
+		cylinder.central_angle = minf(width * bend, TAU)
+		cylinder.aspect_ratio = width / height
+		cylinder.transform = to_origin * quad.global_transform * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.0, radius))
+	elif xr_layer is OpenXRCompositionLayerQuad:
+		var q := xr_layer as OpenXRCompositionLayerQuad
+		q.quad_size = mesh.size
+		q.transform = to_origin * quad.global_transform
+
+
+func _teardown_xr_layer() -> void:
+	if xr_layer != null:
+		xr_layer.queue_free()
+		xr_layer = null
+	xr_layer_kind = ""
+	xr_layer_native = false
+
+
+func _update_osd_clearance(delta: float) -> void:
+	var target := clampf(osd_clearance, 0.0, 0.32)
+	var rate := 14.0 if target > _shown_clearance else 8.0
+	if not is_equal_approx(_shown_clearance, target):
+		_shown_clearance = lerpf(_shown_clearance, target, 1.0 - exp(-delta * rate))
+		if absf(_shown_clearance - target) < 0.001:
+			_shown_clearance = target
+	if absf(_shown_clearance - _applied_clearance) < 0.001:
+		return
+	_applied_clearance = _shown_clearance
+	var picture_px := float(canvas_size.x) * picture.y / maxf(picture.x, 0.001)
+	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - _shown_clearance)
+	var height := maxf(bottom_label.offset_bottom - bottom_label.offset_top, bottom_label.get_combined_minimum_size().y)
+	bottom_label.offset_bottom = bottom_y
+	bottom_label.offset_top = bottom_y - height
+	bitmap_layer.position.y = -_shown_clearance * picture_px
+	render_passes = maxi(render_passes, RENDER_PASSES)
 
 
 func _cue_key(cues: Array) -> String:
@@ -219,8 +316,11 @@ func _render(cues: Array) -> void:
 		label.add_theme_constant_override("line_separation", font_size / 5 if Settings.subtitle_box else 0)
 		label.offset_left = width * SIDE_MARGIN
 		label.offset_right = -width * SIDE_MARGIN
-	bottom_label.offset_bottom = picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset)
-	bottom_label.offset_top = bottom_label.offset_bottom
+	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - _shown_clearance)
+	bottom_label.offset_bottom = bottom_y
+	bottom_label.offset_top = bottom_y
+	bitmap_layer.position.y = -_shown_clearance * picture_px
+	_applied_clearance = _shown_clearance
 	top_label.offset_top = picture_px * BASE_MARGIN
 	top_label.offset_bottom = top_label.offset_top
 	bottom_label.text = _boxed("\n".join(bottom))

@@ -3,8 +3,10 @@ extends VBoxContainer
 signal name_requested
 
 const Rows := preload("res://scripts/rows.gd")
+const SpatialStage := preload("res://scripts/spatial_stage.gd")
 const POLL_INTERVAL := 1.0
 
+var stage: SpatialStage
 var picker: Picker
 var advanced: VBoxContainer
 var status: Label
@@ -75,6 +77,8 @@ class ParamSwitch:
 
 func _ready() -> void:
 	add_theme_constant_override("separation", 6)
+	stage = SpatialStage.new()
+	add_child(stage)
 	picker = Picker.new()
 	picker.title = "Spatial sound preset"
 	picker.setting = &"spatial_preset"

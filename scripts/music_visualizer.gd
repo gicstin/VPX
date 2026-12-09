@@ -288,13 +288,14 @@ func _sample_waveform() -> void:
 		return
 	var frames := capture_effect.get_buffer(available)
 	var rate := AudioServer.get_mix_rate()
-	_capture_frames(frames, rate)
-	if (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE:
+	var need_scope := (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE and (enabled or mini_active)
+	_capture_frames(frames, rate, need_scope)
+	if need_scope:
 		_update_scope(rate, frames.size() / rate)
 	_update_waveform()
 
 
-func _capture_frames(frames: PackedVector2Array, rate: float) -> void:
+func _capture_frames(frames: PackedVector2Array, rate: float, capture_scope := true) -> void:
 	if frames.is_empty():
 		return
 	var power := audio_power
@@ -306,45 +307,69 @@ func _capture_frames(frames: PackedVector2Array, rate: float) -> void:
 	var bass := wave_bass
 	var scope_filter := scope_low
 	var tone := scope_tone
-	var trigger := mono_low
-	var display := mono_smooth
-	var mono_index := mono_position
 	var wave_index := wave_position
 	var wave_step := WAVE_RATE / rate
-	var mono_size := mono.size()
 	var low_blend := 1.0 - exp(-TAU * 180.0 / rate)
 	var dc_blend := 1.0 - exp(-TAU * 25.0 / rate)
 	var scope_blend := 1.0 - exp(-TAU * 1600.0 / rate)
-	var trigger_blend := 1.0 - exp(-TAU * 300.0 / rate)
-	var display_blend := 1.0 - exp(-TAU * 3000.0 / rate)
 	var power_blend := 1.0 - exp(-1.0 / 256.0)
-	for frame: Vector2 in frames:
-		power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
-		phase += wave_step
-		dc = dc.lerp(frame, dc_blend)
-		low = low.lerp(frame - dc, low_blend)
-		filtered = filtered.lerp(low, low_blend)
-		smooth = smooth.lerp(filtered, low_blend)
-		bass = bass.lerp(smooth, low_blend)
-		scope_filter = scope_filter.lerp(frame - dc, scope_blend)
-		tone = tone.lerp(scope_filter, scope_blend)
-		var mixed := (frame.x + frame.y - dc.x - dc.y) * 0.5
-		trigger = lerpf(trigger, mixed, trigger_blend)
-		display = lerpf(display, mixed, display_blend)
-		mono[mono_index] = display
-		mono_trigger[mono_index] = trigger
-		mono_index += 1
-		if mono_index == mono_size:
-			mono_index = 0
-		if phase >= 1.0:
-			phase -= 1.0
-			wave_left[wave_index] = bass.x
-			wave_right[wave_index] = bass.y
-			scope_left[wave_index] = tone.x
-			scope_right[wave_index] = tone.y
-			wave_index += 1
-			if wave_index == WAVE_HISTORY:
-				wave_index = 0
+	if capture_scope:
+		var trigger := mono_low
+		var display := mono_smooth
+		var mono_index := mono_position
+		var mono_size := mono.size()
+		var trigger_blend := 1.0 - exp(-TAU * 300.0 / rate)
+		var display_blend := 1.0 - exp(-TAU * 3000.0 / rate)
+		for frame: Vector2 in frames:
+			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
+			phase += wave_step
+			dc = dc.lerp(frame, dc_blend)
+			low = low.lerp(frame - dc, low_blend)
+			filtered = filtered.lerp(low, low_blend)
+			smooth = smooth.lerp(filtered, low_blend)
+			bass = bass.lerp(smooth, low_blend)
+			scope_filter = scope_filter.lerp(frame - dc, scope_blend)
+			tone = tone.lerp(scope_filter, scope_blend)
+			var mixed := (frame.x + frame.y - dc.x - dc.y) * 0.5
+			trigger = lerpf(trigger, mixed, trigger_blend)
+			display = lerpf(display, mixed, display_blend)
+			mono[mono_index] = display
+			mono_trigger[mono_index] = trigger
+			mono_index += 1
+			if mono_index == mono_size:
+				mono_index = 0
+			if phase >= 1.0:
+				phase -= 1.0
+				wave_left[wave_index] = bass.x
+				wave_right[wave_index] = bass.y
+				scope_left[wave_index] = tone.x
+				scope_right[wave_index] = tone.y
+				wave_index += 1
+				if wave_index == WAVE_HISTORY:
+					wave_index = 0
+		mono_low = trigger
+		mono_smooth = display
+		mono_position = mono_index
+	else:
+		for frame: Vector2 in frames:
+			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
+			phase += wave_step
+			dc = dc.lerp(frame, dc_blend)
+			low = low.lerp(frame - dc, low_blend)
+			filtered = filtered.lerp(low, low_blend)
+			smooth = smooth.lerp(filtered, low_blend)
+			bass = bass.lerp(smooth, low_blend)
+			scope_filter = scope_filter.lerp(frame - dc, scope_blend)
+			tone = tone.lerp(scope_filter, scope_blend)
+			if phase >= 1.0:
+				phase -= 1.0
+				wave_left[wave_index] = bass.x
+				wave_right[wave_index] = bass.y
+				scope_left[wave_index] = tone.x
+				scope_right[wave_index] = tone.y
+				wave_index += 1
+				if wave_index == WAVE_HISTORY:
+					wave_index = 0
 	audio_power = power
 	wave_phase = phase
 	wave_dc = dc
@@ -354,9 +379,6 @@ func _capture_frames(frames: PackedVector2Array, rate: float) -> void:
 	wave_bass = bass
 	scope_low = scope_filter
 	scope_tone = tone
-	mono_low = trigger
-	mono_smooth = display
-	mono_position = mono_index
 	wave_position = wave_index
 
 

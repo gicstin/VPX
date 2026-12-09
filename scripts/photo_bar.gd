@@ -46,6 +46,7 @@ func _layout() -> void:
 	var scale: float = main.desktop_view.ui_scale(window)
 	var margin := MARGIN * scale
 	root.size = root.wanted_size()
-	var available_height := window.y - margin * 2.0
+	var top: float = main.desktop_view.title_bar_overlay_inset()
+	var available_height := maxf(window.y - top - margin * 2.0, 1.0)
 	root.scale = Vector2.ONE * maxf(0.001, minf(scale, minf((window.x - margin * 2.0) / root.size.x, available_height / root.size.y)))
-	root.position = Vector2(margin, margin).round()
+	root.position = Vector2(margin, top + margin).round()

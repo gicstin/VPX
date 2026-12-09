@@ -17,6 +17,8 @@ var frames_since_report := 0
 var worst_frame_ms := 0.0
 var slow_frames := 0
 var process_ms_total := 0.0
+var process_samples := 0
+var _process_start_usec := 0
 var player: VPXPlayer
 var render_screen: Node3D
 var video_layer: Node
@@ -52,6 +54,11 @@ func _init() -> void:
 
 
 func _ready() -> void:
+	process_priority = 1000000
+	var probe := _ProcessStartProbe.new()
+	probe.owner_log = self
+	probe.process_priority = -1000000
+	add_child(probe)
 	if FileAccess.file_exists(LOG_PATH):
 		DirAccess.rename_absolute(ProjectSettings.globalize_path(LOG_PATH), ProjectSettings.globalize_path(PREVIOUS_LOG_PATH))
 	file = FileAccess.open(LOG_PATH, FileAccess.WRITE)
@@ -140,57 +147,75 @@ func _process(delta: float) -> void:
 	worst_frame_ms = maxf(worst_frame_ms, delta * 1000.0)
 	if delta > 0.025:
 		slow_frames += 1
-	process_ms_total += Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0
+	if _process_start_usec > 0:
+		process_ms_total += float(Time.get_ticks_usec() - _process_start_usec) / 1000.0
+		process_samples += 1
 	stats_timer += delta
 	if stats_timer < STATS_INTERVAL:
 		return
 	var viewport := get_viewport()
 	var viewport_rid := viewport.get_viewport_rid()
 	var display_fps := frames_since_report / stats_timer
-	var line := "display %.1f fps | worst %.1f ms | over 25 ms %d | avg process %.1f ms | render cpu %.1f ms gpu %.1f ms | mem %.0f MB | vram %.0f MB | src %.2f fps" % [
-		display_fps, worst_frame_ms, slow_frames, process_ms_total / frames_since_report,
+	var avg_process_ms := process_ms_total / maxi(process_samples, 1)
+	var audio_only := player != null and not player.current_path.is_empty() and player.is_music_mode()
+	var line := "display %.1f fps | worst %.1f ms | over 25 ms %d | avg process %.1f ms | render cpu %.1f ms gpu %.1f ms | mem %.0f MB | vram %.0f MB" % [
+		display_fps, worst_frame_ms, slow_frames, avg_process_ms,
 		RenderingServer.viewport_get_measured_render_time_cpu(viewport_rid),
 		RenderingServer.viewport_get_measured_render_time_gpu(viewport_rid),
 		OS.get_static_memory_usage() / 1048576.0,
 		Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0,
-		player.playback_fps() if player != null and not player.current_path.is_empty() else 0.0,
 	]
+	if not audio_only:
+		line += " | src %.2f fps" % (player.playback_fps() if player != null and not player.current_path.is_empty() else 0.0)
 	if xr_interface:
 		line += " | xr refresh %.0f Hz" % xr_interface.get_display_refresh_rate()
 	if player != null and not player.current_path.is_empty():
-		var texture := player.get_video_texture()
 		var advanced := player.stream_position - last_position - seek_adjustment
 		last_position = player.stream_position
 		seek_adjustment = 0.0
-		var video_fps := video_frames / stats_timer
 		var drift := advanced - playing_seconds
-		var frame_info: Dictionary = player.playback.get_frame_info() if player.playback != null else {}
-		var tier := int(frame_info.get("adaptive_tier", 0))
-		var hardware := bool(frame_info.get("hardware", false))
-		line += " | video %s pos %.1f s fps %.2f bitrate %.1f Mbps advanced %.2f s wall %.2f s drift %+.2f s drops %d tier %d hw %s paused %s" % [
-			"%dx%d" % [texture.get_width(), texture.get_height()] if texture else "no texture",
-			player.stream_position, video_fps, player.bitrate_mbps(), advanced, stats_timer, drift, video_drops, tier, str(hardware),
-			"yes" if player.paused or not player.is_playing() else "no",
-		]
-		line += " | cadence 1:%d 2:%d 3:%d 4+:%d" % cadence
-		var frame_age := -1.0 if last_video_frame_msec <= 0 else float(Time.get_ticks_msec() - last_video_frame_msec) / 1000.0
-		var layer_active := bool(video_layer.call("is_active")) if video_layer != null and video_layer.has_method("is_active") else false
-		var screen_visible := bool(render_screen.visible) if render_screen != null else true
-		line += " | render screen=%s hidden_by_layer=%s comp_layer=%s frame_age=%.1f" % [
-			str(screen_visible) if render_screen != null else "?",
-			str(render_screen.get("hidden_by_layer")) if render_screen != null else "?",
-			str(layer_active), frame_age,
-		]
-		var playing := not player.paused and player.is_playing()
-		var layer_covers_screen := layer_active and render_screen != null and bool(render_screen.get("hidden_by_layer"))
-		var picture_visible := screen_visible or layer_covers_screen
-		if playing and not player.is_music_mode() and not player.is_image() and (not picture_visible or frame_age > 1.0):
-			if not picture_stalled:
-				picture_stalled = true
-				warn("picture stalled while sound continues (frame age %.1f s, screen visible %s, compositor %s). Sleep timer is not this: shortest is 15 min and it pauses sound." % [frame_age, str(screen_visible), str(layer_active)])
-		elif picture_stalled and frame_age >= 0.0 and frame_age < 0.5 and picture_visible:
-			picture_stalled = false
-			info("picture moving again")
+		var is_paused := player.paused or not player.is_playing()
+		if audio_only:
+			var kind := "live" if player.is_live() else "file"
+			var buf_text := ""
+			if player.is_live() and player.playback != null and player.playback.has_method("get_progress_state"):
+				var progress: Dictionary = player.playback.get_progress_state()
+				if progress.has("audio_buffer_msec"):
+					buf_text = " buf %.1f s" % (float(progress["audio_buffer_msec"]) / 1000.0)
+			line += " | audio %s pos %.1f s advanced %.2f s wall %.2f s drift %+.2f s%s paused %s" % [
+				kind, player.stream_position, advanced, stats_timer, drift, buf_text,
+				"yes" if is_paused else "no",
+			]
+		else:
+			var texture := player.get_video_texture()
+			var video_fps := video_frames / stats_timer
+			var frame_info: Dictionary = player.playback.get_frame_info() if player.playback != null else {}
+			var tier := int(frame_info.get("adaptive_tier", 0))
+			var hardware := bool(frame_info.get("hardware", false))
+			line += " | video %s pos %.1f s fps %.2f bitrate %.1f Mbps advanced %.2f s wall %.2f s drift %+.2f s drops %d tier %d hw %s paused %s" % [
+				"%dx%d" % [texture.get_width(), texture.get_height()] if texture else "no texture",
+				player.stream_position, video_fps, player.bitrate_mbps(), advanced, stats_timer, drift, video_drops, tier, str(hardware),
+				"yes" if is_paused else "no",
+			]
+			line += " | cadence 1:%d 2:%d 3:%d 4+:%d" % cadence
+			var frame_age := -1.0 if last_video_frame_msec <= 0 else float(Time.get_ticks_msec() - last_video_frame_msec) / 1000.0
+			var layer_active := bool(video_layer.call("is_active")) if video_layer != null and video_layer.has_method("is_active") else false
+			var screen_visible := bool(render_screen.visible) if render_screen != null else true
+			line += " | render screen=%s hidden_by_layer=%s comp_layer=%s frame_age=%.1f" % [
+				str(screen_visible) if render_screen != null else "?",
+				str(render_screen.get("hidden_by_layer")) if render_screen != null else "?",
+				str(layer_active), frame_age,
+			]
+			var playing := not is_paused
+			var layer_covers_screen := layer_active and render_screen != null and bool(render_screen.get("hidden_by_layer"))
+			var picture_visible := screen_visible or layer_covers_screen
+			if playing and not player.is_image() and (not picture_visible or frame_age > 1.0):
+				if not picture_stalled:
+					picture_stalled = true
+					warn("picture stalled while sound continues (frame age %.1f s, screen visible %s, compositor %s). Sleep timer is not this: shortest is 15 min and it pauses sound." % [frame_age, str(screen_visible), str(layer_active)])
+			elif picture_stalled and frame_age >= 0.0 and frame_age < 0.5 and picture_visible:
+				picture_stalled = false
+				info("picture moving again")
 	cadence = [0, 0, 0, 0]
 	var hmd := _hmd_summary()
 	if not hmd.is_empty():
@@ -201,6 +226,7 @@ func _process(delta: float) -> void:
 	worst_frame_ms = 0.0
 	slow_frames = 0
 	process_ms_total = 0.0
+	process_samples = 0
 	video_frames = 0
 	video_drops = 0
 	playing_seconds = 0.0
@@ -257,10 +283,22 @@ func note_setting(property: StringName, value: Variant) -> void:
 	pending_setting_wait = 0.0
 
 
+static func format_setting_value(value: Variant) -> String:
+	if value is float:
+		var snapped := snappedf(value, 0.0001)
+		if is_zero_approx(snapped):
+			return "0"
+		var text := String.num(snapped, 4)
+		if text.contains("."):
+			text = text.rstrip("0").rstrip(".")
+		return text
+	return str(value)
+
+
 func _flush_setting() -> void:
 	if pending_setting_count == 0:
 		return
-	info("setting %s = %s (%d update%s)" % [pending_setting_name, pending_setting_value, pending_setting_count, "" if pending_setting_count == 1 else "s"])
+	info("setting %s = %s (%d update%s)" % [pending_setting_name, format_setting_value(pending_setting_value), pending_setting_count, "" if pending_setting_count == 1 else "s"])
 	pending_setting_count = 0
 	pending_setting_wait = 0.0
 
@@ -315,3 +353,11 @@ func _exit_tree() -> void:
 	info("VPX exit")
 	if file != null:
 		file.close()
+
+
+class _ProcessStartProbe extends Node:
+	var owner_log: Node
+
+	func _process(_delta: float) -> void:
+		if owner_log != null:
+			owner_log._process_start_usec = Time.get_ticks_usec()

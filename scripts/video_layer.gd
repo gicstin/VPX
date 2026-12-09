@@ -10,6 +10,7 @@ const OUTPUT_EQUIRECT := 2
 var player: VPXPlayer
 var screen: MeshInstance3D
 var menu_panel: Node3D
+var subtitle_view: Node
 var origin: XROrigin3D
 var xr_active := false
 var force_offscreen := false
@@ -33,6 +34,8 @@ func is_active() -> bool:
 
 func _wanted() -> bool:
 	if menu_panel != null and menu_panel.visible:
+		return false
+	if subtitle_view != null and subtitle_view.has_method("needs_3d_overlay") and bool(subtitle_view.call("needs_3d_overlay")):
 		return false
 	if not Settings.compositor_layer or (not xr_active and not force_offscreen):
 		return false

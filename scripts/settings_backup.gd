@@ -10,7 +10,7 @@ const LIMITS := {
 	"scene_panorama_exposure": [-8, 8], "scene_panorama_brightness": [0.1, 2], "scene_panorama_yaw": [-180, 180],
 	"decode_mode": [0, 2], "end_action": [0, 2], "playback_priority": [0, 1], "panorama_source": [0, 1],
 	"grip_action": [0, 15], "trigger_action": [0, 15], "chord_action": [0, 15], "library_view": [0, 1],
-	"library_sort": [0, 4], "library_source": [0, 5], "library_filter": [0, 5],
+	"library_sort": [0, 5], "library_min_rating": [0, 5], "library_source": [0, 5], "library_filter": [0, 5],
 	"audio_stretch_quality": [0, 1], "subtitle_auto": [0, 2], "subtitle_color": [0, 2], "sharpness_level": [0, 5], "audio_filter": [0, 2], "deband": [0, 3],
 	"screen_size": [20, 140], "screen_curve": [0, 1], "picture_zoom": [Settings.ZOOM_MIN, Settings.ZOOM_MAX], "flat_rotation": [-180, 180], "flat_image_repeat": [0, 2],
 	"photo_pan_x": [-0.5, 0.5], "photo_pan_y": [-0.5, 0.5], "fisheye_fov": [90, 270], "equirect_fov": [90, 360],
@@ -115,6 +115,8 @@ static func import_settings(path: String, include_library := false) -> Dictionar
 		Library.entries = files.duplicate(true)
 		Library.favorites.clear()
 		Library._index_favorites()
+		Library.ratings.clear()
+		Library._index_ratings()
 		Library._mark_dirty()
 		error = Library.save()
 	if error == OK and profile_data != null and not Settings.profiles.restore(profile_data):
@@ -126,6 +128,8 @@ static func import_settings(path: String, include_library := false) -> Dictionar
 		Library.entries = previous_files
 		Library.favorites.clear()
 		Library._index_favorites()
+		Library.ratings.clear()
+		Library._index_ratings()
 		Settings.save_config()
 		Settings.flush()
 		Library._mark_dirty()

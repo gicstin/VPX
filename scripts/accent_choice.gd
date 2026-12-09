@@ -19,6 +19,8 @@ func _build() -> void:
 		_paint(button, color)
 		button.toggled.connect(func(on: bool) -> void:
 			if on:
+				if Settings.dynamic_accent:
+					Settings.apply("dynamic_accent", false)
 				write(color))
 		row.add_child(button)
 		buttons.append(button)

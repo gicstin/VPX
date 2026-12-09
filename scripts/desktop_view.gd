@@ -1,11 +1,13 @@
 extends CanvasLayer
 
 const SeekPreviews := preload("res://scripts/seek_previews.gd")
+const TitleBar := preload("res://scripts/title_bar.gd")
+const DesktopGlassShader := preload("res://shaders/desktop_glass.gdshader")
 const MENU_FILL := 0.97
 const MIN_CANVAS := Vector2(960.0, 560.0)
 const MAX_CANVAS := Vector2(2048.0, 1280.0)
 const MAX_BACKING := Vector2(4096.0, 2560.0)
-const SUPERSAMPLE := 2.0
+const SUPERSAMPLE := 1.0
 const MENU_REVEAL_SCALE := 0.97
 const BACKDROP_ALPHA := 0.4
 const OSD_BOTTOM_MARGIN := 0.04
@@ -30,10 +32,17 @@ var player: VPXPlayer
 
 var mini_player: Control
 var mini_button: Button
+var title_bar: TitleBar
 var backdrop: ColorRect
 var opaque_layer: CanvasLayer
 var menu_rect: TextureRect
 var osd_rect: TextureRect
+var radial_rect: TextureRect
+var menu_glass: ShaderMaterial
+var osd_glass: ShaderMaterial
+var radial_glass: ShaderMaterial
+var menu_pointer_uv := Vector2(-1.0, -1.0)
+var menu_pointer_glow := 0.0
 var preview_panel: PanelContainer
 var preview_image: TextureRect
 var preview_label: Label
@@ -45,6 +54,7 @@ var press_position := Vector2.ZERO
 var video_pressed := false
 var menu_click_pressed := false
 var dragged := false
+var pan_hint_shown := false
 var click_toggled := false
 var skip_release := false
 var seeking := false
@@ -64,10 +74,23 @@ func _ready() -> void:
 	backdrop.color = Color(0.0, 0.0, 0.0, 0.0)
 	osd_rect = _texture_rect(osd.viewport.get_texture())
 	menu_rect = _texture_rect(ui_viewport.get_texture())
+	menu_glass = _make_glass_material(10.0, 0.28, 0.14)
+	menu_rect.material = menu_glass
+	osd_glass = _make_glass_material(8.0, 0.32, 0.18)
+	osd_rect.material = osd_glass
+	Settings.changed.connect(_sync_glass_accent)
 	for control: Control in [backdrop, osd_rect, menu_rect]:
 		control.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		control.visible = false
 		add_child(control)
+	if main.radial_menu != null:
+		main.radial_menu.quad.visible = false
+		radial_rect = _texture_rect(main.radial_menu.viewport.get_texture())
+		radial_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		radial_rect.visible = false
+		radial_glass = _make_glass_material(10.0, 0.22, 0.14)
+		radial_rect.material = radial_glass
+		add_child(radial_rect)
 	previews = ui_viewport.get_node("UI").get("previews") as SeekPreviews
 	previews.ready_for.connect(func(path: String) -> void:
 		if previews.request_owner == self and preview_panel.visible and path == player.current_path:
@@ -101,11 +124,18 @@ func _ready() -> void:
 	mini_player = preload("res://scripts/mini_player.gd").new()
 	mini_player.desktop = self
 	add_child(mini_player)
+	title_bar = TitleBar.new()
+	title_bar.desktop = self
+	title_bar.main = main
+	title_bar.window_session = main.window_session
+	title_bar.set_title(main._window_title())
+	add_child(title_bar)
 	mini_button = Button.new()
 	mini_button.theme = VpxTheme.build()
 	mini_button.icon = VpxTheme.icon("mini_player", VpxTheme.ICON_SIZE)
 	mini_button.theme_type_variation = &"FlatIcon"
-	mini_button.custom_minimum_size = Vector2(60, 60)
+	var mini_hit := VpxTheme.min_hit()
+	mini_button.custom_minimum_size = Vector2(mini_hit, mini_hit)
 	mini_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	mini_button.focus_mode = Control.FOCUS_NONE
 	mini_button.expand_icon = true
@@ -144,6 +174,28 @@ func _build_seek_preview() -> void:
 	column.add_child(preview_label)
 
 
+func _make_glass_material(blur: float, mix_amount: float, sheen: float) -> ShaderMaterial:
+	var mat := ShaderMaterial.new()
+	mat.shader = DesktopGlassShader
+	mat.set_shader_parameter("blur_radius", blur)
+	mat.set_shader_parameter("backdrop_mix", mix_amount)
+	mat.set_shader_parameter("rim_sheen", sheen)
+	mat.set_shader_parameter("accent_color", VpxTheme.ACCENT)
+	return mat
+
+
+func _sync_glass_accent() -> void:
+	for mat: ShaderMaterial in [menu_glass, osd_glass, radial_glass]:
+		if mat != null:
+			mat.set_shader_parameter("accent_color", VpxTheme.ACCENT)
+
+
+func set_ambient_tint(color: Color) -> void:
+	for mat: ShaderMaterial in [menu_glass, osd_glass, radial_glass]:
+		if mat != null:
+			mat.set_shader_parameter("ambient_tint", color)
+
+
 func _texture_rect(texture: Texture2D) -> TextureRect:
 	var rect := TextureRect.new()
 	rect.texture = texture
@@ -174,10 +226,15 @@ func _process(delta: float) -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		_fit_camera(window)
 		return
-	_layout_menu(window)
+	if menu_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		menu_pressed = false
+	if video_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		video_pressed = false
+	_layout_menu(window, delta)
 	if not panel.visible:
 		_set_menu_hover(false)
 	_layout_osd(window)
+	_layout_radial(window)
 	_fit_camera(window)
 	_update_cursor(delta)
 	osd_cooldown -= delta
@@ -191,10 +248,20 @@ func _process(delta: float) -> void:
 			_position_seek_preview()
 
 
+func title_bar_inset() -> float:
+	return title_bar.top_inset() if title_bar != null else 0.0
+
+
+func title_bar_overlay_inset() -> float:
+	return title_bar.overlay_inset() if title_bar != null else 0.0
+
+
 func _sync_viewport(window: Vector2) -> void:
 	if not main.desktop_mode or main.get_viewport().use_xr:
 		return
-	var fill := (window * MENU_FILL).floor()
+	var top := title_bar_inset()
+	var area := Vector2(window.x, maxf(window.y - top, 1.0))
+	var fill := (area * MENU_FILL).floor()
 	var ui_scale_pref := clampf(Settings.ui_size, 0.8, 1.25)
 	var logical := Vector2(
 		clampf(fill.x / ui_scale_pref, MIN_CANVAS.x, MAX_CANVAS.x),
@@ -207,8 +274,8 @@ func _sync_viewport(window: Vector2) -> void:
 	var backing := (raw_backing * cap).round()
 	var logical_i := Vector2i(maxi(int(logical.x), 1), maxi(int(logical.y), 1))
 	var backing_i := Vector2i(maxi(int(backing.x), 1), maxi(int(backing.y), 1))
-	if ui_viewport.msaa_2d != Viewport.MSAA_4X:
-		ui_viewport.msaa_2d = Viewport.MSAA_4X
+	if ui_viewport.msaa_2d != Viewport.MSAA_DISABLED:
+		ui_viewport.msaa_2d = Viewport.MSAA_DISABLED
 	var changed := ui_viewport.size_2d_override != logical_i or ui_viewport.size != backing_i
 	if not changed:
 		return
@@ -222,25 +289,40 @@ func _sync_viewport(window: Vector2) -> void:
 
 func ui_scale(window: Vector2) -> float:
 	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
-	var fill := (window * MENU_FILL).floor()
+	var top := title_bar_inset()
+	var area := Vector2(window.x, maxf(window.y - top, 1.0))
+	var fill := (area * MENU_FILL).floor()
 	return minf(fill.x / canvas.x, fill.y / canvas.y)
 
 
-func _layout_menu(window: Vector2) -> void:
+func _layout_menu(window: Vector2, delta := 0.0) -> void:
 	_sync_viewport(window)
 	var shown: bool = panel.visible
 	menu_rect.visible = shown
 	backdrop.visible = shown
 	if not shown:
+		menu_pointer_glow = 0.0
 		return
+	var top := title_bar_inset()
+	var area := Vector2(window.x, maxf(window.y - top, 1.0))
 	var reveal: float = panel.reveal
 	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
 	var display := (canvas * ui_scale(window)).round()
 	menu_rect.size = display if reveal >= 0.999 else (display * lerpf(MENU_REVEAL_SCALE, 1.0, reveal)).round()
-	menu_rect.position = ((window - menu_rect.size) * 0.5).floor()
-	menu_rect.modulate.a = panel.base_opacity * reveal
-	backdrop.size = window
-	backdrop.color.a = BACKDROP_ALPHA * reveal
+	menu_rect.position = Vector2((area.x - menu_rect.size.x) * 0.5, top + (area.y - menu_rect.size.y) * 0.5).floor()
+	menu_rect.modulate.a = panel.effective_opacity()
+	backdrop.position = Vector2(0.0, top)
+	backdrop.size = area
+	backdrop.color.a = BACKDROP_ALPHA * reveal * (0.15 if panel.peeking else 1.0)
+	if menu_glass != null:
+		var target_glow := 1.0 if menu_hovered and menu_pointer_uv.x >= 0.0 else 0.0
+		menu_pointer_glow = lerpf(menu_pointer_glow, target_glow, 1.0 - exp(-maxf(delta, 0.016) * 12.0))
+		if absf(menu_pointer_glow - target_glow) < 0.004:
+			menu_pointer_glow = target_glow
+		menu_glass.set_shader_parameter("pointer_uv", menu_pointer_uv)
+		menu_glass.set_shader_parameter("pointer_glow", menu_pointer_glow)
+		menu_glass.set_shader_parameter("rect_aspect", Vector2(menu_rect.size.x / maxf(menu_rect.size.y, 1.0), 1.0))
+		menu_glass.set_shader_parameter("glass_strength", 0.35 if panel.peeking else 1.0)
 
 
 func _layout_osd(window: Vector2) -> void:
@@ -249,9 +331,28 @@ func _layout_osd(window: Vector2) -> void:
 		return
 	var osd_scale := clampf(minf(window.x / 1554.0, window.y / 960.0) * Settings.ui_size, 0.55, 1.25)
 	osd_rect.size = (Vector2(osd.viewport.size_2d_override) * osd_scale).round()
-	var y := clampf(window.y * OSD_TOP_MARGIN, 16.0, 36.0) if not osd.progress.visible else window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y
+	var top := title_bar_overlay_inset()
+	var y := top + clampf(window.y * OSD_TOP_MARGIN, 12.0, 28.0) if not osd.progress.visible else window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y
 	osd_rect.position = Vector2((window.x - osd_rect.size.x) * 0.5, y).round()
 	osd_rect.modulate.a = osd.opacity
+
+
+func _layout_radial(window: Vector2) -> void:
+	if radial_rect == null or main.radial_menu == null:
+		return
+	var shown: bool = main.radial_menu.visible
+	radial_rect.visible = shown
+	if not shown:
+		return
+	var scale := clampf(minf(window.x / 1400.0, window.y / 860.0) * Settings.ui_size, 0.65, 1.15)
+	var px := roundf(main.radial_menu.CANVAS_SIZE * scale)
+	var top := title_bar_inset()
+	var area := Vector2(window.x, maxf(window.y - top, 1.0))
+	radial_rect.size = Vector2(px, px)
+	radial_rect.position = Vector2((area.x - px) * 0.5, top + (area.y - px) * 0.5).round()
+	radial_rect.modulate.a = main.radial_menu.opacity
+	if radial_glass != null:
+		radial_glass.set_shader_parameter("rect_aspect", Vector2.ONE)
 
 
 func _is_flat() -> bool:
@@ -276,7 +377,8 @@ func _fit_camera(window: Vector2) -> void:
 
 func _update_cursor(delta: float) -> void:
 	idle += delta
-	var hide := not panel.visible and not player.is_image() and not player.is_music_mode() and not player.paused and player.is_playing() and idle > CURSOR_IDLE_SECONDS
+	var over_title: bool = title_bar != null and title_bar.is_pointer_over_bar()
+	var hide: bool = not over_title and not panel.visible and not player.is_image() and not player.is_music_mode() and not player.paused and player.is_playing() and idle > CURSOR_IDLE_SECONDS
 	var mode := Input.MOUSE_MODE_HIDDEN if hide else Input.MOUSE_MODE_VISIBLE
 	if Input.mouse_mode != mode:
 		Input.mouse_mode = mode
@@ -311,6 +413,18 @@ func handle_input(event: InputEvent) -> bool:
 		if side.pressed:
 			_side_button(side.button_index == MOUSE_BUTTON_XBUTTON1)
 		return true
+	if main.radial_menu != null and main.radial_menu.active and radial_rect != null:
+		var center := radial_rect.position + radial_rect.size * 0.5
+		var radius := maxf(radial_rect.size.x * 0.44, 1.0)
+		var delta_v := (mouse.position - center) / radius
+		main.radial_menu.select_vector(Vector2(delta_v.x, -delta_v.y))
+		var mb := mouse as InputEventMouseButton
+		if mb != null and mb.pressed:
+			if mb.button_index == MOUSE_BUTTON_LEFT:
+				main.radial_menu.confirm_wheel()
+			elif mb.button_index == MOUSE_BUTTON_RIGHT:
+				main.radial_menu.cancel_wheel()
+		return true
 	if panel.is_open() or menu_pressed:
 		return _menu_input(mouse)
 	return _video_input(mouse)
@@ -337,6 +451,7 @@ func _menu_input(mouse: InputEventMouse) -> bool:
 	var rect := menu_rect.get_rect()
 	if rect.size.x < 1.0 or rect.size.y < 1.0:
 		return true
+	menu_pointer_uv = (mouse.position - rect.position) / rect.size if inside else Vector2(-1.0, -1.0)
 	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
 	var forwarded := mouse.duplicate() as InputEventMouse
 	forwarded.position = (mouse.position - rect.position) / rect.size * canvas
@@ -369,6 +484,16 @@ func _set_menu_hover(inside: bool) -> void:
 		ui_viewport.notify_mouse_exited()
 
 
+func _flat_video_rect(window: Vector2) -> Rect2:
+	var quad := screen.mesh as QuadMesh
+	if quad == null or quad.size.x <= 0.0 or quad.size.y <= 0.0 or window.x <= 0.0 or window.y <= 0.0:
+		return Rect2(Vector2.ZERO, window)
+	var tiles := float(Settings.flat_image_tiles()) if player.is_image() else 1.0
+	var height := maxf(quad.size.y, quad.size.x * window.y / window.x) / tiles
+	var px_size := Vector2(window.y * (quad.size.x / tiles) / height, window.y * (quad.size.y / tiles) / height)
+	return Rect2((window - px_size) * 0.5, px_size)
+
+
 func _video_input(mouse: InputEventMouse) -> bool:
 	var button := mouse as InputEventMouseButton
 	if button != null:
@@ -382,8 +507,14 @@ func _video_input(mouse: InputEventMouse) -> bool:
 		if motion.position.distance_to(press_position) > CLICK_SLOP:
 			dragged = true
 		if dragged and _is_flat() and (player.is_image() or Settings.flat_video_pan) and motion.button_mask & MOUSE_BUTTON_MASK_LEFT:
-			var window := get_viewport().get_visible_rect().size
-			Settings.pan_photo(Vector2(-motion.relative.x / maxf(window.x, 1.0), -motion.relative.y / maxf(window.y, 1.0)))
+			if Settings.flat_pan_limit(Settings.pan_tiled) <= 0.0001:
+				if not pan_hint_shown:
+					pan_hint_shown = true
+					main._show_status("Zoom in (Ctrl+Scroll or =) to pan")
+			else:
+				var rect := _flat_video_rect(get_viewport().get_visible_rect().size)
+				var zoom := maxf(Settings.picture_zoom, 0.01)
+				Settings.pan_photo(Vector2(-motion.relative.x / maxf(rect.size.x, 1.0), -motion.relative.y / maxf(rect.size.y, 1.0)) / zoom)
 		elif dragged and not _is_flat():
 			var speed := LOOK_SPEED / maxf(screen.displayed_zoom, 1.0)
 			var previous := camera.global_basis.orthonormalized()
@@ -416,6 +547,7 @@ func _video_button(button: InputEventMouseButton) -> void:
 					return
 				press_position = button.position
 				dragged = false
+				pan_hint_shown = false
 				video_pressed = true
 				click_toggled = false
 				return
@@ -444,9 +576,25 @@ func _video_button(button: InputEventMouseButton) -> void:
 			if not button.pressed:
 				return
 			var direction := 1 if button.button_index == MOUSE_BUTTON_WHEEL_UP else -1
-			if button.ctrl_pressed and not _is_flat():
-				if main.resonance_field != null and main.resonance_field.active:
+			if button.ctrl_pressed:
+				if main.resonance_field != null and main.resonance_field.active and not player.is_visualizer_overlay_active():
 					main.adjust_visualizer_zoom(direction * 0.08)
+				elif _is_flat():
+					var old_zoom := Settings.picture_zoom
+					var next_zoom := clampf(old_zoom * exp(direction * 0.08), Settings.ZOOM_MIN, Settings.ZOOM_MAX)
+					if absf(next_zoom - 1.0) < 0.03 and ((direction < 0 and old_zoom > 1.0) or (direction > 0 and old_zoom < 1.0)):
+						next_zoom = 1.0
+					var delta_pan := Vector2.ZERO
+					if next_zoom > 1.0 and (player.is_image() or Settings.flat_video_pan):
+						var rect := _flat_video_rect(get_viewport().get_visible_rect().size)
+						var cursor_uv := ((button.position - rect.position) / Vector2(maxf(rect.size.x, 1.0), maxf(rect.size.y, 1.0))) - Vector2(0.5, 0.5)
+						cursor_uv = cursor_uv.clamp(Vector2(-0.5, -0.5), Vector2(0.5, 0.5))
+						delta_pan = cursor_uv * (1.0 / maxf(old_zoom, 0.01) - 1.0 / next_zoom)
+					Settings.apply("picture_zoom", next_zoom)
+					if delta_pan != Vector2.ZERO:
+						Settings.pan_photo(delta_pan)
+						Settings.commit_photo_pan()
+					main._show_status("Zoom %d%%" % roundi(Settings.picture_zoom * 100.0))
 				else:
 					Settings.apply("picture_zoom", Settings.picture_zoom * exp(direction * 0.08))
 			else:

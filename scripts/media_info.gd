@@ -29,6 +29,7 @@ const CROP_SHARE := {
 	Settings.ProjectionMode.FISHEYE: 0.55,
 	Settings.ProjectionMode.EQUIRECT_360: 0.3,
 }
+const STREAM_EXTENSIONS := ["m3u8", "m3u", "pls", "mpd", "xspf", "asx", "aacp"]
 const WebVideo := preload("res://scripts/web_video.gd")
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const FormatDetector := preload("res://scripts/format_detector.gd")
@@ -131,9 +132,22 @@ func thumbnail(path: String) -> Texture2D:
 	return null
 
 
+func is_probeable(path: String) -> bool:
+	if path.is_empty() or WebVideo.needs_resolve(path):
+		return false
+	if path.begins_with("sacd://") or path.begins_with("vpxzip://"):
+		return false
+	var ext := path.get_slice("?", 0).get_slice("#", 0).get_extension().to_lower()
+	if ext in STREAM_EXTENSIONS:
+		return false
+	if Library != null and Library.get_pref(path, "station") is Dictionary:
+		return false
+	return true
+
+
 func request(path: String, refresh_signature := false) -> void:
 	invalidated.erase(path)
-	if WebVideo.needs_resolve(path):
+	if not is_probeable(path):
 		return
 	if refresh_signature:
 		signatures.erase(path)
@@ -672,7 +686,7 @@ func _load() -> void:
 		entries = data["files"]
 		for path in entries.keys():
 			var entry: Dictionary = entries[path]
-			if entry.get("audio", false) and not entry.get("cover_aspect_preserved", false):
+			if (entry.get("audio", false) and not entry.get("cover_aspect_preserved", false)) or (entry.has("failed") and not is_probeable(path)):
 				entries.erase(path)
 				_mark_dirty()
 

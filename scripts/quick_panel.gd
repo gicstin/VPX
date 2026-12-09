@@ -178,8 +178,12 @@ func refresh_profile() -> void:
 		button.custom_minimum_size.y = hit
 	for button in header_buttons:
 		button.custom_minimum_size = Vector2(hit, hit)
-	for button in preset_buttons:
-		button.custom_minimum_size.y = hit
+	var preset_icon_sz := 22 if VpxTheme.is_vr() else 18
+	for i in preset_buttons.size():
+		preset_buttons[i].custom_minimum_size.y = hit
+		if i < FORMAT_PRESET_ICONS.size():
+			preset_buttons[i].icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], preset_icon_sz)
+			preset_buttons[i].add_theme_constant_override("icon_max_width", preset_icon_sz)
 	for button in action_buttons:
 		if is_instance_valid(button):
 			button.custom_minimum_size.y = hit
@@ -317,6 +321,14 @@ func _build_picture(page: VBoxContainer) -> void:
 	page.add_child(_reset_button("Reset picture", PICTURE_SETTINGS))
 
 
+const FORMAT_PRESET_ICONS := [
+	"fmt_2d_flat", "fmt_3d_sbs", "fmt_3d_ou",
+	"fmt_180_sbs", "fmt_180_ou", "fmt_180_mono",
+	"fmt_360_mono", "fmt_360_sbs", "fmt_360_ou",
+	"fmt_fisheye_sbs",
+]
+
+
 func _build_format(page: VBoxContainer) -> void:
 	var rows := Rows.section(page, "Format")
 	var grid := GridContainer.new()
@@ -326,9 +338,14 @@ func _build_format(page: VBoxContainer) -> void:
 	grid.add_theme_constant_override("h_separation", 8)
 	grid.add_theme_constant_override("v_separation", 8)
 	rows.add_child(grid)
+	var icon_sz := 22 if VpxTheme.is_vr() else 18
 	for i in Settings.FORMAT_PRESETS.size():
 		var button := Button.new()
 		button.text = Settings.FORMAT_PRESETS[i][0]
+		if i < FORMAT_PRESET_ICONS.size():
+			button.icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], icon_sz)
+			button.add_theme_constant_override("icon_max_width", icon_sz)
+			button.add_theme_constant_override("h_separation", 6)
 		Tooltips.set_text(button, "Use " + str(Settings.FORMAT_PRESETS[i][0]).replace("SBS", "side-by-side").replace("OU", "top-and-bottom").replace("mono", "2D") + " format")
 		button.toggle_mode = true
 		button.focus_mode = FOCUS_NONE

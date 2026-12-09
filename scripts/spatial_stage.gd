@@ -1,0 +1,216 @@
+class_name SpatialStage
+extends PanelContainer
+
+const SPEAKERS := [
+	["C", 0.0, 0.0],
+	["FR", 32.0, 1.0],
+	["SR", 95.0, 1.0],
+	["RR", 142.0, 1.0],
+	["RL", -142.0, -1.0],
+	["SL", -95.0, -1.0],
+	["FL", -32.0, -1.0],
+]
+
+
+class RadarCanvas extends Control:
+	var head_yaw := 0.0
+	var preview_yaw := 0.0
+	var dragging := false
+	var left_level := 0.0
+	var right_level := 0.0
+	var pulse_phase := 0.0
+	var active_spatial := false
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(210, 184)
+		mouse_filter = MOUSE_FILTER_STOP
+		Tooltips.set_text(self, "Drag to preview head-tracked 7.1 rotation · double-click to reset")
+
+	func _gui_input(event: InputEvent) -> void:
+		var mb := event as InputEventMouseButton
+		if mb != null and mb.button_index == MOUSE_BUTTON_LEFT:
+			if mb.double_click and mb.pressed:
+				preview_yaw = 0.0
+				queue_redraw()
+				accept_event()
+				return
+			dragging = mb.pressed
+			if dragging:
+				_aim_at(mb.position)
+			accept_event()
+		elif event is InputEventMouseMotion and dragging:
+			_aim_at((event as InputEventMouseMotion).position)
+			accept_event()
+
+	func _aim_at(pos: Vector2) -> void:
+		var center := size * 0.5 + Vector2(0.0, 6.0)
+		var d := pos - center
+		if d.length_squared() > 25.0:
+			preview_yaw = atan2(d.x, -d.y)
+			queue_redraw()
+
+	func _draw() -> void:
+		var center := size * 0.5 + Vector2(0.0, 6.0)
+		var radius := minf(size.x, size.y) * 0.37
+		var accent := VpxTheme.ACCENT if active_spatial else VpxTheme.MUTED
+		var accent_hi := VpxTheme.ACCENT_HOVER if active_spatial else VpxTheme.TEXT
+		var values: Dictionary = Settings.spatial_values()
+		var surround := clampf(float(values.get("surround_level", 1.35)), 0.8, 3.0)
+		var lfe := clampf(float(values.get("lfe_gain", 1.0)), 0.0, 2.0)
+		var energy := clampf((left_level + right_level) * 0.5, 0.0, 1.0)
+
+		# Concentric acoustic rings
+		for frac in [0.36, 0.68, 1.0]:
+			var alpha := 0.22 if frac >= 0.99 else 0.09
+			draw_arc(center, radius * frac, 0.0, TAU, 48, Color(0.84, 0.92, 1.0, alpha), 1.2, true)
+
+		# LFE sub-bass pulse ring
+		if active_spatial and lfe > 0.02:
+			var lfe_r := radius * (0.28 + 0.16 * energy * clampf(lfe, 0.2, 1.5))
+			draw_circle(center, lfe_r, Color(accent.r, accent.g, accent.b, 0.06 + 0.12 * energy))
+
+		# Front cinema screen arc
+		var arc_half := lerpf(0.32, 0.56, clampf(Settings.screen_curve, 0.0, 1.0))
+		draw_arc(center, radius + 12.0, -PI * 0.5 - arc_half, -PI * 0.5 + arc_half, 24, Color(accent_hi, 0.85), 3.0, true)
+
+		# Virtual 7.1 speakers
+		var font := get_theme_font("font")
+		var fsize := 12 if not VpxTheme.is_vr() else 14
+		for i in SPEAKERS.size():
+			var sp: Array = SPEAKERS[i]
+			var label: String = sp[0]
+			var deg: float = sp[1]
+			var side: float = sp[2]
+			var rad := deg_to_rad(deg - 90.0)
+			var pos := center + Vector2(cos(rad), sin(rad)) * radius
+			var ch_lvl := left_level if side < 0.0 else (right_level if side > 0.0 else energy)
+			var rear_scale := 1.0 if absf(deg) < 60.0 else clampf(surround * 0.65, 0.6, 1.35)
+			var glow := clampf(ch_lvl * rear_scale, 0.0, 1.0) if active_spatial else 0.0
+			if glow > 0.03:
+				draw_circle(pos, 11.0 + glow * 9.0, Color(accent.r, accent.g, accent.b, 0.14 + glow * 0.22))
+			draw_circle(pos, 12.0, VpxTheme.SURFACE_0)
+			draw_arc(pos, 12.0, 0.0, TAU, 24, accent_hi if glow > 0.35 else Color(accent, 0.55 if active_spatial else 0.28), 1.8 if glow > 0.35 else 1.2, true)
+			if font != null:
+				var tsize := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
+				draw_string(font, pos + Vector2(-tsize.x * 0.5, tsize.y * 0.32), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, VpxTheme.TEXT if active_spatial else VpxTheme.MUTED)
+
+		# Head-tracked listener orientation cone
+		var yaw := head_yaw + preview_yaw
+		var cone_r := radius * 0.62
+		var dir_a := yaw - PI * 0.5
+		var cone_pts := PackedVector2Array([center])
+		for step in 13:
+			var a := dir_a - 0.52 + float(step) / 12.0 * 1.04
+			cone_pts.append(center + Vector2(cos(a), sin(a)) * cone_r)
+		draw_colored_polygon(cone_pts, Color(accent.r, accent.g, accent.b, 0.18 if active_spatial else 0.08))
+
+		# Listener head + forward nose pointer
+		draw_circle(center, 13.0, VpxTheme.SURFACE_2)
+		draw_arc(center, 13.0, 0.0, TAU, 24, accent_hi, 2.0, true)
+		var fwd := Vector2(sin(yaw), -cos(yaw))
+		var right := Vector2(cos(yaw), sin(yaw))
+		var nose := PackedVector2Array([
+			center + fwd * 20.0,
+			center + fwd * 12.0 + right * 5.0,
+			center + fwd * 12.0 - right * 5.0,
+		])
+		draw_colored_polygon(nose, accent_hi)
+
+
+var radar: RadarCanvas
+var heading_label: Label
+var preset_label: Label
+var yaw_label: Label
+var gain_label: Label
+var live_yaw := 0.0
+
+
+func _ready() -> void:
+	add_theme_stylebox_override("panel", _card_style())
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", VpxTheme.gap_group())
+	add_child(row)
+	radar = RadarCanvas.new()
+	radar.size_flags_vertical = SIZE_SHRINK_CENTER
+	row.add_child(radar)
+	var info := VBoxContainer.new()
+	info.size_flags_horizontal = SIZE_EXPAND_FILL
+	info.size_flags_vertical = SIZE_SHRINK_CENTER
+	info.add_theme_constant_override("separation", 6)
+	row.add_child(info)
+	heading_label = Label.new()
+	heading_label.theme_type_variation = &"SectionTitle"
+	heading_label.text = "7.1 SPATIAL STAGE"
+	info.add_child(heading_label)
+	preset_label = Label.new()
+	preset_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	preset_label.add_theme_color_override("font_color", VpxTheme.TEXT)
+	info.add_child(preset_label)
+	yaw_label = Label.new()
+	yaw_label.theme_type_variation = &"Caption"
+	VpxTheme.apply_tabular_numerals(yaw_label)
+	info.add_child(yaw_label)
+	gain_label = Label.new()
+	gain_label.theme_type_variation = &"Caption"
+	gain_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	VpxTheme.apply_tabular_numerals(gain_label)
+	info.add_child(gain_label)
+	Settings.changed.connect(_sync)
+	_sync()
+	set_process(is_visible_in_tree())
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED:
+		set_process(is_visible_in_tree())
+
+
+func set_head_yaw(radians: float) -> void:
+	live_yaw = radians
+
+
+func refresh_profile() -> void:
+	add_theme_stylebox_override("panel", _card_style())
+	if radar != null:
+		radar.custom_minimum_size = Vector2(232, 200) if VpxTheme.is_vr() else Vector2(196, 174)
+
+
+func _card_style() -> StyleBoxFlat:
+	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.30), 0.25)
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.78), border, 1, VpxTheme.radius_md(), 14, 10)
+
+
+func _sync() -> void:
+	if preset_label == null:
+		return
+	add_theme_stylebox_override("panel", _card_style())
+	var active := Settings.spatial_audio
+	radar.active_spatial = active
+	var values: Dictionary = Settings.spatial_values()
+	preset_label.text = "%s · %s" % [Settings.spatial_preset, "Head-tracked active" if active else "Spatial audio off"]
+	gain_label.text = "Surround %.2f×  ·  LFE %.2f×  ·  Bass %+.1f dB" % [
+		float(values.get("surround_level", 1.35)),
+		float(values.get("lfe_gain", 1.0)),
+		float(values.get("bass_db", 0.0)),
+	]
+	radar.queue_redraw()
+
+
+func _process(delta: float) -> void:
+	var bus := AudioServer.get_bus_index(VPXPlayer.OUTPUT_BUS)
+	var target_l := 0.0
+	var target_r := 0.0
+	if bus >= 0:
+		var db_l := AudioServer.get_bus_peak_volume_left_db(bus, 0)
+		var db_r := AudioServer.get_bus_peak_volume_right_db(bus, 0)
+		target_l = clampf((db_l + 54.0) / 48.0, 0.0, 1.0)
+		target_r = clampf((db_r + 54.0) / 48.0, 0.0, 1.0)
+	var rate := 1.0 - exp(-delta * 16.0)
+	radar.left_level = lerpf(radar.left_level, target_l, rate)
+	radar.right_level = lerpf(radar.right_level, target_r, rate)
+	radar.head_yaw = lerpf(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
+	var total_deg := roundi(rad_to_deg(wrapf(radar.head_yaw + radar.preview_yaw, -PI, PI)))
+	var next_yaw := "Head orientation: %+d°%s" % [total_deg, " (preview)" if absf(radar.preview_yaw) > 0.01 else ""]
+	if yaw_label.text != next_yaw:
+		yaw_label.text = next_yaw
+	radar.queue_redraw()

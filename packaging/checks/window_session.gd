@@ -61,7 +61,7 @@ func _run() -> void:
 	await create_timer(0.8).timeout
 	check(session.active, "native window restore activates")
 	if restore_only:
-		check(DisplayServer.window_get_mode() == expected_mode, "new process restores requested native window mode")
+		check(session.logical_mode() == expected_mode, "new process restores requested native window mode")
 		check(session.state["bounds"] == saved.get("bounds"), "new process preserves normal bounds independently of window mode")
 		if expected_mode == DisplayServer.WINDOW_MODE_WINDOWED:
 			check(DisplayServer.window_get_size() == saved["bounds"].size and DisplayServer.window_get_position() == saved["bounds"].position, "new process restores native window size and position")
@@ -69,10 +69,11 @@ func _run() -> void:
 			if expected_mode == DisplayServer.WINDOW_MODE_FULLSCREEN:
 				session.toggle_fullscreen()
 			else:
-				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+				session.set_maximized(false)
 			await create_timer(0.5).timeout
 			check(DisplayServer.window_get_size() == saved["bounds"].size, "leaving restored fullscreen or maximized mode returns to normal size")
 	else:
+		session.set_maximized(false)
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 		await create_timer(0.4).timeout
 		var screen := DisplayServer.screen_get_usable_rect()
@@ -83,6 +84,8 @@ func _run() -> void:
 		check(normal.size == DisplayServer.window_get_size(), "resize polling captures normal window bounds")
 		if expected_mode == DisplayServer.WINDOW_MODE_FULLSCREEN:
 			session.toggle_fullscreen()
+		elif expected_mode == DisplayServer.WINDOW_MODE_MAXIMIZED:
+			session.set_maximized(true)
 		else:
 			DisplayServer.window_set_mode(expected_mode)
 		await create_timer(0.8).timeout

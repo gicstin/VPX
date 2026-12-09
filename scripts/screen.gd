@@ -203,7 +203,10 @@ func refresh() -> void:
 	material.set_shader_parameter("stereo_depth", float(Settings.stereo_depth))
 	material.set_shader_parameter("stereo_vertical", float(Settings.stereo_vertical))
 	material.set_shader_parameter("picture_zoom", displayed_zoom)
-	material.set_shader_parameter("flat_repeat", _flat_tiles())
+	var tiles := _flat_tiles()
+	Settings.pan_tiled = tiles > 1
+	Settings.clamp_photo_pan(Settings.pan_tiled)
+	material.set_shader_parameter("flat_repeat", tiles)
 	material.set_shader_parameter("flat_rotation", float(Settings.flat_rotation))
 	material.set_shader_parameter("flat_source_aspect", flat_source_aspect())
 	material.set_shader_parameter("flat_flip_h", Settings.flat_flip_h)

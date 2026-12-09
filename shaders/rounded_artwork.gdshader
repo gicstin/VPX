@@ -2,11 +2,12 @@ shader_type canvas_item;
 
 uniform vec2 bounds = vec2(128.0);
 uniform float corner_radius = 18.0;
+uniform float zoom = 1.0;
 
 varying vec2 local_position;
 
 void vertex() {
-	local_position = VERTEX;
+	local_position = (VERTEX - bounds * 0.5) * zoom + bounds * 0.5;
 }
 
 void fragment() {

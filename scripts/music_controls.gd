@@ -11,6 +11,9 @@ var player: VPXPlayer
 var ui: Control
 var fade_group: CanvasGroup
 var panel: PanelContainer
+var album_glow: TextureRect
+var album_glow_tex: GradientTexture2D
+var album_glow_color := Color(0, 0, 0, 0)
 var rows: VBoxContainer
 var header: HBoxContainer
 var metadata: VBoxContainer
@@ -42,6 +45,7 @@ var scene_picker: Dropdown
 var quick_mix: HBoxContainer
 var play_button: Button
 var favorite_button: Button
+var rate_button: Button
 var back_button: Button
 var forward_button: Button
 var seeking := false
@@ -49,6 +53,7 @@ var refreshing := false
 var grabbed := false
 var adjusting_volume := false
 var favorite_state := -1
+var rating_state := -1
 
 
 func _init() -> void:
@@ -62,6 +67,24 @@ func _init() -> void:
 	theme_changed.connect(func() -> void: panel.theme = theme)
 	panel.minimum_size_changed.connect(update_minimum_size)
 	resized.connect(func() -> void: panel.size = size)
+	var glow_grad := Gradient.new()
+	glow_grad.colors = PackedColorArray([Color(1.0, 1.0, 1.0, 0.24), Color(1.0, 1.0, 1.0, 0.0)])
+	album_glow_tex = GradientTexture2D.new()
+	album_glow_tex.gradient = glow_grad
+	album_glow_tex.fill = GradientTexture2D.FILL_RADIAL
+	album_glow_tex.fill_from = Vector2(0.18, 0.12)
+	album_glow_tex.fill_to = Vector2(0.95, 0.85)
+	album_glow_tex.width = 64
+	album_glow_tex.height = 64
+	album_glow = TextureRect.new()
+	album_glow.texture = album_glow_tex
+	album_glow.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	album_glow.stretch_mode = TextureRect.STRETCH_SCALE
+	album_glow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	album_glow.set_anchors_preset(Control.PRESET_FULL_RECT)
+	album_glow.modulate = Color(VpxTheme.ACCENT, 0.45)
+	_apply_rounded_mask(album_glow, VpxTheme.radius_sm())
+	panel.add_child(album_glow)
 	rows = VBoxContainer.new()
 	panel.add_child(rows)
 	header = HBoxContainer.new()
@@ -89,6 +112,7 @@ func _init() -> void:
 	close_image_button = _icon_button(header, "close", func() -> void: player.close_image())
 	Tooltips.set_text(close_image_button, "Close the photo and keep playing music")
 	favorite_button = _favorite_button(header)
+	rate_button = _rate_button(header)
 	volume_button = _icon_button(header, "volume", func() -> void: volume_row.visible = not volume_row.visible)
 	volume_button.toggle_mode = true
 	volume_row = HBoxContainer.new()
@@ -120,7 +144,6 @@ func _init() -> void:
 		control.mouse_filter = Control.MOUSE_FILTER_STOP
 		control.gui_input.connect(_on_volume_nudge_input)
 	spectrum_frame = PanelContainer.new()
-	spectrum_frame.clip_children = CanvasItem.CLIP_CHILDREN_AND_DRAW
 	spectrum_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	rows.add_child(spectrum_frame)
 	spectrum_view = TextureRect.new()
@@ -128,6 +151,7 @@ func _init() -> void:
 	spectrum_view.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	spectrum_view.stretch_mode = TextureRect.STRETCH_SCALE
 	spectrum_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_apply_rounded_mask(spectrum_view, VpxTheme.radius_sm())
 	spectrum_frame.add_child(spectrum_view)
 	progress = HSlider.new()
 	progress.step = 0.1
@@ -208,9 +232,11 @@ func _outer_radius() -> int:
 
 func _panel_style(is_collapsed: bool) -> StyleBoxFlat:
 	var pad := 0 if is_collapsed else VpxTheme.island_padding()
-	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), VpxTheme.RIM_BORDER, 1, _outer_radius(), pad, pad)
+	var glow_accent := album_glow_color if album_glow_color.a > 0.5 else VpxTheme.ACCENT
+	var border := VpxTheme.RIM_BORDER.lerp(Color(glow_accent.r, glow_accent.g, glow_accent.b, 0.34), 0.32)
+	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), border, 1, _outer_radius(), pad, pad)
 	box.shadow_color = VpxTheme.SHADOW
-	box.shadow_size = 14
+	box.shadow_size = 18
 	return box
 
 
@@ -242,6 +268,8 @@ func refresh_profile() -> void:
 	progress.custom_minimum_size.y = slider_h
 	spectrum_frame.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_0, VpxTheme.RIM_BORDER, 1, inner_r, 0, 0))
 	spectrum_view.custom_minimum_size.y = _spectrum_height()
+	(spectrum_view.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
+	(album_glow.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
 	cover_button.custom_minimum_size = Vector2.ONE * _cover_size()
 	cover_button.add_theme_constant_override("icon_max_width", _cover_icon_size())
 	cover_button.add_theme_stylebox_override("normal", VpxTheme.outlined(VpxTheme.SURFACE_2, VpxTheme.RIM_BORDER, 1, inner_r, 0, 0))
@@ -271,6 +299,10 @@ func refresh_profile() -> void:
 	play_button.custom_minimum_size = Vector2.ONE * _play_size()
 	play_button.add_theme_constant_override("icon_max_width", _play_icon_size())
 	favorite_state = -1
+	rating_state = -1
+	if rate_button != null:
+		rate_button.custom_minimum_size = Vector2(hit + 6, hit)
+		rate_button.add_theme_font_size_override("font_size", VpxTheme.font_small() if VpxTheme.is_vr() else VpxTheme.font_caption())
 	if quick_mix != null and quick_mix.has_method("refresh_profile"):
 		quick_mix.call("refresh_profile")
 	if scene_picker != null and scene_picker.has_method("refresh_profile"):
@@ -351,6 +383,7 @@ func refresh() -> void:
 	play_button.icon = VpxTheme.icon("pause" if playing else "play", _play_icon_size())
 	Tooltips.set_text(play_button, "Pause music" if playing else "Play music")
 	_refresh_favorite()
+	_refresh_rating()
 
 
 func _cycle_style(direction: int) -> void:
@@ -365,6 +398,8 @@ func set_collapsed(value: bool) -> void:
 	if collapsed:
 		scene_picker.close()
 	rows.visible = not collapsed
+	if album_glow != null:
+		album_glow.visible = not collapsed
 	preview_button.visible = collapsed
 	panel.add_theme_stylebox_override("panel", _panel_style(collapsed))
 	custom_minimum_size = Vector2.ONE * _preview_size() if collapsed else Vector2(_panel_width(), 0.0)
@@ -385,13 +420,15 @@ func _refresh_artwork() -> void:
 	var path := music_path()
 	if preview_path != path:
 		preview_path = path
-		MediaInfo.request(path)
+		if not path.is_empty() and player.radio.path != path and not player.is_live() and not VPXPlayer._network_path(path):
+			MediaInfo.request(path)
 	var texture := player.radio.artwork if player.radio.path == path else null
 	if texture == null:
 		texture = MediaInfo.thumbnail(path)
 	var fallback_icon := VpxTheme.icon("audio", _cover_icon_size())
 	cover_image.texture = texture
 	cover_button.icon = fallback_icon if texture == null else null
+	_update_album_glow(texture)
 	if not collapsed:
 		return
 	var using_spectrum := texture == null and Settings.music_visualizer
@@ -401,6 +438,21 @@ func _refresh_artwork() -> void:
 	preview_image.texture = texture
 	preview_button.icon = fallback_icon if texture == null else null
 	Tooltips.set_text(preview_button, "Expand music player · " + Tooltips.get_text(title_label))
+
+
+var _glow_source_tex: Texture2D
+
+
+func _update_album_glow(texture: Texture2D) -> void:
+	if texture == _glow_source_tex:
+		return
+	_glow_source_tex = texture
+	var extracted := VpxTheme.extract_accent(texture.get_image()) if texture != null else Color(0, 0, 0, 0)
+	album_glow_color = extracted
+	var tint := extracted if extracted.a > 0.5 else VpxTheme.ACCENT
+	if album_glow != null:
+		album_glow.modulate = Color(tint.r, tint.g, tint.b, 0.65 if extracted.a > 0.5 else 0.35)
+	panel.add_theme_stylebox_override("panel", _panel_style(collapsed))
 
 
 func _refresh_volume() -> void:
@@ -470,6 +522,59 @@ func _refresh_favorite() -> void:
 	Tooltips.set_text(favorite_button, "Remove music from favourites" if on else "Add music to favourites")
 
 
+func _refresh_rating() -> void:
+	if player == null or rate_button == null:
+		return
+	var path := music_path()
+	rate_button.disabled = path.is_empty()
+	var r := 0 if path.is_empty() else Library.rating(path)
+	if rating_state == r:
+		return
+	rating_state = r
+	if r > 0:
+		rate_button.text = "★%d" % r
+		rate_button.add_theme_color_override("font_color", VpxTheme.FAVORITE)
+		rate_button.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
+		Tooltips.set_text(rate_button, "Rated %s (%d / 5) · Click to step, right-click to clear" % [Library.rating_stars(r), r])
+	else:
+		rate_button.text = "☆"
+		rate_button.add_theme_color_override("font_color", VpxTheme.MUTED)
+		rate_button.add_theme_color_override("font_hover_color", VpxTheme.FAVORITE)
+		Tooltips.set_text(rate_button, "Rate music (click to step 1–5, right-click to clear)")
+
+
+func _rate_button(parent: Control) -> Button:
+	var button := Button.new()
+	button.focus_mode = Control.FOCUS_NONE
+	var hit := VpxTheme.min_hit()
+	button.custom_minimum_size = Vector2(hit + 6, hit)
+	button.theme_type_variation = &"FlatIcon"
+	button.add_theme_font_size_override("font_size", VpxTheme.font_small() if VpxTheme.is_vr() else VpxTheme.font_caption())
+	VpxTheme.apply_tabular_numerals(button)
+	button.pressed.connect(func() -> void:
+		if player == null or music_path().is_empty():
+			return
+		var path := music_path()
+		var next := (Library.rating(path) + 1) % (Library.MAX_RATING + 1)
+		if ui != null and ui.has_method("set_rating"):
+			ui.set_rating(path, next)
+		else:
+			Library.set_rating(path, next)
+		_refresh_rating())
+	button.gui_input.connect(func(event: InputEvent) -> void:
+		var mb := event as InputEventMouseButton
+		if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and player != null and not music_path().is_empty():
+			button.accept_event()
+			var path := music_path()
+			if ui != null and ui.has_method("set_rating"):
+				ui.set_rating(path, 0)
+			else:
+				Library.set_rating(path, 0)
+			_refresh_rating())
+	parent.add_child(button)
+	return button
+
+
 func _format_time(seconds: float) -> String:
 	var total := int(seconds)
 	if total >= 3600:
@@ -501,6 +606,15 @@ func _favorite_button(parent: Control) -> Button:
 	return button
 
 
+func _apply_rounded_mask(control: Control, radius: int) -> ShaderMaterial:
+	var material := ShaderMaterial.new()
+	material.shader = preload("res://shaders/rounded_artwork.gdshader")
+	material.set_shader_parameter("corner_radius", float(radius))
+	control.material = material
+	control.resized.connect(func() -> void: material.set_shader_parameter("bounds", control.size))
+	return material
+
+
 func _artwork_image(button: Button, radius: int) -> TextureRect:
 	var image := TextureRect.new()
 	image.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -508,11 +622,7 @@ func _artwork_image(button: Button, radius: int) -> TextureRect:
 	image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	image.clip_contents = true
 	image.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var material := ShaderMaterial.new()
-	material.shader = preload("res://shaders/rounded_artwork.gdshader")
-	material.set_shader_parameter("corner_radius", float(radius))
-	image.material = material
-	image.resized.connect(func() -> void: material.set_shader_parameter("bounds", image.size))
+	_apply_rounded_mask(image, radius)
 	button.add_child(image)
 	return image
 

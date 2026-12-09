@@ -95,6 +95,7 @@ var quality := 1
 var quality_elapsed := 0.0
 var slow_frames := 0.0
 var fast_frames := 0.0
+var menu_covered := false
 var audio_basis := Basis.IDENTITY
 var wave_image: Image
 var wave_texture: ImageTexture
@@ -351,20 +352,29 @@ func _apply_compositing(force := false) -> void:
 	sky_material.render_priority = -15 if overlay else 0
 
 
+func _desktop_menu_covered() -> bool:
+	return not vr_zoom and active and menu != null and menu.visible and not bool(menu.get("peeking"))
+
+
+func _effective_quality() -> int:
+	return 0 if menu_covered else clampi(quality, 0, 2)
+
+
 func _spectrogram_mesh() -> ArrayMesh:
-	var tier := clampi(quality, 0, 2)
+	var tier := _effective_quality()
 	if spectrogram_meshes[tier] == null:
 		spectrogram_meshes[tier] = _surface(96 if tier == 2 else 48, 96 if tier == 0 else 192)
 	return spectrogram_meshes[tier]
 
 
 func _apply_quality() -> void:
+	var tier := _effective_quality()
 	var world_scene := is_world_scene()
 	if preset_index >= SPECTROGRAM_START and not world_scene:
 		layers[0].multimesh.mesh = _spectrogram_mesh()
 	var counts: Array = WORLD_COUNTS if world_scene else SPECTROGRAM_COUNTS if preset_index >= SPECTROGRAM_START else IMMERSIVE_COUNTS if preset_index >= IMMERSIVE_START else PROJECTM_COUNTS if preset_index >= PROJECTM_START else LIVE_COUNTS if preset_index >= LIVE_START else MILKDROP_COUNTS if preset_index >= MILKDROP_START else LEGACY_COUNTS if preset_index < 3 else (PSYCHE_COUNTS if preset_index >= PSYCHE_START else (STEREO_COUNTS if preset_index >= STEREO_START else (PULSE_COUNTS if preset_index >= PULSE_START else (DEPTH_COUNTS if preset_index >= 7 else COUNTS))))
 	for kind in layers.size():
-		var count: int = counts[clampi(quality, 0, 2)][kind]
+		var count: int = counts[tier][kind]
 		if world_scene:
 			if kind == 0 and compositing_overlay:
 				count = 0
@@ -388,9 +398,9 @@ func _apply_quality() -> void:
 			var limit: int = PSYCHE_LIMITS[preset_index - PSYCHE_START][kind]
 			count = mini(count, limit)
 			if kind == 0 and preset_index == PSYCHE_START + 1:
-				count = [127, 191, 255][clampi(quality, 0, 2)]
+				count = [127, 191, 255][tier]
 		layers[kind].multimesh.visible_instance_count = count
-		materials[kind].set_shader_parameter("seed_count", mini(counts[clampi(quality, 0, 2)][1], 1600))
+		materials[kind].set_shader_parameter("seed_count", mini(counts[tier][1], 1600))
 		materials[kind].set_shader_parameter("instance_count", layers[kind].multimesh.visible_instance_count)
 	if active:
 		apply_render_quality()
@@ -403,14 +413,25 @@ func set_active(value: bool) -> void:
 	visible = value
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), value)
 	if active:
+		menu_covered = _desktop_menu_covered()
+		_apply_quality()
 		place()
 	else:
+		menu_covered = false
 		silence()
 	activity_changed.emit()
 
 
 func apply_render_quality() -> void:
-	get_viewport().msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][clampi(quality, 0, 2)]
+	var viewport := get_viewport()
+	if viewport == null:
+		return
+	if menu_covered:
+		viewport.msaa_3d = Viewport.MSAA_DISABLED
+		viewport.scaling_3d_scale = 0.5
+	else:
+		viewport.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][clampi(quality, 0, 2)]
+		viewport.scaling_3d_scale = 1.0
 
 
 func feed(data: PackedFloat32Array, features: Dictionary) -> void:
@@ -569,6 +590,10 @@ func _process(delta: float) -> void:
 	visible = active
 	if not active:
 		return
+	var covered_now := _desktop_menu_covered()
+	if covered_now != menu_covered:
+		menu_covered = covered_now
+		_apply_quality()
 	_apply_compositing()
 	_update_zoom()
 	var response_intensity := clampf(Settings.visualizer_intensity * response_profile.x, 0.0, 1.5)
@@ -598,10 +623,11 @@ func _process(delta: float) -> void:
 	surge = lerpf(surge, drive if playing else 0.0, 1.0 - exp(-delta * 10.0))
 	travel = fmod(travel + surge * delta, 1000.0)
 	spin += (0.5 + mids * 1.6 + transients.y) * response_motion * delta * (1.0 if playing else 0.0)
-	_smooth_spectrum(delta)
-	_update_history(delta)
-	_update_spectral_history(delta)
-	stereo.update(delta)
+	var step_delta := minf(delta, 0.1)
+	_smooth_spectrum(step_delta)
+	_update_history(step_delta)
+	_update_spectral_history(step_delta)
+	stereo.update(step_delta)
 	affect.update(delta, beat_count, psyche_bass, response_motion)
 	_update_timeline(delta, playing)
 	scene_opacity = lerpf(scene_opacity, 1.0, 1.0 - exp(-delta * 8.0))
@@ -816,7 +842,7 @@ func _update_spectral_history(delta: float) -> void:
 
 
 func _auto_quality(delta: float) -> void:
-	if Settings.visualizer_quality != 0:
+	if Settings.visualizer_quality != 0 or menu_covered:
 		return
 	quality_elapsed += delta
 	if quality_elapsed < 3.0:

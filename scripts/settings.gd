@@ -16,7 +16,7 @@ enum PanoramaSource { SINGLE, CUBE }
 enum StickAction { SCREEN_SIZE, BRIGHTNESS, GAMMA, SATURATION, SHARPNESS, VOLUME, FORMAT_2D, FORMAT_3D, FORMAT_ALL, SUBTITLE_TRACK, AUDIO_TRACK, SCREEN_CURVE, STEREO_DEPTH, PICTURE_ZOOM, PLAYBACK_SPEED, CHAPTER }
 enum LibraryView { GRID, LIST }
 enum SubtitleAuto { OFF, FOREIGN, ALWAYS }
-enum LibrarySort { NAME, DATE, SIZE, PLAY_COUNT, LAST_WATCHED }
+enum LibrarySort { NAME, DATE, SIZE, PLAY_COUNT, LAST_WATCHED, RATING }
 enum LibrarySource { FOLDER, RECENT, FAVORITES, PLACES, NETWORK, DISCOVER }
 enum SleepTimer { OFF, MIN_15, MIN_30, MIN_45, MIN_60, MIN_90, END_OF_VIDEO }
 enum LibraryFilter { ALL, FLAT_2D, FLAT_3D, VR_180, VR_360, PHOTOS }
@@ -188,6 +188,7 @@ var flat_image_repeat := 0
 var flat_video_pan := false
 var photo_pan_x := 0.0
 var photo_pan_y := 0.0
+var pan_tiled := false
 var equirect_fov := 180.0
 var eye_roll := 0.0
 var lens_k1 := 0.0
@@ -222,7 +223,10 @@ var visualizer_auto_change := false
 var visualizer_grab_mode := VisualizerGrab.DEFAULT
 var ui_size := 1.0
 var text_size := 1.0
+var rail_collapsed := false
 var accent_color := VpxTheme.DEFAULT_ACCENT
+var dynamic_accent := false
+var media_accent_color := Color(0, 0, 0, 0)
 var spatial_audio := false
 var spatial_audio_explicit := false
 var spatial_preset := SpatialPresets.CURRENT
@@ -330,6 +334,7 @@ var library_view := LibraryView.GRID
 var library_flat_view := false
 var library_favorites_only := false
 var library_unplayed_only := false
+var library_min_rating := 0
 var library_sort := LibrarySort.NAME
 var library_source := LibrarySource.FOLDER
 var library_filter := LibraryFilter.ALL
@@ -374,8 +379,18 @@ func _sync_subtitle_size() -> void:
 
 
 func _sync_accent() -> void:
-	VpxTheme.set_accent(accent_color)
+	var active := media_accent_color if dynamic_accent and media_accent_color.a > 0.5 else accent_color
+	VpxTheme.set_accent(active)
 	VpxTheme.set_text_size(text_size, get_tree().root)
+
+
+func set_media_accent(color: Color) -> void:
+	if media_accent_color.is_equal_approx(color):
+		return
+	media_accent_color = color
+	if dynamic_accent:
+		_sync_accent()
+		changed.emit()
 
 
 func _process(delta: float) -> void:
@@ -573,6 +588,11 @@ func apply(property: StringName, value: Variant) -> void:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
 		value = clampf(float(value), ZOOM_MIN, ZOOM_MAX)
+	if property in [&"photo_pan_x", &"photo_pan_y"]:
+		if not (value is float or value is int) or not is_finite(float(value)):
+			return
+		var limit := flat_pan_limit(pan_tiled)
+		value = clampf(float(value), -limit, limit)
 	if property in [&"scene_panorama_exposure", &"scene_panorama_brightness", &"scene_panorama_yaw"]:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
@@ -602,6 +622,7 @@ func apply(property: StringName, value: Variant) -> void:
 	elif property == &"visualizer_preset" and visualizer_preset not in _visualizer_random_seen:
 		_visualizer_random_seen.append(visualizer_preset)
 	if property == &"picture_zoom":
+		clamp_photo_pan(pan_tiled)
 		zoom_changed.emit(is_equal_approx(float(value), 1.0))
 	Log.note_setting(property, value)
 	if property in SESSION_FORMAT_PROPERTIES and not detecting:
@@ -617,8 +638,11 @@ func preview_zoom(value: float) -> void:
 	if not is_finite(value):
 		return
 	picture_zoom = clampf(value, ZOOM_MIN, ZOOM_MAX)
+	var pan_clamped := clamp_photo_pan(pan_tiled)
 	save_config()
 	zoom_changed.emit(false)
+	if pan_clamped:
+		changed.emit()
 
 
 func preview_visualizer_zoom(value: float) -> void:
@@ -685,6 +709,7 @@ func reset(properties: PackedStringArray) -> void:
 					session_format[key] = get(key)
 				break
 	if "picture_zoom" in properties:
+		clamp_photo_pan(pan_tiled)
 		zoom_changed.emit(true)
 	if format_changed and not format_path.is_empty():
 		remember_format()
@@ -710,9 +735,28 @@ func flat_image_tiles() -> int:
 	return 1 + clampi(flat_image_repeat, 0, 2) * 2 if projection == ProjectionMode.FLAT else 1
 
 
-func pan_photo(delta: Vector2) -> void:
-	var next_x := clampf(photo_pan_x + delta.x, -0.5, 0.5)
-	var next_y := clampf(photo_pan_y + delta.y, -0.5, 0.5)
+func flat_pan_limit(tiled := false) -> float:
+	if tiled:
+		return 0.5
+	return maxf(0.0, 0.5 - 0.5 / maxf(picture_zoom, 0.01))
+
+
+func clamp_photo_pan(tiled := false) -> bool:
+	var limit := flat_pan_limit(tiled)
+	var next_x := clampf(photo_pan_x, -limit, limit)
+	var next_y := clampf(photo_pan_y, -limit, limit)
+	if is_equal_approx(next_x, photo_pan_x) and is_equal_approx(next_y, photo_pan_y):
+		return false
+	photo_pan_x = next_x
+	photo_pan_y = next_y
+	return true
+
+
+func pan_photo(delta: Vector2, tiled: Variant = null) -> void:
+	var is_tiled := pan_tiled if tiled == null else bool(tiled)
+	var limit := flat_pan_limit(is_tiled)
+	var next_x := clampf(photo_pan_x + delta.x, -limit, limit)
+	var next_y := clampf(photo_pan_y + delta.y, -limit, limit)
 	if is_equal_approx(next_x, photo_pan_x) and is_equal_approx(next_y, photo_pan_y):
 		return
 	photo_pan_x = next_x
@@ -887,10 +931,10 @@ func _persisted() -> PackedStringArray:
 		"end_action", "resume_playback", "seek_previews", "scene_marks", "drag_speed", "menu_translucent", "lock_horizon", "follow_posture", "look_gain", "grip_action", "trigger_action", "chord_action",
 		"show_level", "laser_menu_only", "dim_behind_menu", "menu_follow", "video_follow", "pause_when_removed", "hover_haptics", "show_clock", "face_on_open", "auto_swap_eyes",
 		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth", "subtitle_depth_auto",
-		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
+		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
 		"auto_crop", "deband", "dither", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_advanced", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
-		"remote_control", "flat_video_pan", "music_visualizer", "audio_stretch_quality", "accent_color", "ui_size", "text_size",
+		"remote_control", "flat_video_pan", "music_visualizer", "audio_stretch_quality", "accent_color", "dynamic_accent", "ui_size", "text_size", "rail_collapsed",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])
 

@@ -3,6 +3,9 @@ extends XRController3D
 const VRSeekBar := preload("res://scripts/vr_seek_bar.gd")
 
 signal menu_toggled
+signal radial_opened
+signal radial_aimed(stick: Vector2)
+signal radial_confirmed
 signal play_pause
 signal seek(seconds: float)
 signal file_step(direction: int)
@@ -34,6 +37,7 @@ const SCROLL_RATE := 16.0
 const SCROLL_CURVE := 1.6
 const PULSE_LIGHT := 0.25
 const STICK_TAP_MAX := 0.35
+const RADIAL_HOLD_SECONDS := 0.26
 const RECENTER_HOLD := 1.0
 const RECENTER_SHOW_AFTER := 0.2
 const PULSE_STRONG := 0.6
@@ -71,10 +75,14 @@ var ax_clicking := false
 var stick_clicked := false
 var stick_click_time := 0.0
 var stick_tap_allowed := false
+var by_held := false
+var by_hold_time := 0.0
+var by_radial_active := false
 var active := true:
 	set(value):
 		if active and not value:
 			_cancel_click()
+			_set_viewport_hover(null)
 		active = value
 var hovered: Control
 var aim := Quaternion.IDENTITY
@@ -89,6 +97,8 @@ var seek_bar: VRSeekBar
 var extra_panels: Array[FloatPanel] = []
 var hit_panel: Node3D
 var target_viewport: SubViewport
+var hovered_viewport: SubViewport
+var last_mouse_pos := Vector2(-1, -1)
 var pressed_viewport: SubViewport
 var pressed_panel: Node3D
 var drag_anchor_dir := Vector3.FORWARD
@@ -172,13 +182,17 @@ func _process(delta: float) -> void:
 	if not get_is_active():
 		if last_uv != Vector2(-1, -1) and active:
 			_push_motion(Vector2(-1, -1))
+		if active and panel != null and panel.has_method("set_pointer_uv"):
+			panel.set_pointer_uv(Vector2(-1.0, -1.0))
 		last_uv = Vector2(-1, -1)
 		hit_panel = null
 		hovered = null
 		laser.visible = false
 		return
 	_update_aim()
-	_update_stick(delta)
+	_update_radial_hold(delta)
+	if not by_radial_active:
+		_update_stick(delta)
 	_update_recenter_hold(delta)
 	var hit := _panel_hit()
 	_retarget(hit)
@@ -200,6 +214,8 @@ func _process(delta: float) -> void:
 	if hit.uv == Vector2(-1, -1):
 		if last_uv != hit.uv and active:
 			_push_motion(hit.uv)
+		if active and panel != null and panel.has_method("set_pointer_uv"):
+			panel.set_pointer_uv(Vector2(-1.0, -1.0))
 		last_uv = hit.uv
 		_scale_laser(LASER_FREE_LENGTH)
 		return
@@ -207,6 +223,8 @@ func _process(delta: float) -> void:
 	var effective_uv: Vector2 = _filter_drag_uv(hit.uv)
 	last_uv = effective_uv
 	if active:
+		if panel != null and panel.has_method("set_pointer_uv"):
+			panel.set_pointer_uv(effective_uv if hit_panel == panel else Vector2(-1.0, -1.0))
 		_push_motion(last_uv)
 		_hover_feedback()
 
@@ -352,6 +370,17 @@ func _miss() -> Dictionary:
 	return {"uv": Vector2(-1, -1), "point": Vector3.ZERO, "panel": null, "viewport": null, "distance": INF}
 
 
+func _set_viewport_hover(vp: SubViewport) -> void:
+	if hovered_viewport == vp:
+		return
+	if is_instance_valid(hovered_viewport):
+		hovered_viewport.notify_mouse_exited()
+	hovered_viewport = vp
+	last_mouse_pos = Vector2(-1, -1)
+	if is_instance_valid(hovered_viewport):
+		hovered_viewport.notify_mouse_entered()
+
+
 func _retarget(hit: Dictionary) -> void:
 	var next: SubViewport = pressed_viewport if is_instance_valid(pressed_viewport) else (hit.viewport if hit.viewport != null else viewport)
 	hit_panel = hit.panel
@@ -359,6 +388,7 @@ func _retarget(hit: Dictionary) -> void:
 		return
 	if last_uv != Vector2(-1, -1) and active:
 		_push_motion(Vector2(-1, -1))
+	_set_viewport_hover(null)
 	target_viewport = next
 	last_uv = Vector2(-1, -1)
 	hovered = null
@@ -375,11 +405,20 @@ func _mouse_pos(uv: Vector2) -> Vector2:
 
 
 func _push_motion(uv: Vector2) -> void:
+	if target_viewport == null:
+		return
+	var inside := uv != Vector2(-1, -1)
+	if inside:
+		_set_viewport_hover(target_viewport)
 	var event := InputEventMouseMotion.new()
-	event.position = Vector2(-1, -1) if uv == Vector2(-1, -1) else _mouse_pos(uv)
+	event.position = _mouse_pos(uv) if inside else Vector2(-1, -1)
 	event.global_position = event.position
+	event.relative = event.position - last_mouse_pos if inside and last_mouse_pos.x >= 0.0 else Vector2.ZERO
+	last_mouse_pos = event.position if inside else Vector2(-1, -1)
 	event.button_mask = MOUSE_BUTTON_MASK_LEFT if trigger_held or ax_clicking else 0
 	target_viewport.push_input(event, true)
+	if not inside:
+		_set_viewport_hover(null)
 
 
 func _push_button(uv: Vector2, is_pressed: bool) -> void:
@@ -474,6 +513,18 @@ func _scroll_continuous(stick_y: float, delta: float) -> void:
 	_push_scroll(stick_y > 0.0, SCROLL_RATE * pow(amount, SCROLL_CURVE) * delta)
 
 
+func _update_radial_hold(delta: float) -> void:
+	if not by_held:
+		return
+	by_hold_time += delta
+	if not by_radial_active and by_hold_time >= RADIAL_HOLD_SECONDS:
+		by_radial_active = true
+		radial_opened.emit()
+		pulse(PULSE_LIGHT)
+	if by_radial_active:
+		radial_aimed.emit(get_vector2("primary"))
+
+
 func _update_recenter_hold(delta: float) -> void:
 	if not stick_clicked:
 		return
@@ -507,7 +558,14 @@ func _on_button_pressed(name: String) -> void:
 		"grip_click":
 			grip_held = true
 			grab_started.emit()
-		"by_button", "menu_button":
+		"by_button":
+			if picking:
+				pick_cancelled.emit()
+				return
+			by_held = true
+			by_hold_time = 0.0
+			by_radial_active = false
+		"menu_button":
 			if picking:
 				pick_cancelled.emit()
 				return
@@ -562,6 +620,14 @@ func _on_button_released(name: String) -> void:
 				ax_clicking = false
 				_push_button(last_uv, false)
 				_release_click()
+		"by_button":
+			if by_radial_active:
+				by_radial_active = false
+				by_held = false
+				radial_confirmed.emit()
+			elif by_held:
+				by_held = false
+				menu_toggled.emit()
 		"primary_click":
 			if stick_clicked and stick_click_time >= RECENTER_SHOW_AFTER:
 				recenter_progress.emit(-1.0)

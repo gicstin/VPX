@@ -62,7 +62,7 @@ func run() -> void:
 			await frames()
 			check(not bool(session.state.get("mini_active", true)), "expanding clears saved compact startup state")
 	elif phase == "full":
-		check(not mini.active and not root.borderless, "closing full player reopens full player")
+		check(not mini.active and main.desktop_view.title_bar.visible, "closing full player reopens full player")
 		check(bool(session.state.get("mini_cover", false)), "full player retains last nano preference")
 	print("RESULT failures=%d" % failures)
 	quit(1 if failures else 0)

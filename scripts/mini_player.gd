@@ -4,7 +4,7 @@ const MusicVisualizer := preload("res://scripts/music_visualizer.gd")
 const MediaCard := preload("res://scripts/media_card.gd")
 const SubtitleView := preload("res://scripts/subtitle_view.gd")
 const FOOTER := 158.0
-const UI_SCALE := 1.6
+const UI_SCALE := 1.0
 const IDLE_OPACITY := 0.4
 const GOLDEN_RATIO := 1.61803398875
 const WIDTH := 560.0
@@ -450,6 +450,82 @@ func _slider(hint: String) -> HSlider:
 	return slider
 
 
+static func resolve_display_scale(driver: String, screen_scale: float, screen_dpi: int) -> float:
+	if driver == "headless":
+		return 1.0
+	if driver == "Windows":
+		if screen_scale > 1.01:
+			return clampf(screen_scale, 1.0, 4.0)
+		if screen_dpi > 0:
+			return clampf(float(screen_dpi) / 96.0, 1.0, 4.0)
+		return 1.0
+	if driver in ["macOS", "Wayland"] and screen_scale > 0.0:
+		return clampf(screen_scale, 1.0, 4.0)
+	if screen_scale > 1.01:
+		return clampf(screen_scale, 1.0, 4.0)
+	if screen_dpi > 96:
+		return clampf(roundf(float(screen_dpi) / 96.0 * 4.0) / 4.0, 1.0, 4.0)
+	return 1.0
+
+
+static func display_scale(screen := -1) -> float:
+	var driver := DisplayServer.get_name()
+	if driver == "headless":
+		return 1.0
+	var count := DisplayServer.get_screen_count()
+	if count <= 0:
+		return 1.0
+	var target_screen := DisplayServer.window_get_current_screen() if screen < 0 else screen
+	target_screen = clampi(target_screen, 0, count - 1)
+	return resolve_display_scale(driver, DisplayServer.screen_get_scale(target_screen), DisplayServer.screen_get_dpi(target_screen))
+
+
+func _screen_index(screen := -1) -> int:
+	var count := DisplayServer.get_screen_count()
+	if count <= 0:
+		return 0
+	return clampi(DisplayServer.window_get_current_screen() if screen < 0 else screen, 0, count - 1)
+
+
+func _usable_rect(screen := -1) -> Rect2i:
+	if DisplayServer.get_screen_count() <= 0:
+		return DisplayServer.screen_get_usable_rect()
+	return DisplayServer.screen_get_usable_rect(_screen_index(screen))
+
+
+func _compute_ui_factor(screen := -1) -> float:
+	var target_screen := _screen_index(screen)
+	var usable := _usable_rect(target_screen)
+	var factor := display_scale(target_screen) * UI_SCALE * Settings.ui_size * Settings.text_size
+	if usable.size.x > 0 and usable.size.y > 0:
+		factor = minf(factor, minf(usable.size.x / WIDTH, usable.size.y / VIDEO_HEIGHT))
+	return maxf(factor, 0.25)
+
+
+func _apply_scale(screen := -1, force := false) -> bool:
+	var next_factor := _compute_ui_factor(screen)
+	if not force and is_equal_approx(next_factor, ui_factor):
+		return false
+	ui_factor = next_factor
+	scale = Vector2.ONE * ui_factor
+	var font := ThemeDB.fallback_font.duplicate() as FontFile
+	if font != null:
+		font.oversampling = ui_factor
+		theme.default_font = font
+		_caption_fonts(font)
+		_apply_tabular_numerals()
+	for child in get_children():
+		if child is Button and child.has_meta("mini_icon"):
+			child.icon = VpxTheme.icon(str(child.get_meta("mini_icon")), ceili(18 * ui_factor))
+	for button in [minimize_button, close_button]:
+		button.icon = VpxTheme.icon(str(button.get_meta("mini_icon")), ceili(16 * ui_factor))
+	for option in subtitle_options:
+		if is_instance_valid(option) and option.has_meta("mini_icon"):
+			option.icon = VpxTheme.icon(str(option.get_meta("mini_icon")), ceili(16 * ui_factor))
+	fallback.texture = VpxTheme.icon("audio", ceili(36 * ui_factor))
+	return true
+
+
 func enter() -> void:
 	if busy or active or not desktop.main.desktop_mode or not desktop.main.window_session.active:
 		return
@@ -480,22 +556,8 @@ func enter() -> void:
 	keyboard_mode = false
 	_close_menus()
 	_begin_hint()
-	var usable := DisplayServer.screen_get_usable_rect()
-	ui_factor = UI_SCALE * Settings.ui_size * Settings.text_size
-	ui_factor = minf(ui_factor, minf(usable.size.x / WIDTH, usable.size.y / VIDEO_HEIGHT))
-	scale = Vector2.ONE * ui_factor
-	var font := ThemeDB.fallback_font.duplicate() as FontFile
-	if font != null:
-		font.oversampling = ui_factor
-		theme.default_font = font
-		_caption_fonts(font)
-		_apply_tabular_numerals()
-	for child in get_children():
-		if child is Button and child.has_meta("mini_icon"):
-			child.icon = VpxTheme.icon(str(child.get_meta("mini_icon")), ceili(18 * ui_factor))
-	for button in [minimize_button, close_button]:
-		button.icon = VpxTheme.icon(str(button.get_meta("mini_icon")), ceili(16 * ui_factor))
-	fallback.texture = VpxTheme.icon("audio", ceili(36 * ui_factor))
+	var target_screen: int = desktop.main.window_session.mini_target_screen()
+	_apply_scale(target_screen, true)
 	if not await desktop.main.window_session.enter_mini(ui_factor, _desired_size()):
 		busy = false
 		return
@@ -505,6 +567,7 @@ func enter() -> void:
 	get_window().transparent = true
 	get_window().transparent_bg = true
 	saved_disable_3d = get_viewport().disable_3d
+	_apply_scale()
 	_fit_window()
 	size = get_viewport().get_visible_rect().size / ui_factor
 	_refresh()
@@ -552,7 +615,7 @@ func _picture_aspect() -> float:
 
 
 func _fit_window(centered := false) -> void:
-	var usable := DisplayServer.screen_get_usable_rect()
+	var usable := _usable_rect()
 	var target := Vector2i((_desired_size() * ui_factor).round()).min(usable.size)
 	fitted_size = _desired_size()
 	var position := get_window().position
@@ -570,13 +633,13 @@ func _fit_window(centered := false) -> void:
 func _process(delta: float) -> void:
 	if not active or busy:
 		return
-	size = get_viewport().get_visible_rect().size / ui_factor
+	var scale_changed := _apply_scale()
 	var wanted := _has_picture()
-	if wanted != picture or _desired_size() != fitted_size:
-		var centered := wanted == picture
+	if scale_changed or wanted != picture or _desired_size() != fitted_size:
+		var centered := scale_changed or wanted == picture
 		picture = wanted
 		_fit_window(centered)
-		size = get_viewport().get_visible_rect().size / ui_factor
+	size = get_viewport().get_visible_rect().size / ui_factor
 	_refresh()
 	if hint_remaining > 0:
 		hint_remaining = maxf(0, hint_remaining - delta)
@@ -618,10 +681,12 @@ func _suspend_visuals(value: bool) -> void:
 func _refresh() -> void:
 	var player: VPXPlayer = desktop.player
 	var next_path := player.music_path if player._audio_only_playing() and not player.music_path.is_empty() else player.current_path
+	var radio_active := not path.is_empty() and player.radio.path == path
 	if path != next_path:
 		path = next_path
-		MediaInfo.request(path)
-	var radio_active := not path.is_empty() and player.radio.path == path
+		radio_active = not path.is_empty() and player.radio.path == path
+		if not path.is_empty() and not radio_active and not player.is_live() and not (VPXPlayer._network_path(path) and player._audio_only_playing()):
+			MediaInfo.request(path)
 	var metadata := _track_metadata()
 	var name := str(metadata.get("title", "")).strip_edges()
 	if name.is_empty():

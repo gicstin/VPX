@@ -31,8 +31,21 @@ func _init() -> void:
 	mouse_exited.connect(_on_mouse_exited)
 
 
-static func applicable(player: Node, flat: bool) -> bool:
-	return player != null and player.has_picture() and (player.is_image() or not player._audio_only_playing()) and not (player.is_image() and flat)
+static func applicable(player: Node, _flat: bool) -> bool:
+	return player != null and player.has_picture() and (player.is_image() or not player._audio_only_playing())
+
+
+func _is_flat_projection() -> bool:
+	var cfg := _settings()
+	return cfg != null and int(cfg.get("projection")) == 0
+
+
+func _is_desktop_flat() -> bool:
+	return _is_flat_projection() and is_instance_valid(screen) and bool(screen.get("flat_desktop"))
+
+
+func _is_flat_tilt_axis() -> bool:
+	return _is_flat_projection() and is_instance_valid(screen)
 
 
 static func heading(world: Basis) -> Vector3:
@@ -56,26 +69,43 @@ static func measure(world: Basis, gaze: Basis) -> Vector3:
 func _process(_delta: float) -> void:
 	if not is_visible_in_tree() or not is_instance_valid(screen) or not is_instance_valid(camera):
 		return
-	angles = measure(screen.global_basis, camera.global_basis)
-	roll_available = Vector2(screen.global_basis.x.y, screen.global_basis.y.y).length() > 0.01
+	var cfg := _settings()
+	if _is_desktop_flat() and cfg != null:
+		angles = Vector3(float(cfg.get("flat_rotation")), 0.0, 0.0)
+		roll_available = true
+	else:
+		angles = measure(screen.global_basis, camera.global_basis)
+		roll_available = Vector2(screen.global_basis.x.y, screen.global_basis.y.y).length() > 0.01
+		if _is_flat_tilt_axis() and cfg != null:
+			angles.x = float(cfg.get("flat_rotation"))
+			roll_available = true
 	queue_redraw()
 
 
 func _draw() -> void:
 	draw_style_box(VpxTheme.flat(VpxTheme.OVERLAY, 18, 0, 0), Rect2(Vector2.ZERO, size))
 	var font := get_theme_default_font()
-	var level := roll_available and absf(angles.x) <= LEVEL_TOLERANCE and absf(angles.y) <= LEVEL_TOLERANCE
-	draw_string(font, Vector2(22, 30), "SPIRIT LEVEL", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, VpxTheme.MUTED)
-	var status := "Level" if level else "Adjust tilt / pitch"
+	var desktop_flat := _is_desktop_flat()
+	var level := roll_available and absf(angles.x) <= LEVEL_TOLERANCE and (desktop_flat or absf(angles.y) <= LEVEL_TOLERANCE)
+	draw_string(font, Vector2(22, 30), "SPIRIT LEVEL · 2D TILT" if desktop_flat else "SPIRIT LEVEL", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, VpxTheme.MUTED)
+	var status := "Level" if level else ("Adjust 2D tilt" if desktop_flat else "Adjust tilt / pitch")
 	var status_width := font.get_string_size(status, HORIZONTAL_ALIGNMENT_LEFT, -1, 20).x
 	draw_string(font, Vector2(size.x - status_width - 22, 30), status, HORIZONTAL_ALIGNMENT_LEFT, -1, 20, LEVEL_COLOR if level else VpxTheme.TEXT)
-	_draw_axis(0, "Tilt", angles.x, roll_available)
-	_draw_axis(1, "Pitch", angles.y)
-	_draw_axis(2, "Centre", angles.z)
+	if desktop_flat:
+		_draw_axis(0, "2D Tilt", angles.x, true)
+	else:
+		_draw_axis(0, "2D Tilt" if _is_flat_tilt_axis() else "Tilt", angles.x, roll_available)
+		_draw_axis(1, "Pitch", angles.y)
+		_draw_axis(2, "Centre", angles.z)
+
+
+func _axis_count() -> int:
+	return 1 if _is_desktop_flat() else 3
 
 
 func _axis_rect(axis: int) -> Rect2:
-	var width := (size.x - 44.0) / 3.0
+	var count := _axis_count()
+	var width := (size.x - 44.0) / float(count)
 	return Rect2(22.0 + width * axis, 48.0, width, size.y - 58.0)
 
 
@@ -87,7 +117,7 @@ func _track_bounds(axis: int) -> PackedVector2Array:
 
 
 func _axis_at(point: Vector2) -> int:
-	for axis in 3:
+	for axis in _axis_count():
 		var track := _track_bounds(axis)
 		var hit := Rect2(track[0].x - 16.0, track[0].y - 24.0, (track[1].x - track[0].x) + 32.0, 48.0)
 		if hit.has_point(point):
@@ -101,9 +131,11 @@ func _settings() -> Node:
 
 func _axis_editable(axis: int) -> bool:
 	if axis == 0:
+		if _is_flat_tilt_axis():
+			return true
 		var cfg := _settings()
 		return roll_available and (cfg == null or not bool(cfg.get("lock_horizon")))
-	return axis == 1 or axis == 2
+	return not _is_desktop_flat() and (axis == 1 or axis == 2)
 
 
 func _value_for_x(axis: int, x: float) -> float:
@@ -182,13 +214,29 @@ func _gui_input(event: InputEvent) -> void:
 
 func _commit_settings() -> void:
 	var cfg := _settings()
-	if cfg != null and cfg.has_method("commit"):
+	if cfg == null:
+		return
+	if _is_flat_tilt_axis() and not str(cfg.get("format_path")).is_empty() and cfg.has_method("remember_format"):
+		cfg.call("remember_format")
+	if cfg.has_method("commit"):
 		cfg.call("commit")
 
 
 func _apply_axis(axis: int, target: float) -> void:
 	var cfg := _settings()
 	if cfg == null or not is_instance_valid(screen) or not is_instance_valid(camera):
+		return
+	if axis == 0 and _is_flat_tilt_axis():
+		var next_rot := 0.0 if absf(target) < 0.05 else snappedf(target, 0.5)
+		cfg.set("flat_rotation", next_rot)
+		if not _is_desktop_flat() and not is_zero_approx(float(cfg.get("angle_roll"))):
+			cfg.set("angle_roll", 0.0)
+			if screen.has_method("apply_angles"):
+				screen.call("apply_angles")
+		cfg.emit_signal("changed")
+		angles.x = next_rot
+		roll_available = true
+		queue_redraw()
 		return
 	var current := measure(screen.global_basis, camera.global_basis)
 	var next_roll := target if axis == 0 else current.x

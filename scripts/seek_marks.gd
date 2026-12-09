@@ -33,11 +33,27 @@ var interactive := true
 func _ready() -> void:
 	mouse_filter = MOUSE_FILTER_STOP if interactive else MOUSE_FILTER_IGNORE
 	mouse_default_cursor_shape = CURSOR_POINTING_HAND if interactive else CURSOR_ARROW
-	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	if interactive:
+		set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_exited.connect(func() -> void:
 		if hovered >= 0.0:
 			hovered = -1.0
 			queue_redraw())
+
+
+func _grab_scale() -> float:
+	return 1.5 if VpxTheme.is_vr() else 1.0
+
+
+func set_hover(time: float, is_bookmark := false) -> bool:
+	var next_time := time if time >= 0.0 else -1.0
+	var next_bm := is_bookmark and next_time >= 0.0
+	if is_equal_approx(hovered, next_time) and hovered_bookmark == next_bm:
+		return false
+	hovered = next_time
+	hovered_bookmark = next_bm
+	queue_redraw()
+	return true
 
 
 func _row_height() -> float:
@@ -65,7 +81,7 @@ func bookmark_at(point: Vector2) -> float:
 	if not _in_band(point) or _on_handle(point):
 		return -1.0
 	var nearest := -1.0
-	var distance := BOOKMARK_GRAB
+	var distance := BOOKMARK_GRAB * _grab_scale()
 	for time: float in bookmarks:
 		var delta := absf(point.x - _x(time))
 		if delta < distance:
@@ -78,7 +94,7 @@ func chapter_at(point: Vector2) -> float:
 	if not _in_band(point) or _on_handle(point):
 		return -1.0
 	var nearest := -1.0
-	var distance := CHAPTER_GRAB
+	var distance := CHAPTER_GRAB * _grab_scale()
 	for chapter: Dictionary in chapters:
 		var start := float(chapter["start"])
 		if start <= 0.5:
@@ -102,7 +118,7 @@ func auto_at(point: Vector2) -> float:
 	if not _in_band(point) or _on_handle(point):
 		return -1.0
 	var nearest := -1.0
-	var distance := AUTO_GRAB
+	var distance := AUTO_GRAB * _grab_scale()
 	var candidates: Array = []
 	if session_start >= 0.0:
 		candidates.append(session_start)
@@ -121,7 +137,7 @@ func scene_at(point: Vector2) -> float:
 	if not _in_band(point) or _on_handle(point):
 		return -1.0
 	var nearest := -1.0
-	var distance := SCENE_GRAB
+	var distance := SCENE_GRAB * _grab_scale()
 	for time: float in scenes:
 		var delta := absf(point.x - _x(time))
 		if delta < distance:
@@ -142,13 +158,13 @@ func mark_at(point: Vector2) -> float:
 
 
 func _grab(bookmark: bool) -> float:
-	return BOOKMARK_GRAB if bookmark else CHAPTER_GRAB
+	return (BOOKMARK_GRAB if bookmark else CHAPTER_GRAB) * _grab_scale()
 
 
 func _has_point(point: Vector2) -> bool:
-	if not interactive or length <= 0.0 or _on_handle(point):
+	if not interactive or not _in_band(point) or _on_handle(point):
 		return false
-	if hovered >= 0.0 and absf(point.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD:
+	if hovered >= 0.0 and absf(point.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
 		return true
 	return mark_at(point) >= 0.0
 
@@ -167,7 +183,7 @@ func _gui_input(event: InputEvent) -> void:
 		time = auto_at(mouse.position)
 	if time < 0.0:
 		time = scene_at(mouse.position)
-	if time < 0.0 and hovered >= 0.0 and absf(mouse.position.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD:
+	if time < 0.0 and hovered >= 0.0 and _in_band(mouse.position) and absf(mouse.position.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
 		time = hovered
 		bookmark = hovered if hovered_bookmark else -1.0
 	if time < 0.0:
@@ -202,8 +218,32 @@ func show_marks(p_length: float, p_inset: float, p_chapters: Array, p_bookmarks:
 		jump_marks = [last_jump] if last_jump >= 0.0 else []
 	scenes = p_scenes
 	filter_segments = p_filter_segments
-	hovered = -1.0
+	if hovered >= 0.0 and not _has_mark(hovered, hovered_bookmark):
+		hovered = -1.0
+		hovered_bookmark = false
 	queue_redraw()
+
+
+func _has_mark(time: float, is_bookmark: bool) -> bool:
+	if length <= 0.0 or time < 0.0:
+		return false
+	if is_bookmark:
+		for bm: float in bookmarks:
+			if is_equal_approx(bm, time):
+				return true
+		return false
+	for ch: Dictionary in chapters:
+		if is_equal_approx(float(ch["start"]), time):
+			return true
+	if session_start >= 0.0 and is_equal_approx(session_start, time):
+		return true
+	for jt: float in _all_jumps():
+		if is_equal_approx(jt, time):
+			return true
+	for sc: float in scenes:
+		if is_equal_approx(sc, time):
+			return true
+	return false
 
 
 func _x(time: float) -> float:

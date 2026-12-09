@@ -92,7 +92,7 @@ func _process(delta: float) -> void:
 
 func _refresh_fps() -> void:
 	fps_timer = 0.0
-	var has_video := player != null and not player.current_path.is_empty() and not player.is_image()
+	var has_video := player != null and not player.current_path.is_empty() and not player.is_image() and not player.is_music_mode()
 	fps_label.visible = has_video
 	if not has_video:
 		return
@@ -101,15 +101,15 @@ func _refresh_fps() -> void:
 
 
 func _refresh_progress() -> void:
-	var has_video := player != null and not player.current_path.is_empty() and not player.is_image()
-	progress.visible = has_video
-	time_label.visible = has_video
-	if not has_video:
+	var has_media := player != null and not player.current_path.is_empty() and not player.is_image()
+	progress.visible = has_media
+	time_label.visible = has_media
+	if not has_media:
 		return
 	var length := player.get_stream_length()
 	progress.max_value = maxf(length, 1.0)
 	progress.value = player.stream_position
-	time_label.text = "%s / %s" % [_format_time(player.stream_position), _format_time(length)]
+	time_label.text = "%s / %s" % [_format_time(player.stream_position), "LIVE" if player.is_live() else _format_time(length)]
 
 
 func _fit() -> void:

@@ -496,27 +496,28 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		frame_info = playback.get_frame_info()
 		video_fps = float(frame_info.get("frame_rate", 0.0))
 		hardware_decoding = bool(frame_info.get("hardware", false))
+	stream_metadata = playback.get_stream_metadata() if playback != null else {}
+	var is_audio_only := bool(stream_metadata.get("audio_only", false))
 	var texture := get_video_texture()
-	if texture != null:
+	if texture != null and not is_audio_only:
 		Log.info("video %dx%d %s %s, length %.1f s, %.3f fps, colorspace %d range %d trc %d primaries %d chroma %d" % [
 			texture.get_width(), texture.get_height(), pixel_format_name(), "hw" if hardware_decoding else "sw",
 			get_stream_length(), playback_fps(), frame_info.get("color_space", -1), frame_info.get("color_range", -1),
 			frame_info.get("color_transfer", -1), frame_info.get("color_primaries", -1), frame_info.get("chroma_location", -1)])
-	elif playback == null or not bool(playback.get_stream_metadata().get("audio_only", false)):
+	elif texture == null and not is_audio_only:
 		Log.warn("no video texture after waiting")
 		_fail_load("decode", "The video did not produce a picture. Try software decoding or another file.", "No decoded video frame arrived within %d seconds." % (TEXTURE_WAIT_MSEC / 1000))
 		stop()
 		return false
 	tracks.load_for(path, playback, source_info.get("subtitles", []))
 	chapters = playback.get_chapters() if playback != null else []
-	stream_metadata = playback.get_stream_metadata() if playback != null else {}
 	_apply_content_metadata()
 	if playback != null:
 		Log.info("audio %s" % str(playback.get_audio_info()))
 	marks_changed.emit()
 	Settings.format_path = path
 	Settings.clear_view_adjust()
-	if bool(stream_metadata.get("audio_only", false)):
+	if is_audio_only:
 		Settings.detecting = true
 		Settings.apply("projection", Settings.ProjectionMode.FLAT)
 		Settings.apply("stereo", Settings.Stereo.MONO)
@@ -524,7 +525,9 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		Settings.apply("alpha_mask", Settings.AlphaMask.NONE)
 		Settings.apply("fisheye_fov", 180.0)
 		Settings.detecting = false
-		Log.info("audio-only %s" % path.get_file())
+		var codec := str(stream_metadata.get("codec", ""))
+		var length_label := "live" if is_live() else "%.1f s" % get_stream_length()
+		Log.info("audio-only %s (%s)" % [path.get_file(), "%s, %s" % [codec, length_label] if not codec.is_empty() else length_label])
 	elif Settings.restore_format(path):
 		Log.info("restored saved format for %s" % path.get_file())
 	elif Settings.auto_detect:
@@ -538,6 +541,8 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	if resume > 0.0:
 		seek_to(resume)
 		Log.info("resumed at %.1f s" % resume)
+	elif tracks.subtitle_choice >= 0 and tracks.subtitle_choice < tracks.subtitle_tracks.size() and tracks.subtitle_tracks[tracks.subtitle_choice].get("kind", "") == "embedded" and can_seek() and not is_live():
+		stream_position = stream_position
 	if options.has("paused"):
 		paused = bool(options["paused"])
 	playback_state = {"path": path, "status": "ready", "options": options.duplicate(true)}
@@ -1183,6 +1188,8 @@ func _play_with_picture(path: String, options: Dictionary, serial: int, source_i
 	if resume > 0.0:
 		seek_to(resume)
 		Log.info("resumed at %.1f s" % resume)
+	elif tracks.subtitle_choice >= 0 and tracks.subtitle_choice < tracks.subtitle_tracks.size() and tracks.subtitle_tracks[tracks.subtitle_choice].get("kind", "") == "embedded" and can_seek() and not is_live():
+		stream_position = stream_position
 	if options.has("paused"):
 		paused = bool(options["paused"])
 	playback_state = {"path": path, "status": "ready", "options": options.duplicate(true)}
@@ -1546,6 +1553,8 @@ func shown_fps() -> float:
 
 
 func playback_fps() -> float:
+	if is_music_mode():
+		return 0.0
 	if video_fps > 1.0:
 		return video_fps
 	return 30.0

@@ -21,7 +21,7 @@ const SEEK_STEP := 10.0
 const NAV_HEIGHT := 50
 const PRESET_HEIGHT := 58
 const STATS_INTERVAL := 0.5
-const PICTURE_SETTINGS := ["screen_size", "screen_curve", "flat_image_repeat", "edge_fade", "brightness", "hdr_exposure", "gamma", "saturation", "sharpness_level"]
+const PICTURE_SETTINGS := ["screen_size", "screen_curve", "flat_rotation", "flat_flip_h", "flat_flip_v", "flat_image_repeat", "edge_fade", "brightness", "hdr_exposure", "gamma", "saturation", "sharpness_level"]
 const ANGLE_SETTINGS := ["angle_yaw", "angle_pitch", "angle_roll"]
 const PAN_SETTINGS := ["photo_pan_x", "photo_pan_y"]
 const MEDIA_PAGE := "Audio & subs"
@@ -30,10 +30,12 @@ const NAV_TITLES := ["Library", "Video", MEDIA_PAGE, "Settings"]
 const NAV_ICONS := ["library", "video", "audio_subs", "system"]
 const PAGE_TITLES := {"Angles": "Position", "System": "General"}
 const PAGE_ICONS := {"Format": "projection", "Picture": "display", "Angles": "angles", "Passthrough": "passthrough", "Controls": "controls", "System": "system"}
+const QUICK_FORMAT_TAB := 2
 const QUICK_AUDIO_TAB := 3
 const QUICK_SUBTITLE_TAB := 4
 const SOURCES := [["Folder", "folder"], ["Recent", "recent"], ["Favourites", "star_outline"], ["Places", "drive"], ["Network", "network"], ["Discover", "audio"]]
-const SORTS := ["Name", "Newest", "Largest", "Play count", "Last watched"]
+const SORTS := ["Name", "Newest", "Largest", "Play count", "Last watched", "Highest rated"]
+const RATING_FILTERS := ["Any ★", "1★+", "2★+", "3★+", "4★+", "5★"]
 const END_ACTIONS := [["stop_end", "Stop at end"], ["repeat", "Repeat"], ["playlist", "Play next"]]
 const SOURCE_TITLES := ["", "Recently played", "Favourites", "Places", "Network", "Discover radio & streams"]
 const FILTERS := ["All", "2D", "3D", "180°", "360°", "Photos"]
@@ -50,6 +52,7 @@ const CARD_MENU_REVEAL := 2
 const CARD_MENU_COPY := 3
 const CARD_MENU_FORGET := 4
 const CARD_MENU_SCENE_BG := 5
+const CARD_MENU_RATE := 6
 const GRID_SEPARATION := 14
 const SCAN_HINT_DELAY_MSEC := 250
 const PLAYLIST_SYNC_LIMIT := 2000
@@ -64,7 +67,7 @@ const BOOKMARK_WORDS := ["Intro", "Outro", "Opening", "Ending", "Credits", "Scen
 const CHEAT_SHEET := [
 	["Trigger", "Click the menu"],
 	["A / X", "Play / pause, or click when pointing at the menu"],
-	["B / Y", "Menu"],
+	["B / Y", "Menu (tap) · Radial quick-wheel (hold)"],
 	["Hold stick click 1 s", "Recenter"],
 	["Tap stick click (music)", "Next music scene"],
 	["Grip + A / X", "Favourite what is playing"],
@@ -96,8 +99,10 @@ const CHEAT_SHEET := [
 	["◀ ▶", "Seek 10 s, or previous / next photo; hold to repeat"],
 	["Shift + ◀ ▶", "Seek 1 min, holding runs twice as fast"],
 	["Ctrl + ◀ ▶", "Pan a flat photo, or turn video 90°"],
+	["Ctrl + ◀ ▶", "Tilt 2D video (±1°, Shift ±5°), pan when zoomed, or turn 90°"],
 	["Ctrl + ▲", "Favourite"],
-	["Ctrl + ▼", "Reset photo pan, or level the picture"],
+	["Ctrl + ▼", "Level picture / reset 2D tilt and pan"],
+	["Ctrl + 1–5 / 0", "Rate item 1–5 stars / clear rating"],
 	["▲ ▼", "Volume"],
 	["N / P", "Next / previous file"],
 	["0 – 9", "Jump to 0 – 90 %"],
@@ -113,7 +118,9 @@ const CHEAT_SHEET := [
 	["B / C", "Bookmark / next chapter"],
 	["L", "A–B loop, Shift clears"],
 	["M / S / R", "Mute / shuffle / recenter"],
+	["Hold Q", "Radial quick-wheel (sweep mouse, release to run)"],
 	["Shift + R / Alt + R", "Rotate 2D video +90° / -90°"],
+	["Ctrl + Shift + A", "Open all Library tabs list"],
 	["F11", "Fullscreen, also Alt + Enter"],
 	["Mouse: click", "Play / pause"],
 	["Mouse: double click", "Fullscreen"],
@@ -122,8 +129,8 @@ const CHEAT_SHEET := [
 	["Mouse: wheel", "Volume"],
 	["Mouse: back / forward buttons", "Previous / next file, or up one folder in the Library"],
 	["Mouse: move", "Show progress, click or drag the bar to seek"],
-	["Mouse: drag", "Pan a flat photo, or look around in 180° / 360°"],
-	["Ctrl + wheel", "Zoom in 180° / 360°"],
+	["Mouse: drag", "Pan zoomed 2D video / photo, or look around in 180° / 360°"],
+	["Ctrl + wheel", "Zoom 2D video (toward cursor) or 180° / 360°"],
 	["F1", "This page"],
 ]
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
@@ -146,6 +153,12 @@ const WebVideo := preload("res://scripts/web_video.gd")
 const RemoteControl := preload("res://scripts/remote_control.gd")
 const RAIL_WIDTH_DESKTOP := 224.0
 const RAIL_WIDTH_VR := 284.0
+const RAIL_OPEN_DELAY_DESKTOP := 0.08
+const RAIL_OPEN_DELAY_VR := 0.14
+const RAIL_CLOSE_DELAY_DESKTOP := 0.22
+const RAIL_CLOSE_DELAY_VR := 0.30
+const RAIL_EASE := 22.0
+const RAIL_LABEL_ROLES := ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color", "font_disabled_color"]
 const SCROLL_RESERVE := 32.0
 const SCROLL_THIN := 8.0
 const SCROLL_WIDE := 26.0
@@ -240,6 +253,16 @@ var source_compact := false
 var card_popup: PopupMenu
 var card_popup_path := ""
 var card_popup_is_dir := false
+var card_popup_anchor := Rect2()
+var rating_filter_option: OptionButton
+var rate_button: Button
+var rating_popup: PopupPanel
+var rating_popup_path := ""
+var rating_popup_title: Label
+var rating_popup_value: Label
+var rating_popup_stars: Array[Button] = []
+var rating_popup_clear: Button
+var rating_popup_hover := 0
 var clear_recent_button: Button
 var clear_recent_armed := false
 var open_picker: Control
@@ -274,9 +297,39 @@ var preview_time := -1.0
 var photo_note_for := ""
 var photo_note := ""
 var marks_length := -1.0
+var transport_marks_serial := 0
+var transport_time_key := []
+var transport_mark_key := []
+var now_row_margin: MarginContainer
+var now_row_host: HBoxContainer
+var control_spacer: Control
+var player_bar_split := false
+var format_badge_hovered := false
+var format_chevron: TextureRect
+var format_presets_popup: PopupPanel
+var format_popup_buttons: Array[Button] = []
+var format_popup_swap: Button
+var rail_slot: Control
 var rail_container: PanelContainer
+var rail_box: StyleBoxFlat
 var rail_scroll: ScrollContainer
 var rail_brand_name: Label
+var rail_pin_button: Button
+var rail_width := RAIL_WIDTH_DESKTOP
+var rail_expanded_width := RAIL_WIDTH_DESKTOP
+var rail_open := true
+var rail_hover_time := 0.0
+var rail_away_time := 0.0
+var rail_suppressed := false
+var rail_key_nav := false
+var rail_labeled := true
+var rail_h_sep := -1
+var rail_label_alpha := -1.0
+var rail_label_colors := {}
+var rail_layout_state: Array = []
+var rail_collapsed_state := false
+var rail_style_accent := Color(0, 0, 0, 0)
+var rail_style_vr := false
 var vr_settings_wrapper: Control
 var vr_settings_header: Button
 var desktop_display_mode := false
@@ -299,6 +352,7 @@ var recovery: Control
 var menu_open_check := Callable()
 var accessibility_size := Vector2.ZERO
 var accessibility_text_size := 0.0
+var accessibility_rail_collapsed := false
 var media_rename: Node
 var rename_name: LineEdit
 var rename_status: Label
@@ -498,7 +552,7 @@ func _build_nav() -> void:
 		var button := Button.new()
 		button.text = NAV_TITLES[i]
 		button.icon = VpxTheme.icon(NAV_ICONS[i])
-		button.tooltip_text = NAV_TITLES[i]
+		Tooltips.set_text(button, NAV_TITLES[i])
 		button.theme_type_variation = &"NavItem"
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		button.toggle_mode = true
@@ -537,12 +591,20 @@ func _build_nav() -> void:
 func _build_rail() -> void:
 	var rail: VBoxContainer = %Rail
 	var body := rail.get_parent()
+	rail_slot = Control.new()
+	rail_slot.mouse_filter = MOUSE_FILTER_IGNORE
+	rail_slot.size_flags_vertical = SIZE_EXPAND_FILL
+	body.add_child(rail_slot)
+	body.move_child(rail_slot, rail.get_index())
+	rail_slot.item_rect_changed.connect(_layout_rail)
 	rail_container = PanelContainer.new()
-	var rail_pad := VpxTheme.island_padding()
-	rail_container.add_theme_stylebox_override("panel", VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad))
-	rail_container.custom_minimum_size.x = RAIL_WIDTH_VR if VpxTheme.is_vr() else RAIL_WIDTH_DESKTOP
-	body.add_child(rail_container)
-	body.move_child(rail_container, rail.get_index())
+	rail_container.top_level = true
+	rail_container.clip_contents = true
+	add_child(rail_container)
+	move_child(rail_container, $Sheet.get_index() + 1)
+	$Sheet.visibility_changed.connect(func() -> void:
+		if rail_container != null:
+			rail_container.visible = $Sheet.visible)
 	rail_scroll = ScrollContainer.new()
 	rail_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	rail_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
@@ -556,18 +618,316 @@ func _build_rail() -> void:
 	rail.custom_minimum_size.x = 0
 	var brand: HBoxContainer = rail.get_node("Brand")
 	brand.alignment = BoxContainer.ALIGNMENT_BEGIN
-	brand.add_theme_constant_override("separation", 10)
+	brand.add_theme_constant_override("separation", 0)
 	rail_brand_name = brand.get_node("BrandName")
 	rail_brand_name.clip_text = true
+	rail_brand_name.custom_minimum_size.x = 0
 	rail_brand_name.size_flags_horizontal = SIZE_EXPAND_FILL
-	for button in nav_buttons + [%ModeButton, %CloseButton, %QuitButton]:
+	rail_pin_button = Button.new()
+	rail_pin_button.name = "RailPinButton"
+	rail_pin_button.theme_type_variation = &"FlatIcon"
+	rail_pin_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	rail_pin_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	rail_pin_button.focus_mode = FOCUS_NONE
+	rail_pin_button.pressed.connect(_toggle_rail_collapsed)
+	brand.add_child(rail_pin_button)
+	for button: Button in _rail_buttons():
 		button.clip_text = true
+		button.custom_minimum_size.x = 0
 		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		button.custom_minimum_size.y = VpxTheme.min_hit()
-	var search: Button = tabs.get_node("SettingsSearch")
-	search.clip_text = true
-	search.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	search.custom_minimum_size.y = VpxTheme.min_hit()
+		button.pressed.connect(_on_rail_action.bind(button))
+	rail_collapsed_state = Settings.rail_collapsed
+	rail_open = not rail_collapsed_state
+	rail_labeled = rail_open
+	for i in nav_buttons.size():
+		Tooltips.set_text(nav_buttons[i], "" if rail_labeled else NAV_TITLES[i])
+	_refresh_rail_style()
+	_refresh_rail_pin_button()
+	_fit_rail_width()
+	rail_width = _rail_collapsed_width() if rail_collapsed_state else rail_expanded_width
+	rail_slot.custom_minimum_size.x = rail_width
+	_layout_rail()
+
+
+func _rail_buttons() -> Array[Button]:
+	var list: Array[Button] = []
+	for button: Button in nav_buttons:
+		list.append(button)
+	var search := tabs.get_node_or_null("SettingsSearch") as Button
+	if search != null:
+		list.append(search)
+	list.append(%ModeButton)
+	list.append(%CloseButton)
+	list.append(%QuitButton)
+	return list
+
+
+func _rail_collapsed_inner_width() -> float:
+	return float(VpxTheme.icon_size() + 24)
+
+
+func _rail_collapsed_width() -> float:
+	return _rail_collapsed_inner_width() + float(VpxTheme.island_padding() * 2)
+
+
+func _fit_rail_width() -> void:
+	var vr := VpxTheme.is_vr()
+	var base := RAIL_WIDTH_VR if vr else RAIL_WIDTH_DESKTOP
+	var fitted := base
+	if Settings.text_size > 1.001:
+		var pad := float(VpxTheme.island_padding() * 2)
+		var max_w := 420.0 if vr else 340.0
+		for button: Button in _rail_buttons():
+			var font := button.get_theme_font("font")
+			if font == null:
+				continue
+			var width := font.get_string_size(button.text, HORIZONTAL_ALIGNMENT_LEFT, -1, button.get_theme_font_size("font_size")).x
+			width += button.get_theme_stylebox("normal").get_minimum_size().x
+			if button.icon != null:
+				var icon_w := float(button.icon.get_width())
+				var max_icon := button.get_theme_constant("icon_max_width")
+				if max_icon > 0:
+					icon_w = minf(icon_w, float(max_icon))
+				width += icon_w + float(button.get_theme_constant("h_separation"))
+			fitted = maxf(fitted, minf(ceilf(width) + pad + 4.0, max_w))
+	rail_expanded_width = fitted
+
+
+func _refresh_rail_style(force := false) -> void:
+	if rail_container == null:
+		return
+	var vr := VpxTheme.is_vr()
+	if not force and rail_box != null and rail_style_vr == vr and rail_style_accent.is_equal_approx(VpxTheme.ACCENT):
+		return
+	rail_style_vr = vr
+	rail_style_accent = VpxTheme.ACCENT
+	var rail_pad := VpxTheme.island_padding()
+	rail_box = VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad)
+	rail_box.shadow_color = Color(VpxTheme.SHADOW, 0.0)
+	rail_box.shadow_size = 18
+	rail_container.add_theme_stylebox_override("panel", rail_box)
+	_reset_rail_label_colors()
+
+
+func _reset_rail_label_colors() -> void:
+	for button: Button in _rail_buttons():
+		for role: String in RAIL_LABEL_ROLES:
+			button.remove_theme_color_override(role)
+	rail_label_colors.clear()
+	rail_label_alpha = -1.0
+
+
+func _refresh_rail_pin_button() -> void:
+	if rail_pin_button == null:
+		return
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	var pin_icon_sz := 24 if vr else 18
+	rail_pin_button.custom_minimum_size = Vector2(hit, hit)
+	rail_pin_button.add_theme_constant_override("icon_max_width", pin_icon_sz)
+	var collapsed := Settings.rail_collapsed
+	rail_pin_button.icon = VpxTheme.icon("sidebar_expand" if collapsed else "sidebar_collapse", pin_icon_sz)
+	Tooltips.set_text(rail_pin_button, "Keep sidebar expanded" if collapsed else "Collapse sidebar to icons")
+
+
+func _toggle_rail_collapsed() -> void:
+	var next := not Settings.rail_collapsed
+	Settings.apply("rail_collapsed", next)
+	_sync_rail_mode(true)
+
+
+func _sync_rail_mode(from_toggle := false) -> void:
+	if rail_container == null or rail_slot == null:
+		return
+	var collapsed := Settings.rail_collapsed
+	var mode_changed := collapsed != rail_collapsed_state
+	rail_collapsed_state = collapsed
+	_refresh_rail_pin_button()
+	_fit_rail_width()
+	if mode_changed or from_toggle:
+		rail_hover_time = 0.0
+		rail_away_time = 0.0
+		if collapsed:
+			rail_open = false
+			rail_suppressed = from_toggle
+			if from_toggle and rail_pin_button != null and rail_pin_button.has_focus():
+				rail_pin_button.release_focus()
+		else:
+			rail_open = true
+			rail_suppressed = false
+	var slot_target := _rail_collapsed_width() if collapsed else rail_expanded_width
+	if not is_equal_approx(rail_slot.custom_minimum_size.x, slot_target):
+		rail_slot.custom_minimum_size.x = slot_target
+	if mode_changed or from_toggle:
+		refresh_adaptive_layout()
+	_layout_rail()
+
+
+func _on_rail_action(button: Button) -> void:
+	if not Settings.rail_collapsed:
+		return
+	rail_open = false
+	rail_suppressed = true
+	rail_hover_time = 0.0
+	rail_away_time = 0.0
+	if not rail_key_nav and is_instance_valid(button) and button.has_focus():
+		button.release_focus()
+
+
+func _rail_blocked() -> bool:
+	if quick != null and quick.visible:
+		return true
+	if keyboard != null and keyboard.visible:
+		return true
+	if settings_search != null and settings_search.visible:
+		return true
+	if recovery != null and recovery.visible:
+		return true
+	if drag_active:
+		return true
+	if is_instance_valid(open_picker) or is_instance_valid(panorama_picker) or is_instance_valid(backup_picker):
+		return true
+	var viewport := get_viewport()
+	if viewport != null:
+		for window in viewport.get_embedded_subwindows():
+			if window.visible:
+				return true
+	return false
+
+
+func _update_rail(delta: float) -> void:
+	if rail_container == null or rail_slot == null:
+		return
+	var visible_now := rail_slot.is_visible_in_tree()
+	rail_container.visible = visible_now
+	if not visible_now:
+		rail_hover_time = 0.0
+		rail_away_time = 0.0
+		rail_suppressed = false
+		rail_open = not Settings.rail_collapsed
+		rail_width = _rail_collapsed_width() if Settings.rail_collapsed else rail_expanded_width
+		return
+	var collapsed_w := _rail_collapsed_width()
+	if not Settings.rail_collapsed:
+		rail_open = true
+		rail_hover_time = 0.0
+		rail_away_time = 0.0
+		rail_suppressed = false
+	else:
+		var blocked := _rail_blocked()
+		var slot_pos := rail_slot.global_position
+		var slot_h := rail_slot.size.y
+		var hover_w := maxf(rail_width, rail_expanded_width if rail_open else collapsed_w)
+		var hovering := not blocked and pointer_position.x >= 0.0 and Rect2(slot_pos, Vector2(hover_w, slot_h)).has_point(pointer_position)
+		var focus := get_viewport().gui_get_focus_owner()
+		var focused := not blocked and rail_key_nav and is_instance_valid(focus) and rail_container.is_ancestor_of(focus)
+		if not hovering:
+			rail_suppressed = false
+		if blocked:
+			rail_open = false
+			rail_hover_time = 0.0
+			rail_away_time = 0.0
+		elif focused:
+			rail_open = true
+			rail_hover_time = 0.0
+			rail_away_time = 0.0
+		elif hovering and not rail_suppressed:
+			rail_away_time = 0.0
+			if not rail_open and not pointer_held:
+				rail_hover_time += delta
+				var open_delay := RAIL_OPEN_DELAY_VR if VpxTheme.is_vr() else RAIL_OPEN_DELAY_DESKTOP
+				if rail_hover_time >= open_delay:
+					rail_open = true
+		else:
+			rail_hover_time = 0.0
+			if rail_open:
+				rail_away_time += delta
+				var close_delay := RAIL_CLOSE_DELAY_VR if VpxTheme.is_vr() else RAIL_CLOSE_DELAY_DESKTOP
+				if rail_away_time >= close_delay:
+					rail_open = false
+	var target := rail_expanded_width if rail_open else collapsed_w
+	rail_width = lerpf(rail_width, target, 1.0 - exp(-RAIL_EASE * delta))
+	if absf(rail_width - target) < 0.5:
+		rail_width = target
+	_layout_rail()
+
+
+func _layout_rail(force := false) -> void:
+	if rail_container == null or rail_slot == null:
+		return
+	var collapsed_w := _rail_collapsed_width()
+	var state := [rail_slot.global_position, rail_slot.size, rail_width, rail_expanded_width, collapsed_w, VpxTheme.island_padding()]
+	if not force and rail_layout_state == state:
+		return
+	rail_layout_state = state
+	var span := maxf(rail_expanded_width - collapsed_w, 1.0)
+	var open := clampf((rail_width - collapsed_w) / span, 0.0, 1.0)
+	var slot_w := rail_slot.size.x if rail_slot.size.x > 0.0 else rail_slot.custom_minimum_size.x
+	var floating := clampf((rail_width - slot_w) / span, 0.0, 1.0)
+	rail_container.global_position = rail_slot.global_position
+	rail_container.size = Vector2(rail_width, rail_slot.size.y)
+	if rail_box != null:
+		rail_box.bg_color = Color(VpxTheme.SURFACE_1, lerpf(0.88, 0.96, floating))
+		rail_box.shadow_color = Color(VpxTheme.SHADOW, VpxTheme.SHADOW.a * floating)
+	if rail_scroll != null:
+		rail_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if open > 0.5 else ScrollContainer.SCROLL_MODE_SHOW_NEVER
+	var labeled := open > 0.45
+	if labeled != rail_labeled:
+		rail_labeled = labeled
+		for i in nav_buttons.size():
+			Tooltips.set_text(nav_buttons[i], "" if labeled else NAV_TITLES[i])
+	var overrun := TextServer.OVERRUN_TRIM_ELLIPSIS if open >= 0.99 else TextServer.OVERRUN_NO_TRIMMING
+	var h_sep := clampi(int(floorf(rail_width - collapsed_w)), 0, 10)
+	var update_sep := h_sep != rail_h_sep
+	if update_sep:
+		rail_h_sep = h_sep
+	for button: Button in _rail_buttons():
+		if button.text_overrun_behavior != overrun:
+			button.text_overrun_behavior = overrun
+		if update_sep:
+			if h_sep >= 10:
+				button.remove_theme_constant_override("h_separation")
+			else:
+				button.add_theme_constant_override("h_separation", h_sep)
+	if settings_heading != null:
+		settings_heading.modulate.a = clampf((open - 0.35) / 0.45, 0.0, 1.0)
+	if rail_brand_name != null:
+		var show_brand := open >= 0.12
+		if rail_brand_name.visible != show_brand:
+			rail_brand_name.visible = show_brand
+		rail_brand_name.modulate.a = clampf((open - 0.12) / 0.45, 0.0, 1.0) if show_brand else 0.0
+	if rail_pin_button != null:
+		var inner_w := rail_width - float(VpxTheme.island_padding() * 2)
+		var min_pin_inner := _rail_collapsed_inner_width() + rail_pin_button.custom_minimum_size.x + 8.0
+		var show_pin := inner_w >= min_pin_inner
+		if rail_pin_button.visible != show_pin:
+			rail_pin_button.visible = show_pin
+		rail_pin_button.modulate.a = clampf((open - 0.38) / 0.42, 0.0, 1.0) if show_pin else 0.0
+	var label_alpha := 1.0 if open >= 0.99 else roundf(clampf((open - 0.14) / 0.52, 0.0, 1.0) * 24.0) / 24.0
+	_fade_rail_labels(label_alpha)
+
+
+func _fade_rail_labels(alpha: float) -> void:
+	if is_equal_approx(alpha, rail_label_alpha):
+		return
+	rail_label_alpha = alpha
+	if alpha >= 0.999:
+		for button: Button in _rail_buttons():
+			for role: String in RAIL_LABEL_ROLES:
+				button.remove_theme_color_override(role)
+		return
+	for button: Button in _rail_buttons():
+		if not rail_label_colors.has(button):
+			var base := {}
+			for role: String in RAIL_LABEL_ROLES:
+				base[role] = button.get_theme_color(role)
+			rail_label_colors[button] = base
+		var base: Dictionary = rail_label_colors[button]
+		for role: String in RAIL_LABEL_ROLES:
+			var color: Color = base[role]
+			color.a *= alpha
+			button.add_theme_color_override(role, color)
 
 
 func set_display_mode(desktop: bool, switching := false) -> void:
@@ -805,7 +1165,8 @@ func _build_appearance() -> void:
 	rows.add_child(custom)
 	row.custom_row = custom
 	custom.visible = row.custom_button.button_pressed
-	Rows.hint(rows, "Colour of buttons, sliders, progress bars and the controller laser. Saved with your viewing profile.")
+	Rows.toggle(rows, "Match accent to playing media", &"dynamic_accent")
+	Rows.hint(rows, "Colour of buttons, sliders, progress bars and the controller laser. Match accent adapts the highlight colour from the playing album art or video thumbnail.")
 	Rows.stepper(rows, "UI size", &"ui_size", 0.8, 1.25, 0.05, {"scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.stepper(rows, "Text size", &"text_size", 1.0, 1.5, 0.1, {"scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.hint(rows, "UI size enlarges controls on desktop and the menu in VR. Text size adjusts interface labels independently. Both are saved globally; subtitles keep their own size.")
@@ -1017,10 +1378,23 @@ func show_page(page: Node) -> void:
 		_update_stats()
 
 
+const FORMAT_PRESET_ICONS := [
+	"fmt_2d_flat", "fmt_3d_sbs", "fmt_3d_ou",
+	"fmt_180_sbs", "fmt_180_ou", "fmt_180_mono",
+	"fmt_360_mono", "fmt_360_sbs", "fmt_360_ou",
+	"fmt_fisheye_sbs",
+]
+
+
 func _build_presets() -> void:
+	var icon_sz := 24 if VpxTheme.is_vr() else 20
 	for i in Settings.FORMAT_PRESETS.size():
 		var button := Button.new()
 		button.text = Settings.FORMAT_PRESETS[i][0]
+		if i < FORMAT_PRESET_ICONS.size():
+			button.icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], icon_sz)
+			button.add_theme_constant_override("icon_max_width", icon_sz)
+			button.add_theme_constant_override("h_separation", 8)
 		Tooltips.set_text(button, "Use " + str(Settings.FORMAT_PRESETS[i][0]).replace("SBS", "side-by-side").replace("OU", "top-and-bottom").replace("mono", "2D") + " format")
 		button.toggle_mode = true
 		button.button_group = preset_group
@@ -1196,6 +1570,24 @@ func _build_filter_row() -> void:
 			refresh_directory())
 	row.add_child(filter_option)
 	row.move_child(filter_option, insert_at)
+	insert_at += 1
+	rating_filter_option = OptionButton.new()
+	rating_filter_option.name = "RatingFilterOption"
+	rating_filter_option.theme_type_variation = &"CompactOption"
+	rating_filter_option.focus_mode = FOCUS_NONE
+	rating_filter_option.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
+	rating_filter_option.fit_to_longest_item = false
+	rating_filter_option.size_flags_vertical = SIZE_SHRINK_CENTER
+	rating_filter_option.custom_minimum_size = Vector2(96, hit)
+	Tooltips.set_text(rating_filter_option, "Filter by minimum star rating")
+	for item: String in RATING_FILTERS:
+		rating_filter_option.add_item(item)
+	rating_filter_option.item_selected.connect(func(index: int) -> void:
+		if Settings.library_min_rating != index:
+			Settings.apply("library_min_rating", index)
+			refresh_directory())
+	row.add_child(rating_filter_option)
+	row.move_child(rating_filter_option, insert_at)
 
 
 func _action_button(text: String, icon_name: String) -> Button:
@@ -1351,6 +1743,9 @@ func _jump_to_time(text: String) -> void:
 
 
 func _build_seek_extras() -> void:
+	_setup_player_bar_layout()
+	_setup_format_badge_picker()
+	_setup_rating_controls()
 	for control: Control in [now_thumb, now_title]:
 		control.mouse_filter = Control.MOUSE_FILTER_STOP
 		control.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
@@ -1427,6 +1822,7 @@ func _maybe_hide_seek_bubble() -> void:
 
 
 func _refresh_marks() -> void:
+	transport_marks_serial += 1
 	var has_media := player.playback != null
 	marks_length = player.get_stream_length() if has_media else 0.0
 	var timed := has_media and not player.is_live()
@@ -1645,6 +2041,8 @@ func _sync() -> void:
 	_apply_accessibility()
 	clock_label.visible = Settings.show_clock
 	sync_logo.modulate = VpxTheme.ACCENT
+	_refresh_rail_style()
+	_sync_rail_mode()
 	if speed_button != null:
 		var index := SPEEDS.find(Settings.playback_speed)
 		speed_button.select(maxi(index, 0))
@@ -1710,6 +2108,8 @@ func _sync() -> void:
 	_refresh_source_labels()
 	if filter_option != null:
 		filter_option.select(clampi(Settings.library_filter, 0, FILTERS.size() - 1))
+	if rating_filter_option != null:
+		rating_filter_option.select(clampi(Settings.library_min_rating, 0, RATING_FILTERS.size() - 1))
 	_refresh_query_chip()
 	sync_grid_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.GRID)
 	sync_list_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.LIST)
@@ -1718,6 +2118,8 @@ func _sync() -> void:
 	search_button.visible = not discovering
 	if filter_option != null:
 		filter_option.visible = not discovering
+	if rating_filter_option != null:
+		rating_filter_option.visible = not discovering
 	sort_button.visible = not discovering
 	up_button.visible = not discovering
 	flat_view_button.visible = not discovering and Settings.library_source in [Settings.LibrarySource.FOLDER, Settings.LibrarySource.RECENT]
@@ -1732,6 +2134,7 @@ func _sync() -> void:
 	sort_button.select(clampi(Settings.library_sort, 0, SORTS.size() - 1))
 	_refresh_format_badge()
 	_refresh_favorite_button()
+	_refresh_rate_button()
 
 
 func _connect_controls() -> void:
@@ -1794,10 +2197,18 @@ func _process(delta: float) -> void:
 	if active and not was_active:
 		_refresh_cards()
 		show_main()
+		if Settings.rail_collapsed:
+			rail_open = false
+			rail_suppressed = false
+			rail_hover_time = 0.0
+			rail_away_time = 0.0
+			rail_width = _rail_collapsed_width()
+			_layout_rail()
 	was_active = active
 	if not active:
 		return
 	spirit_level_section.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
+	_update_rail(delta)
 	_update_scroll_bars(delta)
 	_update_transport()
 	clock_timer += delta
@@ -1836,33 +2247,52 @@ func _update_transport() -> void:
 	if live and speed_button.get_popup().visible:
 		speed_button.get_popup().hide()
 	var length := player.get_stream_length() if has_media else 0.0
+	var slider_max := maxf(length, 1.0)
+	var seekable := player.can_seek()
 	updating_slider = true
-	seek_slider.max_value = maxf(length, 1.0)
-	seek_slider.editable = player.can_seek()
+	if not is_equal_approx(seek_slider.max_value, slider_max):
+		seek_slider.max_value = slider_max
+	if seek_slider.editable != seekable:
+		seek_slider.editable = seekable
+	var stream_pos := player.stream_position if has_media else 0.0
 	if not seeking:
-		seek_slider.set_value_no_signal(player.stream_position if has_media else 0.0)
+		seek_slider.set_value_no_signal(stream_pos)
 	updating_slider = false
-	elapsed_label.text = _format_time(player.stream_position if has_media else 0.0, length)
-	total_label.text = "LIVE" if live else _format_time(length, length)
 	var playing := has_media and not player.paused and player.is_playing()
-	end_time_label.visible = has_media and not live and length > 0.0
-	if end_time_label.visible:
-		var position := seek_slider.value if seeking else player.stream_position
-		var remaining := maxf(length - position, 0.0) / maxf(Settings.playback_speed, 0.01)
-		var now := Time.get_datetime_dict_from_system()
-		var end_minutes := posmod(int((now.hour * 3600 + now.minute * 60 + now.second + remaining) / 60.0), 1440)
-		end_time_label.text = "end %02d:%02d" % [end_minutes / 60, end_minutes % 60]
+	var show_end := has_media and not live and length > 0.0
+	if end_time_label.visible != show_end:
+		end_time_label.visible = show_end
+	var cur_pos := seek_slider.value if seeking else stream_pos
+	var wall_sec := Time.get_ticks_msec() / 1000
+	var time_key := [int(stream_pos), int(length), live, show_end, int(cur_pos) if seeking else -1, int(round(Settings.playback_speed * 100.0)), wall_sec if show_end else 0]
+	if time_key != transport_time_key:
+		transport_time_key = time_key
+		var elapsed_text := _format_time(stream_pos, length)
+		if elapsed_label.text != elapsed_text:
+			elapsed_label.text = elapsed_text
+		var total_text := "LIVE" if live else _format_time(length, length)
+		if total_label.text != total_text:
+			total_label.text = total_text
+		if show_end:
+			var remaining := maxf(length - cur_pos, 0.0) / maxf(Settings.playback_speed, 0.01)
+			var now := Time.get_datetime_dict_from_system()
+			var end_minutes := posmod(int((now.hour * 3600 + now.minute * 60 + now.second + remaining) / 60.0), 1440)
+			var end_text := "end %02d:%02d" % [end_minutes / 60, end_minutes % 60]
+			if end_time_label.text != end_text:
+				end_time_label.text = end_text
 	if mark_status_button != null:
-		var cur_pos := seek_slider.value if seeking else (player.stream_position if has_media else 0.0)
-		var mark_name := player.active_mark_name(cur_pos) if has_media and not live else ""
-		if not player.marker_filter.is_empty():
-			mark_status_button.text = "·  %s (watching)" % player.marker_filter
-			mark_status_button.visible = true
-		elif not mark_name.is_empty():
-			mark_status_button.text = "·  %s" % mark_name.left(32)
-			mark_status_button.visible = true
-		else:
-			mark_status_button.visible = false
+		var mark_key := [int(cur_pos * 4.0), live, has_media, player.marker_filter, transport_marks_serial, player.current_path]
+		if mark_key != transport_mark_key:
+			transport_mark_key = mark_key
+			var mark_name := player.active_mark_name(cur_pos) if has_media and not live else ""
+			if not player.marker_filter.is_empty():
+				mark_status_button.text = "·  %s (watching)" % player.marker_filter
+				mark_status_button.visible = true
+			elif not mark_name.is_empty():
+				mark_status_button.text = "·  %s" % mark_name.left(32)
+				mark_status_button.visible = true
+			else:
+				mark_status_button.visible = false
 	var icon_name := "pause" if playing else "play"
 	if play_button.get_meta("icon_name", "") != icon_name:
 		play_button.set_meta("icon_name", icon_name)
@@ -2074,6 +2504,27 @@ func _update_stats() -> void:
 		stats_label.text = _image_stats()
 		info_label.text = stats_label.text
 		return
+	if player.is_music_mode():
+		var codec := str(player.stream_metadata.get("codec", "")).to_upper()
+		var audio_info: Dictionary = player.playback.get_audio_info() if player.playback != null else {}
+		var layout := str(audio_info.get("description", "audio"))
+		var parts := PackedStringArray()
+		if not codec.is_empty():
+			parts.append(codec)
+		if not layout.is_empty():
+			parts.append(layout)
+		if player.is_live():
+			parts.append("LIVE")
+		var summary := "  ·  ".join(parts) if not parts.is_empty() else "Audio"
+		stats_label.text = "Display %.0f fps  ·  %s" % [display_fps, summary]
+		if %System.visible:
+			info_label.text = "\n".join(PackedStringArray([
+				"Version %s" % Log.version_label(),
+				"Display %.0f fps  ·  Audio" % display_fps,
+				summary,
+				"Log: %s" % ProjectSettings.globalize_path(Log.LOG_PATH),
+			]))
+		return
 	var texture := player.get_video_texture() if not player.current_path.is_empty() else null
 	if texture == null:
 		stats_label.text = "Display %.0f fps" % display_fps
@@ -2134,7 +2585,7 @@ func _on_opened(path: String) -> void:
 		var card := _card_for(other)
 		if card != null:
 			card.refresh()
-	if path.get_extension().to_lower() not in DISC_EXTENSIONS and not path.begins_with("vpxzip://"):
+	if path.get_extension().to_lower() not in DISC_EXTENSIONS and not path.begins_with("vpxzip://") and not player.is_live() and not (VPXPlayer._network_path(path) and player._audio_only_playing()):
 		MediaInfo.request(path)
 	_refresh_marks()
 	player.prefetch_images(_neighbor_images(path) if player.is_image() else PackedStringArray())
@@ -2150,12 +2601,14 @@ func _refresh_now_playing() -> void:
 		now_thumb.visible = false
 		format_badge.visible = false
 		_refresh_favorite_button()
+		_refresh_rate_button()
 		return
 	now_title.text = playlist_label(now_path)
 	if player.is_music_mode():
 		now_title.text = music_label()
 	if not player.music_path.is_empty():
 		now_title.text += "  ·  " + music_label()
+	Tooltips.set_text(now_title, now_title.text + "\nClick to show in Library")
 	var texture := MediaInfo.thumbnail(now_path)
 	if player.is_music_mode() and player.radio.artwork != null:
 		texture = player.radio.artwork
@@ -2166,6 +2619,7 @@ func _refresh_now_playing() -> void:
 	now_thumb.visible = texture != null
 	_refresh_format_badge()
 	_refresh_favorite_button()
+	_refresh_rate_button()
 
 
 func _favorite_path() -> String:
@@ -2195,17 +2649,404 @@ func _refresh_favorite_button() -> void:
 	favorite_button.add_theme_color_override("icon_hover_color", VpxTheme.FAVORITE)
 
 
+func _setup_rating_controls() -> void:
+	if favorite_button != null and favorite_button.get_parent() != null:
+		rate_button = Button.new()
+		rate_button.name = "RateButton"
+		rate_button.focus_mode = Control.FOCUS_NONE
+		rate_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		rate_button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		VpxTheme.apply_tabular_numerals(rate_button)
+		rate_button.pressed.connect(func() -> void:
+			var path := _favorite_path()
+			if not path.is_empty():
+				open_rating_picker(path, rate_button.get_global_rect()))
+		var parent := favorite_button.get_parent()
+		parent.add_child(rate_button)
+		parent.move_child(rate_button, favorite_button.get_index() + 1)
+	_build_rating_picker()
+	if not Library.rating_changed.is_connected(_on_rating_changed):
+		Library.rating_changed.connect(_on_rating_changed)
+	_refresh_rate_button()
+
+
+func _build_rating_picker() -> void:
+	rating_popup = PopupPanel.new()
+	rating_popup.name = "RatingPopup"
+	var root := VBoxContainer.new()
+	root.add_theme_constant_override("separation", 10)
+	rating_popup.add_child(root)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 10)
+	root.add_child(header)
+	rating_popup_title = Label.new()
+	rating_popup_title.theme_type_variation = &"Caption"
+	rating_popup_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rating_popup_title.clip_text = true
+	rating_popup_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	header.add_child(rating_popup_title)
+	rating_popup_value = Label.new()
+	rating_popup_value.theme_type_variation = &"Caption"
+	VpxTheme.apply_tabular_numerals(rating_popup_value)
+	header.add_child(rating_popup_value)
+	var stars_row := HBoxContainer.new()
+	stars_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	stars_row.add_theme_constant_override("separation", 6)
+	root.add_child(stars_row)
+	rating_popup_stars.clear()
+	for i in Library.MAX_RATING:
+		var value := i + 1
+		var btn := Button.new()
+		btn.theme_type_variation = &"FlatIcon"
+		btn.focus_mode = Control.FOCUS_NONE
+		btn.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		btn.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
+		btn.add_theme_constant_override("h_separation", 0)
+		Tooltips.set_text(btn, "Rate %d / %d (click again to clear)" % [value, Library.MAX_RATING])
+		btn.mouse_entered.connect(func() -> void:
+			rating_popup_hover = value
+			_paint_rating_picker_stars())
+		btn.mouse_exited.connect(func() -> void:
+			rating_popup_hover = 0
+			_paint_rating_picker_stars())
+		btn.pressed.connect(func() -> void:
+			var current := Library.rating(rating_popup_path)
+			set_rating(rating_popup_path, 0 if current == value else value)
+			rating_popup.hide())
+		stars_row.add_child(btn)
+		rating_popup_stars.append(btn)
+	rating_popup_clear = Button.new()
+	rating_popup_clear.text = "Clear rating"
+	rating_popup_clear.theme_type_variation = &"QuietButton"
+	rating_popup_clear.focus_mode = Control.FOCUS_NONE
+	rating_popup_clear.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rating_popup_clear.pressed.connect(func() -> void:
+		set_rating(rating_popup_path, 0)
+		rating_popup.hide())
+	root.add_child(rating_popup_clear)
+	add_child(rating_popup)
+	_refresh_rating_picker_profile()
+
+
+func _refresh_rating_picker_profile() -> void:
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	var icon_sz := 28 if vr else 22
+	for btn in rating_popup_stars:
+		btn.custom_minimum_size = Vector2(hit, hit)
+		btn.add_theme_constant_override("icon_max_width", icon_sz)
+	if rating_popup_clear != null:
+		rating_popup_clear.custom_minimum_size.y = hit - 6
+	_refresh_rate_button()
+
+
+func _paint_rating_picker_stars() -> void:
+	var current := Library.rating(rating_popup_path)
+	var shown := rating_popup_hover if rating_popup_hover > 0 else current
+	var icon_sz := 28 if VpxTheme.is_vr() else 22
+	for i in rating_popup_stars.size():
+		var filled := (i + 1) <= shown
+		var btn := rating_popup_stars[i]
+		btn.icon = VpxTheme.icon("star" if filled else "star_outline", icon_sz)
+		var color := VpxTheme.FAVORITE if filled else VpxTheme.FAINT
+		for role in ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_focus_color"]:
+			btn.add_theme_color_override(role, color)
+	if rating_popup_value != null:
+		rating_popup_value.text = "%d / %d" % [shown, Library.MAX_RATING] if shown > 0 else "Unrated"
+		rating_popup_value.add_theme_color_override("font_color", VpxTheme.FAVORITE if shown > 0 else VpxTheme.MUTED)
+
+
+func open_rating_picker(path: String, anchor: Rect2) -> void:
+	if rating_popup == null or path.is_empty():
+		return
+	rating_popup_path = path
+	rating_popup_hover = 0
+	var current := Library.rating(path)
+	rating_popup_title.text = MediaCard.pretty_name(path)
+	rating_popup_clear.visible = current > 0
+	_paint_rating_picker_stars()
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	var width := float(hit * Library.MAX_RATING + 6 * (Library.MAX_RATING - 1) + 32)
+	var height := float((162 if current > 0 else 112) if vr else (136 if current > 0 else 94))
+	var vp := get_viewport_rect().size
+	var x := clampf(anchor.get_center().x - width * 0.5, 12.0, maxf(vp.x - width - 12.0, 12.0))
+	var y := anchor.position.y - height - 8.0
+	if y < 12.0:
+		y = minf(anchor.end.y + 8.0, maxf(vp.y - height - 12.0, 12.0))
+	rating_popup.popup(Rect2i(Vector2i(roundi(x), roundi(y)), Vector2i(roundi(width), roundi(height))))
+
+
+func _refresh_rate_button() -> void:
+	if rate_button == null:
+		return
+	var path := _favorite_path()
+	var r := 0 if path.is_empty() else Library.rating(path)
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	rate_button.disabled = path.is_empty()
+	rate_button.custom_minimum_size = Vector2(float(hit + 14) if r > 0 else float(hit + 4), float(hit))
+	rate_button.add_theme_font_size_override("font_size", VpxTheme.font_small() if vr else VpxTheme.font_caption())
+	if r > 0:
+		rate_button.text = "★ %d" % r
+		rate_button.add_theme_color_override("font_color", VpxTheme.FAVORITE)
+		rate_button.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
+		rate_button.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.FAVORITE, 0.16), Color(VpxTheme.FAVORITE, 0.50), 1, 999, 10, 4))
+		rate_button.add_theme_stylebox_override("hover", VpxTheme.outlined(Color(VpxTheme.FAVORITE, 0.28), VpxTheme.FAVORITE, 1, 999, 10, 4))
+		Tooltips.set_text(rate_button, "Rated %s (%d / 5) · Click to change (Ctrl+1–5, Ctrl+0 clear)" % [Library.rating_stars(r), r])
+	else:
+		rate_button.text = "☆"
+		rate_button.add_theme_color_override("font_color", VpxTheme.MUTED)
+		rate_button.add_theme_color_override("font_hover_color", VpxTheme.FAVORITE)
+		rate_button.add_theme_stylebox_override("normal", VpxTheme.flat(VpxTheme.TRANSPARENT, 999, 8, 4))
+		rate_button.add_theme_stylebox_override("hover", VpxTheme.hover(VpxTheme.RAISED, 999, 8, 4))
+		Tooltips.set_text(rate_button, "Rate current media (Ctrl+1–5, Ctrl+0 to clear)")
+
+
+func set_rating(path: String, value: int) -> void:
+	if path.is_empty():
+		return
+	var card := _card_for(path)
+	if value > 0 and card != null:
+		Library.set_pref(path, "is_directory", card.is_dir and card.path == path)
+	Library.set_rating(path, value)
+
+
+func _on_rating_changed(path: String, _value: int) -> void:
+	var card := _card_for(path)
+	if card != null:
+		card.refresh()
+	if path == _favorite_path():
+		_refresh_rate_button()
+	if Settings.library_min_rating > 0 or Settings.library_sort == Settings.LibrarySort.RATING:
+		refresh_directory(false)
+
+
+func _setup_player_bar_layout() -> void:
+	var bar_rows := %PlayerBar.get_node_or_null("BarRows") as VBoxContainer
+	var control_row := %PlayerBar.get_node_or_null("BarRows/ControlRow") as HBoxContainer
+	if bar_rows == null or control_row == null:
+		return
+	now_row_margin = MarginContainer.new()
+	now_row_margin.name = "NowRowMargin"
+	now_row_margin.visible = false
+	now_row_margin.add_theme_constant_override("margin_left", 11)
+	now_row_margin.add_theme_constant_override("margin_right", 4)
+	now_row_host = HBoxContainer.new()
+	now_row_host.name = "NowRow"
+	now_row_host.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	now_row_host.add_theme_constant_override("separation", 10)
+	now_row_margin.add_child(now_row_host)
+	bar_rows.add_child(now_row_margin)
+	bar_rows.move_child(now_row_margin, 0)
+	control_spacer = Control.new()
+	control_spacer.name = "ControlSpacer"
+	control_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	control_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	control_spacer.visible = false
+	control_row.add_child(control_spacer)
+	control_row.move_child(control_spacer, 1)
+
+
+func _set_player_bar_split(split: bool) -> void:
+	var control_row := %PlayerBar.get_node_or_null("BarRows/ControlRow") as HBoxContainer
+	if now_row_host == null or control_row == null or control_spacer == null:
+		return
+	var center := now_title.get_parent().get_parent() as Control
+	if center == null:
+		return
+	if player_bar_split == split and (center.get_parent() == now_row_host if split else center.get_parent() == control_row):
+		return
+	player_bar_split = split
+	if split:
+		if center.get_parent() != now_row_host:
+			center.reparent(now_row_host, false)
+		now_row_margin.visible = true
+		control_spacer.visible = true
+	else:
+		if center.get_parent() != control_row:
+			center.reparent(control_row, false)
+		control_row.move_child(center, 1)
+		now_row_margin.visible = false
+		control_spacer.visible = false
+	_sync_player_bar_padding.call_deferred()
+
+
+func _setup_format_badge_picker() -> void:
+	if format_badge == null or format_label == null:
+		return
+	var row := HBoxContainer.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 6)
+	format_label.reparent(row, false)
+	format_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	format_chevron = TextureRect.new()
+	format_chevron.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	format_chevron.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	format_chevron.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	format_chevron.modulate = VpxTheme.ACCENT_HOVER
+	row.add_child(format_chevron)
+	format_badge.add_child(row)
+	format_badge.mouse_filter = Control.MOUSE_FILTER_STOP
+	format_badge.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	Tooltips.set_text(format_badge, "Switch video format (2D / 3D / 180° / 360°) · F")
+	format_badge.mouse_entered.connect(func() -> void:
+		format_badge_hovered = true
+		_style_format_badge())
+	format_badge.mouse_exited.connect(func() -> void:
+		format_badge_hovered = false
+		_style_format_badge())
+	format_badge.gui_input.connect(func(event: InputEvent) -> void:
+		var click := event as InputEventMouseButton
+		if click != null and click.pressed and click.button_index == MOUSE_BUTTON_LEFT:
+			format_badge.accept_event()
+			_toggle_format_presets_popup())
+	_build_format_presets_popup()
+	_style_format_badge()
+
+
+func _style_format_badge() -> void:
+	if format_badge == null:
+		return
+	var vr := VpxTheme.is_vr()
+	var open := format_presets_popup != null and format_presets_popup.visible
+	var active := open or format_badge_hovered
+	var radius := 999
+	var pad_x := 14 if vr else 11
+	var pad_y := 8 if vr else 5
+	var bg := VpxTheme.ACCENT_SOFT if not active else Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.30)
+	var border := VpxTheme.ACCENT_HOVER if active else Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.55)
+	var style := VpxTheme.outlined(bg, border, 2 if active else 1, radius, pad_x, pad_y)
+	format_badge.add_theme_stylebox_override("panel", style)
+	format_badge.custom_minimum_size.y = float(VpxTheme.min_hit() - 8) if vr else float(VpxTheme.min_hit() - 4)
+	if format_chevron != null:
+		var chev_sz := 16 if vr else 13
+		format_chevron.texture = VpxTheme.icon("chevron_up" if open else "chevron_down", chev_sz)
+		format_chevron.custom_minimum_size = Vector2(chev_sz, chev_sz)
+		format_chevron.modulate = VpxTheme.TEXT if active else VpxTheme.ACCENT_HOVER
+
+
+func _build_format_presets_popup() -> void:
+	format_presets_popup = PopupPanel.new()
+	format_presets_popup.name = "FormatPresetsPopup"
+	format_presets_popup.popup_hide.connect(_style_format_badge)
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 10)
+	format_presets_popup.add_child(vbox)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 10)
+	vbox.add_child(header)
+	var heading := Label.new()
+	heading.text = "VIDEO FORMAT"
+	heading.theme_type_variation = &"Caption"
+	heading.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	heading.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	header.add_child(heading)
+	var more := Button.new()
+	more.text = "More…"
+	more.focus_mode = Control.FOCUS_NONE
+	more.theme_type_variation = &"QuietButton"
+	more.pressed.connect(func() -> void:
+		format_presets_popup.hide()
+		open_quick(QUICK_FORMAT_TAB))
+	header.add_child(more)
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 8)
+	grid.add_theme_constant_override("v_separation", 8)
+	vbox.add_child(grid)
+	format_popup_buttons.clear()
+	for i in Settings.FORMAT_PRESETS.size():
+		var button := Button.new()
+		button.text = str(Settings.FORMAT_PRESETS[i][0])
+		button.toggle_mode = true
+		button.focus_mode = Control.FOCUS_NONE
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.add_theme_constant_override("h_separation", 8)
+		var mode: int = Settings.FORMAT_PRESETS[i][1]
+		var layout: int = Settings.FORMAT_PRESETS[i][2]
+		button.pressed.connect(func() -> void:
+			Settings.select_format(mode, layout)
+			format_presets_popup.hide())
+		grid.add_child(button)
+		format_popup_buttons.append(button)
+	format_popup_swap = Button.new()
+	format_popup_swap.text = "Swap left / right eyes"
+	format_popup_swap.toggle_mode = true
+	format_popup_swap.focus_mode = Control.FOCUS_NONE
+	format_popup_swap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	format_popup_swap.toggled.connect(func(on: bool) -> void:
+		if Settings.swap_eyes != on:
+			Settings.apply("swap_eyes", on))
+	vbox.add_child(format_popup_swap)
+	add_child(format_presets_popup)
+	_refresh_format_popup_profile()
+
+
+func _refresh_format_popup_profile() -> void:
+	if format_presets_popup == null:
+		return
+	var vr := VpxTheme.is_vr()
+	var hit := VpxTheme.min_hit()
+	var icon_sz := 22 if vr else 18
+	for i in format_popup_buttons.size():
+		var button := format_popup_buttons[i]
+		button.custom_minimum_size = Vector2(210 if vr else 168, hit)
+		if i < FORMAT_PRESET_ICONS.size():
+			button.icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], icon_sz)
+			button.add_theme_constant_override("icon_max_width", icon_sz)
+	if format_popup_swap != null:
+		format_popup_swap.custom_minimum_size.y = hit
+	_style_format_badge()
+
+
+func _sync_format_popup() -> void:
+	if format_presets_popup == null:
+		return
+	var active := Settings.matching_preset()
+	for i in format_popup_buttons.size():
+		format_popup_buttons[i].set_pressed_no_signal(i == active)
+	if format_popup_swap != null:
+		format_popup_swap.set_pressed_no_signal(Settings.swap_eyes)
+		format_popup_swap.visible = Settings.stereo != Settings.Stereo.MONO
+
+
+func _toggle_format_presets_popup() -> void:
+	if format_presets_popup == null or player.current_path.is_empty():
+		return
+	if format_presets_popup.visible:
+		format_presets_popup.hide()
+		return
+	_sync_format_popup()
+	format_presets_popup.reset_size()
+	var size := Vector2(format_presets_popup.get_contents_minimum_size()) + Vector2(28, 28)
+	var badge_rect := format_badge.get_global_rect()
+	var vp := get_viewport_rect().size
+	var x := clampf(badge_rect.get_center().x - size.x * 0.5, 12.0, maxf(vp.x - size.x - 12.0, 12.0))
+	var y := badge_rect.position.y - size.y - 10.0
+	if y < 12.0:
+		y = minf(badge_rect.end.y + 10.0, maxf(vp.y - size.y - 12.0, 12.0))
+	format_presets_popup.popup(Rect2i(Vector2i(roundi(x), roundi(y)), Vector2i(roundi(size.x), roundi(size.y))))
+	_style_format_badge()
+
+
 func _refresh_format_badge() -> void:
 	if format_badge == null:
 		return
-	if player.current_path.is_empty():
+	if player.current_path.is_empty() or player._audio_only_playing():
 		format_badge.visible = false
+		if format_presets_popup != null and format_presets_popup.visible:
+			format_presets_popup.hide()
 		return
 	var label := VPXPlayer.format_label(Settings.projection, Settings.stereo)
 	if Settings.alpha_mask != Settings.AlphaMask.NONE and not player.is_image():
 		label += "  α"
 	format_label.text = label
 	format_badge.visible = true
+	_sync_format_popup()
+	_style_format_badge()
 
 
 func playlist_label(path: String) -> String:
@@ -2729,11 +3570,15 @@ func _show_card_menu(position: Vector2, card: Button) -> void:
 	var folder: bool = card.is_dir and not card.single
 	card_popup_path = card.path if folder else target
 	card_popup_is_dir = folder
+	card_popup_anchor = card.get_global_rect()
 	card_popup.clear()
 	card_popup.add_item("Open folder" if folder else "Play", CARD_MENU_PLAY)
 	if not folder and PanoramaFiles.is_image(card_popup_path) and not _is_virtual(card_popup_path) and not card_popup_path.contains("://"):
 		card_popup.add_item("Use as scene background", CARD_MENU_SCENE_BG)
 	card_popup.add_item("Remove from favourites" if Library.is_favorite(card_popup_path) else "Add to favourites", CARD_MENU_FAVORITE)
+	if not _is_virtual(card_popup_path):
+		var cur_r := Library.rating(card_popup_path)
+		card_popup.add_item(("Rating: %s (%d/5)…" % [Library.rating_stars(cur_r), cur_r]) if cur_r > 0 else "Rate item…", CARD_MENU_RATE)
 	if not _is_virtual(card_popup_path) and not card_popup_path.contains("://"):
 		card_popup.add_item("Show in file manager", CARD_MENU_REVEAL)
 		card_popup.add_item("Copy path", CARD_MENU_COPY)
@@ -2752,6 +3597,8 @@ func _on_card_menu_selected(id: int) -> void:
 			set_favorite(target, not Library.is_favorite(target))
 			if Settings.library_source == Settings.LibrarySource.FAVORITES:
 				refresh_directory(false)
+		CARD_MENU_RATE:
+			open_rating_picker.call_deferred(target, card_popup_anchor)
 		CARD_MENU_REVEAL:
 			OS.shell_show_in_file_manager(target, true)
 		CARD_MENU_COPY:
@@ -2864,7 +3711,8 @@ func refresh_directory(check_paths := true) -> void:
 
 
 func _grid_columns(canvas_width: float) -> int:
-	var rail_w := RAIL_WIDTH_VR if VpxTheme.is_vr() else RAIL_WIDTH_DESKTOP
+	var expanded_w := rail_expanded_width if rail_expanded_width > 0.0 else (RAIL_WIDTH_VR if VpxTheme.is_vr() else RAIL_WIDTH_DESKTOP)
+	var rail_w := _rail_collapsed_width() if Settings.rail_collapsed else expanded_w
 	var available := maxf(canvas_width - rail_w - 64.0, 400.0)
 	var card_span := (MediaCard.card_width() + GRID_SEPARATION) * Settings.text_size
 	var max_cols := 4 if VpxTheme.is_vr() else GRID_COLUMNS
@@ -2914,6 +3762,9 @@ func _scan_filter() -> Dictionary:
 			if stamp != null:
 				stamps[path] = float(stamp)
 		filter["played_at"] = stamps
+	if Settings.library_min_rating > 0 or Settings.library_sort == Settings.LibrarySort.RATING:
+		filter["ratings"] = Library.ratings.duplicate()
+		filter["min_rating"] = Settings.library_min_rating
 	if Settings.library_filter == Settings.LibraryFilter.ALL:
 		return filter
 	var formats := {}
@@ -3186,6 +4037,8 @@ func _wanted(path: String, title := "") -> bool:
 func _filter_matches(path: String) -> bool:
 	if Settings.library_unplayed_only and (PanoramaFiles.is_image(path) or Library.play_count(path) > 0):
 		return false
+	if Settings.library_min_rating > 0 and Library.rating(path) < Settings.library_min_rating:
+		return false
 	var filter: int = Settings.library_filter
 	if filter == Settings.LibraryFilter.ALL:
 		return true
@@ -3411,6 +4264,10 @@ func _sorted(paths: Array[String], folders: bool) -> Array[String]:
 			for path in paths:
 				keys[path] = float(Library.get_pref(path, field, 0.0))
 			paths.sort_custom(func(a: String, b: String) -> bool: return keys[a] > keys[b] or (keys[a] == keys[b] and a.naturalnocasecmp_to(b) < 0))
+		Settings.LibrarySort.RATING:
+			for path in paths:
+				keys[path] = Library.rating(path)
+			paths.sort_custom(func(a: String, b: String) -> bool: return keys[a] > keys[b] or (keys[a] == keys[b] and a.naturalnocasecmp_to(b) < 0))
 		Settings.LibrarySort.SIZE when not folders:
 			for path in paths:
 				keys[path] = saved_path_info.get(path, {}).get("bytes", MediaInfo.entries.get(path, {}).get("bytes", 0))
@@ -3472,7 +4329,10 @@ func _build_card(key: String, parent: VirtualGrid) -> Control:
 	card.activated.connect(_on_item_activated)
 	card.play_requested.connect(_on_item_play)
 	card.context_requested.connect(_show_card_menu.bind(card))
+	card.rate_requested.connect(open_rating_picker)
 	card.toggled.connect(func(_on: bool) -> void: _highlight_current())
+	if previews != null:
+		card.set_preview_source(previews)
 	cards[key] = card
 	if is_dir and scanned and not folder_covers.has(key):
 		scanner.cover(key)
@@ -4012,6 +4872,16 @@ func handle_key(event: InputEventKey) -> bool:
 				set_favorite(focus.media_path(), not Library.is_favorite(focus.media_path()))
 				return true
 			return false
+		KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5 when ctrl:
+			if focus is MediaCard and not focus.plain:
+				var target_path: String = focus.path if focus.is_dir and not focus.single else focus.media_path()
+				if target_path.is_empty():
+					target_path = focus.path
+				if not target_path.is_empty():
+					var stars: int = event.keycode - KEY_0
+					set_rating(target_path, stars)
+					return true
+			return false
 	if event.keycode not in NAV_KEYS or ctrl or event.alt_pressed:
 		return false
 	if focus == null or not focus.is_visible_in_tree():
@@ -4185,9 +5055,18 @@ func _click_allowed() -> bool:
 	return not drag_active
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VP_MOUSE_EXIT or what == NOTIFICATION_WM_MOUSE_EXIT:
+		pointer_position = Vector2(-1, -1)
+		pointer_held = false
+
+
 func _input(event: InputEvent) -> void:
 	if event is InputEventMouse:
 		pointer_position = event.position
+		rail_key_nav = false
+	elif event is InputEventKey and event.pressed and event.keycode in NAV_KEYS:
+		rail_key_nav = true
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		pointer_held = event.pressed
 	if not %Library.visible or settings_search.visible or keyboard.visible:
@@ -4196,7 +5075,8 @@ func _input(event: InputEvent) -> void:
 	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
 		if button.pressed:
 			var bar := file_scroll.get_v_scroll_bar()
-			drag_armed = file_scroll.get_global_rect().has_point(button.position) and not (bar.visible and bar.get_global_rect().has_point(button.position))
+			var over_rail := rail_container != null and rail_container.visible and rail_container.get_global_rect().has_point(button.position)
+			drag_armed = file_scroll.get_global_rect().has_point(button.position) and not over_rail and not (bar.visible and bar.get_global_rect().has_point(button.position))
 			drag_active = false
 			drag_origin = button.position
 			drag_scroll_start = file_scroll.scroll_vertical
@@ -4425,6 +5305,12 @@ func _build_settings_backup() -> void:
 func close_pickers() -> void:
 	quick.close_picker()
 	card_popup.hide()
+	if format_presets_popup != null:
+		format_presets_popup.hide()
+	if rating_popup != null:
+		rating_popup.hide()
+	if library_tabs != null:
+		library_tabs.close_popup()
 	settings_search.close()
 	if keyboard_purpose == "settings_search":
 		keyboard.close()
@@ -4451,15 +5337,14 @@ func refresh_profile() -> void:
 		for side in ["left", "top", "right", "bottom"]:
 			sheet_margin.add_theme_constant_override("margin_" + side, sp)
 	if rail_container != null:
-		var rail_pad := VpxTheme.island_padding()
-		rail_container.custom_minimum_size.x = RAIL_WIDTH_VR if vr else RAIL_WIDTH_DESKTOP
-		rail_container.add_theme_stylebox_override("panel", VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad))
+		_refresh_rail_style(true)
+		_refresh_rail_pin_button()
 	if now_thumb != null and now_thumb.material is ShaderMaterial:
 		(now_thumb.material as ShaderMaterial).set_shader_parameter("radius", float(VpxTheme.radius_sm()))
 	var brand := %Rail.get_node_or_null("Brand") as Control
 	if brand != null:
 		brand.custom_minimum_size.y = hit
-	%Logo.custom_minimum_size = Vector2(36, 36) if vr else Vector2(28, 28)
+	%Logo.custom_minimum_size = Vector2(_rail_collapsed_inner_width(), 36.0 if vr else 28.0)
 	var icon_sz := VpxTheme.icon_size()
 	for i in nav_buttons.size():
 		nav_buttons[i].custom_minimum_size.y = hit
@@ -4473,6 +5358,11 @@ func refresh_profile() -> void:
 	%ModeButton.icon = VpxTheme.icon("vr" if desktop_display_mode else "display", icon_sz)
 	%CloseButton.icon = VpxTheme.icon("close", icon_sz)
 	%QuitButton.icon = VpxTheme.icon("power", icon_sz)
+	if rail_container != null and rail_slot != null:
+		_fit_rail_width()
+		rail_slot.custom_minimum_size.x = _rail_collapsed_width() if Settings.rail_collapsed else rail_expanded_width
+		rail_width = rail_expanded_width if rail_open else _rail_collapsed_width()
+		_layout_rail(true)
 	for page_name: String in page_buttons:
 		var tab: Button = page_buttons[page_name]
 		tab.custom_minimum_size.y = hit
@@ -4525,8 +5415,13 @@ func refresh_profile() -> void:
 			child.custom_minimum_size.y = hit
 		elif child is Label:
 			child.add_theme_font_size_override("font_size", VpxTheme.font_body() + 2)
-	for button: Button in preset_buttons:
+	var preset_icon_sz := 24 if vr else 20
+	for i in preset_buttons.size():
+		var button := preset_buttons[i]
 		button.custom_minimum_size.y = hit
+		if i < FORMAT_PRESET_ICONS.size():
+			button.icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], preset_icon_sz)
+			button.add_theme_constant_override("icon_max_width", preset_icon_sz)
 	for button: Button in [%ResetPicture, %ResetAngles, %PickButton, %PanoramaChooseButton, %PanoramaClearButton]:
 		button.custom_minimum_size.y = hit
 	%KeyRow.custom_minimum_size.y = VpxTheme.row_height()
@@ -4538,6 +5433,10 @@ func refresh_profile() -> void:
 	volume_slider.custom_minimum_size.y = hit
 	if speed_button != null:
 		speed_button.custom_minimum_size = Vector2(108 if vr else 92, hit)
+	if rating_filter_option != null:
+		rating_filter_option.custom_minimum_size = Vector2(112 if vr else 96, hit)
+	_refresh_format_popup_profile()
+	_refresh_rating_picker_profile()
 	if library_tabs != null:
 		library_tabs.refresh_profile()
 	if quick != null:
@@ -4560,6 +5459,8 @@ func _sync_player_bar_padding() -> void:
 	var pad := roundi(maxf(0.0, (row.size.y - %PrevButton.size.y) * 0.5))
 	if margin.get_theme_constant("margin_left") != pad:
 		margin.add_theme_constant_override("margin_left", pad)
+	if now_row_margin != null and now_row_margin.get_theme_constant("margin_left") != pad:
+		now_row_margin.add_theme_constant_override("margin_left", pad)
 
 
 func _refresh_settings_spacing(node: Node) -> void:
@@ -4587,11 +5488,12 @@ func refresh_adaptive_layout() -> void:
 	if get_tree().root.use_xr and not wanted.is_equal_approx(Vector2(1554, 960)):
 		wanted = Vector2(1554, 960)
 		viewport.size_2d_override = Vector2i(wanted)
-	var changed := not wanted.is_equal_approx(accessibility_size) or not is_equal_approx(accessibility_text_size, Settings.text_size)
+	var changed := not wanted.is_equal_approx(accessibility_size) or not is_equal_approx(accessibility_text_size, Settings.text_size) or accessibility_rail_collapsed != Settings.rail_collapsed
 	if not changed:
 		return
 	accessibility_size = wanted
 	accessibility_text_size = Settings.text_size
+	accessibility_rail_collapsed = Settings.rail_collapsed
 	var columns := _grid_columns(wanted.x)
 	for grid in [folder_grid, media_grid]:
 		if is_instance_valid(grid):
@@ -4610,6 +5512,7 @@ func refresh_adaptive_layout() -> void:
 		clear_recent_button.custom_minimum_size = Vector2(float(hit) if compact else 0.0, hit)
 	volume_slider.custom_minimum_size.x = 84.0 if wanted.x < 1360.0 else 130.0
 	end_label.visible = wanted.x >= 1460.0 and Settings.text_size <= 1.15
+	_set_player_bar_split(VpxTheme.is_vr() or wanted.x < 1360.0 or Settings.text_size > 1.15)
 
 
 func _apply_accessibility() -> void:

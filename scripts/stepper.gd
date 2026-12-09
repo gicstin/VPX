@@ -30,6 +30,29 @@ var plus_button: Button
 var reset_button: Button
 var field: PanelContainer
 var stack: Control
+var _dragging_peek := false
+
+static var peek_count := 0
+
+
+static func is_peeking() -> bool:
+	return peek_count > 0
+
+
+func _exit_tree() -> void:
+	_end_peek()
+
+
+func _begin_peek() -> void:
+	if not _dragging_peek:
+		_dragging_peek = true
+		peek_count += 1
+
+
+func _end_peek() -> void:
+	if _dragging_peek:
+		_dragging_peek = false
+		peek_count = maxi(peek_count - 1, 0)
 
 
 func _has_slider() -> bool:
@@ -66,6 +89,9 @@ func _build_slider() -> HSlider:
 		value_label.text = ("%." + str(decimals) + "f") % (value * display_scale) + suffix
 		value_changed.emit(value)
 		write(value))
+	if setting in SLIDER_SETTINGS:
+		bar.drag_started.connect(_begin_peek)
+		bar.drag_ended.connect(func(_changed: bool) -> void: _end_peek())
 	return bar
 
 

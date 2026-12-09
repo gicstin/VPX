@@ -6,6 +6,7 @@ const DESKTOP_VIEW := preload("res://scripts/desktop_view.gd")
 const MediaCard := preload("res://scripts/media_card.gd")
 const DisplayMode := preload("res://scripts/display_mode.gd")
 const VRSeekBar := preload("res://scripts/vr_seek_bar.gd")
+const RadialMenu := preload("res://scripts/vr_radial_menu.gd")
 const MusicPanel := preload("res://scripts/music_panel.gd")
 const ZoomIndicator := preload("res://scripts/zoom_indicator.gd")
 const LevelGauge := preload("res://scripts/level_gauge.gd")
@@ -120,6 +121,7 @@ var grab_point := Vector3.FORWARD
 var grab_basis := Basis.IDENTITY
 var grab_angles := Vector3.ZERO
 var grab_pan := Vector2.ZERO
+var grab_flat_rotation := 0.0
 var roll_active := false
 var drag_active := false
 var grab_picture := Basis.IDENTITY
@@ -152,12 +154,15 @@ var subtitle_view: SubtitleView
 var video_layer: VideoLayer
 var desktop_view: CanvasLayer
 var seek_bar: VRSeekBar
+var radial_menu: RadialMenu
 var seek_bar_suppressed := false
 var held_step_key := KEY_NONE
 var held_step_direction := 0
 var held_step_timer := 0.0
 var window_session: Node
 var synced_profile := -1
+var accent_media_path := ""
+var accent_media_tex: Texture2D
 
 
 func _ready() -> void:
@@ -180,6 +185,8 @@ func _ready() -> void:
 	room.player = player
 	room.anchor = screen_anchor
 	add_child(room)
+	if panel.quad.material_override is ShaderMaterial:
+		screen.glow_materials.append(panel.quad.material_override as ShaderMaterial)
 	var panorama_scene := PanoramaScene.new()
 	panorama_scene.screen = screen
 	panorama_scene.anchor = screen_anchor
@@ -190,10 +197,13 @@ func _ready() -> void:
 	video_layer.player = player
 	video_layer.screen = screen
 	video_layer.menu_panel = panel
+	video_layer.subtitle_view = subtitle_view
 	video_layer.origin = $Origin
 	video_layer.xr_active = not desktop_mode
 	video_layer.force_offscreen = OS.has_environment("VPX_LAYER_DEBUG")
 	add_child(video_layer)
+	subtitle_view.origin = $Origin
+	subtitle_view.video_layer = video_layer
 	photo_bar.main = self
 	photo_bar.player = player
 	photo_bar.ui = ui
@@ -265,6 +275,12 @@ func _ready() -> void:
 		seek_bar.player = player
 		seek_bar.previews = ui.previews
 		add_child(seek_bar)
+	radial_menu = RadialMenu.new()
+	radial_menu.action_triggered.connect(_run_radial_action)
+	radial_menu.slice_changed.connect(func(_idx: int) -> void:
+		if not desktop_mode and active_hand != null:
+			active_hand.pulse(active_hand.PULSE_HOVER))
+	add_child(radial_menu)
 	panel.visibility_changed.connect(func() -> void:
 		if not panel.visible:
 			ui.close_pickers())
@@ -280,6 +296,12 @@ func _ready() -> void:
 		if music_panel != null:
 			controller.extra_panels.append(music_panel)
 		controller.menu_toggled.connect(toggle_menu)
+		controller.radial_opened.connect(func() -> void:
+			if panel.is_open():
+				panel.close()
+			radial_menu.open_wheel(camera))
+		controller.radial_aimed.connect(func(stick: Vector2) -> void: radial_menu.select_vector(stick))
+		controller.radial_confirmed.connect(func() -> void: radial_menu.confirm_wheel())
 		controller.play_pause.connect(toggle_pause)
 		controller.seek.connect(seek_relative)
 		controller.file_step.connect(step_file)
@@ -303,8 +325,16 @@ func _ready() -> void:
 		_create_desktop_view()
 	_create_mode_controls()
 	player.ended.connect(_on_ended)
-	player.opened.connect(func(_path: String) -> void: _update_title())
-	player.music_changed.connect(_update_title)
+	player.opened.connect(func(_path: String) -> void:
+		_update_title()
+		_refresh_media_accent(true))
+	player.music_changed.connect(func() -> void:
+		_update_title()
+		_refresh_media_accent(true))
+	player.music_metadata_changed.connect(func() -> void: _refresh_media_accent(true))
+	MediaInfo.updated.connect(func(path: String) -> void:
+		if path == _active_accent_media_path():
+			_refresh_media_accent(false))
 	player.sleep_finished.connect(func() -> void: _show_status("Sleep timer — paused"))
 	if not OS.has_environment(DisplayMode.SESSION_ENV):
 		_parse_arguments()
@@ -462,6 +492,8 @@ func _init_xr() -> bool:
 		try_xr = false
 		Log.info("WiVRn has no headset connected, running in desktop mode")
 	if try_xr and xr_interface.initialize():
+		if DisplayServer.get_name() != "headless" and not Engine.is_embedded_in_editor():
+			get_window().borderless = false
 		get_viewport().use_xr = true
 		get_viewport().transparent_bg = true
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
@@ -472,6 +504,8 @@ func _init_xr() -> bool:
 		_update_title.call_deferred()
 		return true
 	desktop_mode = true
+	if DisplayServer.get_name() != "headless" and not Engine.is_embedded_in_editor():
+		get_window().borderless = true
 	Settings.set_spatial_default(false)
 	get_viewport().use_xr = false
 	if xr_interface != null and xr_interface.is_initialized():
@@ -492,7 +526,10 @@ func _init_xr() -> bool:
 
 
 func _update_title() -> void:
-	DisplayServer.window_set_title(_window_title())
+	var title := _window_title()
+	DisplayServer.window_set_title(title)
+	if desktop_view != null and desktop_view.title_bar != null:
+		desktop_view.title_bar.set_title(title)
 
 
 func _window_title() -> String:
@@ -827,9 +864,11 @@ func _process(delta: float) -> void:
 	screen.update_auto_swap(camera.global_basis)
 	_update_listener()
 	_update_look_gain()
-	if panel.visible and osd.visible and not osd.holding:
+	if panel.is_open() and osd.visible and not osd.holding:
 		osd.dismiss()
+	_update_subtitle_clearance()
 	_update_menu_dim(delta)
+	_update_panel_glass()
 	_update_menu_follow(delta)
 	_refresh_haptic_note()
 	_update_spirit_level()
@@ -848,19 +887,85 @@ func music_grab_moves_scene() -> bool:
 
 
 func _update_listener() -> void:
+	var relative := (screen.global_basis.orthonormalized().inverse() * camera.global_basis.orthonormalized()).orthonormalized()
+	if ui != null and ui.spatial_controls != null and ui.spatial_controls.stage != null:
+		var fwd := -relative.z
+		ui.spatial_controls.stage.set_head_yaw(atan2(fwd.x, -fwd.z))
 	if player.playback == null:
 		return
-	player.playback.set_listener_orientation((screen.global_basis.orthonormalized().inverse() * camera.global_basis.orthonormalized()).orthonormalized())
+	player.playback.set_listener_orientation(relative)
+
+
+func _update_subtitle_clearance() -> void:
+	if subtitle_view == null:
+		return
+	var clearance := 0.0
+	if osd != null and osd.visible and osd.progress != null and osd.progress.visible:
+		clearance = maxf(clearance, 0.13 * osd.opacity)
+	if seek_bar != null and seek_bar.active:
+		clearance = maxf(clearance, 0.16 * seek_bar.opacity)
+	subtitle_view.osd_clearance = clearance
 
 
 func _update_menu_dim(delta: float) -> void:
-	var target := MENU_DIM if panel.visible and Settings.dim_behind_menu else 1.0
+	var peeking := panel.visible and Stepper.is_peeking()
+	panel.set_peek(peeking)
+	var target := MENU_DIM if panel.visible and Settings.dim_behind_menu and not peeking else 1.0
 	if is_equal_approx(menu_dim, target):
 		return
 	menu_dim = lerpf(menu_dim, target, 1.0 - exp(-delta * DIM_RATE))
 	if absf(menu_dim - target) < 0.005:
 		menu_dim = target
 	screen.set_menu_dim(menu_dim)
+
+
+func _update_panel_glass() -> void:
+	if desktop_mode or not panel.visible:
+		return
+	var texture := player.get_video_texture() if not player.is_image() else null
+	var glowing := screen.visible and texture != null and texture.get_width() > 0
+	var lod := 6.5
+	if glowing:
+		var eye_width := texture.get_width() * (0.5 if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE else 1.0)
+		lod = maxf(log(maxf(eye_width / 10.0, 1.0)) / log(2.0), 2.0)
+	panel.set_video_glow(glowing, Settings.stereo, lod)
+
+
+func _active_accent_media_path() -> String:
+	if player._audio_only_playing() and not player.music_path.is_empty():
+		return player.music_path
+	return player.current_path
+
+
+func _refresh_media_accent(force := false) -> void:
+	var path := _active_accent_media_path()
+	if path.is_empty():
+		accent_media_path = ""
+		accent_media_tex = null
+		Settings.set_media_accent(Color(0, 0, 0, 0))
+		panel.set_ambient_tint(Color.BLACK)
+		if desktop_view != null:
+			desktop_view.set_ambient_tint(Color.BLACK)
+		return
+	var tex: Texture2D = player.radio.artwork if player.radio.path == path and player.radio.artwork != null else MediaInfo.thumbnail(path)
+	if not force and path == accent_media_path and tex == accent_media_tex:
+		return
+	accent_media_path = path
+	accent_media_tex = tex
+	if tex == null:
+		Settings.set_media_accent(Color(0, 0, 0, 0))
+		panel.set_ambient_tint(Color.BLACK)
+		if desktop_view != null:
+			desktop_view.set_ambient_tint(Color.BLACK)
+		return
+	var img := tex.get_image()
+	var extracted := VpxTheme.extract_accent(img)
+	Settings.set_media_accent(extracted)
+	var tint := extracted * 0.55 if extracted.a > 0.5 else Color.BLACK
+	tint.a = 1.0
+	panel.set_ambient_tint(tint)
+	if desktop_view != null:
+		desktop_view.set_ambient_tint(tint)
 
 
 func _on_opened(_path: String) -> void:
@@ -1053,7 +1158,7 @@ func _refresh_help() -> void:
 		if grab_controller.trigger_held:
 			help_card.show_help("Grip + Trigger", [
 				["Move", "Free drag", ""],
-				["Twist", "Roll", ""],
+				["Twist", "2D tilt" if Settings.projection == Settings.ProjectionMode.FLAT else "Roll", ""],
 				["A / X", "Level", ""],
 				["◀ ▶", "Prev / next video", ""],
 				["▲ ▼", action_name(Settings.chord_action), action_value(Settings.chord_action)],
@@ -1315,10 +1420,12 @@ func reset_picture_position() -> void:
 	Settings.angle_roll = 0.0
 	Settings.photo_pan_x = 0.0
 	Settings.photo_pan_y = 0.0
+	Settings.flat_rotation = 0.0
 	screen.set_view_yaw(0.0)
 	screen.apply_angles()
 	_align_anchor()
 	Settings.commit_photo_pan()
+	Settings.changed.emit()
 	subtitle_view.recenter()
 	_show_status("Picture position reset")
 
@@ -1379,6 +1486,41 @@ func _update_posture_frame(delta: float) -> void:
 func _screen_follow_frame() -> Basis:
 	var head := camera.global_basis.orthonormalized()
 	return head if reclined else _level_head(head)
+
+
+func _run_radial_action(action_id: String) -> void:
+	match action_id:
+		"recenter":
+			recenter()
+		"passthrough":
+			var target := Settings.Background.CINEMA if Settings.background == Settings.Background.PASSTHROUGH else Settings.Background.PASSTHROUGH
+			Settings.apply("background", target)
+			_show_status("Passthrough" if target == Settings.Background.PASSTHROUGH else "Cinema room")
+		"format":
+			_key_action(Settings.StickAction.FORMAT_ALL, 1)
+		"subtitles":
+			_key_action(Settings.StickAction.SUBTITLE_TRACK, 1)
+		"visualizer":
+			if player.is_immersive_visualizer_active():
+				_cycle_visualizer_preset()
+			elif player._audio_only_playing():
+				player.enter_immersive_music()
+			else:
+				var next := not Settings.visualizer_overlay
+				Settings.apply("visualizer_overlay", next)
+				if next:
+					Settings.apply("immersive_music_visualizer", true)
+				_show_status("Music visuals: " + ("Overlay" if next else "Off"))
+		"bookmark":
+			if not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
+				player.add_bookmark()
+				_show_status("Bookmark added")
+		"favorite":
+			_toggle_favorite()
+		"cinema":
+			var next_bg := Settings.Background.BLACK if Settings.background == Settings.Background.CINEMA else Settings.Background.CINEMA
+			Settings.apply("background", next_bg)
+			_show_status("Cinema room" if next_bg == Settings.Background.CINEMA else "Dark void")
 
 
 func toggle_menu() -> void:
@@ -1457,6 +1599,7 @@ func _begin_drag(controller: XRController3D) -> void:
 	grab_basis = _controller_basis(controller)
 	grab_angles = Vector3(Settings.angle_yaw, Settings.angle_pitch, Settings.angle_roll)
 	grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
+	grab_flat_rotation = Settings.flat_rotation
 	grab_view = Basis(Vector3.UP, screen.view_yaw)
 	grab_picture = grab_view * Basis.from_euler(Vector3(deg_to_rad(grab_angles.y), deg_to_rad(grab_angles.x), deg_to_rad(grab_angles.z)))
 	grab_free = controller.trigger_held and not Settings.lock_horizon
@@ -1479,14 +1622,22 @@ func _on_grab_ended(controller: XRController3D) -> void:
 		panel_grabbed = false
 		return
 	if _flat_pan_active():
+		if absf(Settings.flat_rotation) < RELEASE_ROLL_SNAP and not is_zero_approx(Settings.flat_rotation):
+			Settings.flat_rotation = 0.0
+			Settings.changed.emit()
 		controller.pulse(0.15)
 		Settings.commit_photo_pan()
 		return
+	var flat_video := Settings.projection == Settings.ProjectionMode.FLAT and not (resonance_field != null and resonance_field.active)
+	if flat_video and absf(Settings.flat_rotation) < RELEASE_ROLL_SNAP and not is_zero_approx(Settings.flat_rotation):
+		Settings.flat_rotation = 0.0
 	if absf(Settings.angle_roll) < RELEASE_ROLL_SNAP:
 		Settings.angle_roll = 0.0
 	if absf(Settings.angle_pitch) < RELEASE_PITCH_SNAP:
 		Settings.angle_pitch = 0.0
 	_apply_grab_angles()
+	if flat_video and not Settings.format_path.is_empty():
+		Settings.remember_format()
 	controller.pulse(0.15)
 	Settings.commit()
 
@@ -1579,8 +1730,18 @@ func _update_grab(delta: float) -> void:
 	var speed: float = Settings.drag_speed
 	var free_rotate: bool = grab_controller.trigger_held and not Settings.lock_horizon
 	var point := _grab_point(grab_controller)
+	var flat_video := Settings.projection == Settings.ProjectionMode.FLAT and not (resonance_field != null and resonance_field.active)
 	if _flat_pan_active():
-		var scale := speed / maxf(deg_to_rad(Settings.screen_size), 0.1)
+		if grab_controller.trigger_held:
+			var pan_twist := wrapf(_controller_twist(grab_controller), -180.0, 180.0)
+			if not roll_active and absf(pan_twist) > ROLL_DEADZONE:
+				roll_active = true
+			if roll_active:
+				var next_rot := wrapf(grab_flat_rotation + roll_filter.filter(pan_twist, delta) * speed, -180.0, 180.0)
+				Settings.flat_rotation = 0.0 if absf(next_rot) < 0.05 else snappedf(next_rot, 0.5)
+				Settings.changed.emit()
+				return
+		var scale := speed / maxf(deg_to_rad(Settings.screen_size), 0.1) / maxf(Settings.picture_zoom, 0.01)
 		var target := grab_pan + Vector2(-(point.x - grab_point.x), point.y - grab_point.y) * scale
 		Settings.pan_photo(target - Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
 		return
@@ -1600,8 +1761,15 @@ func _update_grab(delta: float) -> void:
 	if free_rotate:
 		var picture := _dragged_picture(filtered, speed) if drag_active else grab_picture
 		if roll_active:
-			picture = Basis(-filtered, deg_to_rad(roll_filter.filter(roll_delta, delta) * speed)) * picture
+			if flat_video:
+				var next_rot := wrapf(grab_flat_rotation + roll_filter.filter(roll_delta, delta) * speed, -180.0, 180.0)
+				Settings.flat_rotation = 0.0 if absf(next_rot) < 0.05 else snappedf(next_rot, 0.5)
+				Settings.changed.emit()
+			else:
+				picture = Basis(-filtered, deg_to_rad(roll_filter.filter(roll_delta, delta) * speed)) * picture
 		angles = _picture_angles(picture)
+		if flat_video and roll_active:
+			angles.z = 0.0
 	else:
 		if Settings.lock_horizon or (absf(level_roll) < LEVEL_SNAP and absf(Settings.angle_pitch) < LEVEL_PITCH_MAX):
 			level_roll *= exp(-delta * LEVEL_RATE)
@@ -1640,7 +1808,8 @@ func reset_to_level() -> void:
 func _update_spirit_level() -> void:
 	if level_gauge == null:
 		return
-	if not Settings.show_level or grab_controller == null or panel_grabbed or _flat_pan_active() or picking or not SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT):
+	var show_pan_tilt: bool = _flat_pan_active() and grab_controller != null and bool(grab_controller.trigger_held)
+	if not Settings.show_level or grab_controller == null or panel_grabbed or (_flat_pan_active() and not show_pan_tilt) or picking or not SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT):
 		level_gauge.dismiss()
 		return
 	level_gauge.present(camera)
@@ -1657,6 +1826,10 @@ func _level_picture(turn_degrees: float) -> void:
 	Settings.angle_yaw = wrapf(rad_to_deg(euler.y), -180.0, 180.0)
 	Settings.angle_pitch = rad_to_deg(euler.x)
 	Settings.angle_roll = rad_to_deg(euler.z)
+	if is_zero_approx(turn_degrees) and Settings.projection == Settings.ProjectionMode.FLAT and not is_zero_approx(Settings.flat_rotation):
+		Settings.flat_rotation = 0.0
+		if not Settings.format_path.is_empty():
+			Settings.remember_format()
 	screen.apply_angles()
 	if Settings.lock_horizon and not is_zero_approx(Settings.angle_roll):
 		_bake_screen_pose()
@@ -1692,6 +1865,9 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _handle_key(event: InputEventKey) -> bool:
 	if not event.pressed:
+		if event.keycode == KEY_Q and radial_menu != null and radial_menu.active:
+			radial_menu.confirm_wheel()
+			return true
 		if event.keycode == held_step_key:
 			held_step_key = KEY_NONE
 		return ui.handle_key(event)
@@ -1699,8 +1875,16 @@ func _handle_key(event: InputEventKey) -> bool:
 		return true
 	var ctrl := event.ctrl_pressed or event.meta_pressed
 	match event.keycode:
+		KEY_Q when not ctrl and not event.alt_pressed and not event.shift_pressed:
+			if not event.echo and radial_menu != null and not radial_menu.active:
+				if panel.is_open():
+					panel.close()
+				radial_menu.open_wheel(camera)
+			return true
 		KEY_ESCAPE:
-			if picking:
+			if radial_menu != null and radial_menu.active:
+				radial_menu.cancel_wheel()
+			elif picking:
 				_stop_pick()
 			elif panel.is_open():
 				panel.close()
@@ -1742,9 +1926,13 @@ func _handle_key(event: InputEventKey) -> bool:
 			var direction := 1 if event.keycode == KEY_RIGHT else -1
 			if ctrl:
 				if not event.echo:
-					if _flat_pan_active():
-						Settings.pan_photo(Vector2(-0.1 * direction, 0.0))
+					if _flat_pan_active() and Settings.flat_pan_limit(Settings.pan_tiled) > 0.0001 and not event.shift_pressed:
+						Settings.pan_photo(Vector2(-0.1 * direction / maxf(Settings.picture_zoom, 1.0), 0.0))
 						Settings.commit_photo_pan()
+					elif desktop_mode and Settings.projection == Settings.ProjectionMode.FLAT and not player.current_path.is_empty() and not player._audio_only_playing():
+						var step := 5.0 if event.shift_pressed else 1.0
+						Settings.rotate_flat(step * direction)
+						_show_status("2D tilt %+.1f°" % Settings.flat_rotation if not is_zero_approx(Settings.flat_rotation) else "2D tilt 0°")
 					else:
 						_level_picture(KEY_TURN_DEGREES * direction)
 			elif not event.echo:
@@ -1754,12 +1942,13 @@ func _handle_key(event: InputEventKey) -> bool:
 				_toggle_favorite()
 		KEY_DOWN when ctrl:
 			if not event.echo:
-				if _flat_pan_active():
+				var had_pan := _flat_pan_active() and (not is_zero_approx(Settings.photo_pan_x) or not is_zero_approx(Settings.photo_pan_y))
+				var had_tilt := Settings.projection == Settings.ProjectionMode.FLAT and not is_zero_approx(Settings.flat_rotation)
+				if had_pan:
 					Settings.reset(PackedStringArray(["photo_pan_x", "photo_pan_y"]))
-					_show_status("Pan reset")
-				else:
+				if had_tilt or not had_pan:
 					_level_picture(0.0)
-					_show_status("Level")
+				_show_status("Pan & tilt reset" if had_pan and had_tilt else ("Pan reset" if had_pan else "Level"))
 		KEY_UP:
 			if player.is_image():
 				_key_action(Settings.StickAction.PICTURE_ZOOM, 1)
@@ -1777,7 +1966,12 @@ func _handle_key(event: InputEventKey) -> bool:
 			if not player.is_image() and not player._audio_only_playing():
 				player.seek_to(maxf(player.get_stream_length() - DESKTOP_SEEK_STEP, 0.0))
 		KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9:
-			if not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
+			if ctrl and event.keycode <= KEY_5:
+				if not event.echo and not player.current_path.is_empty():
+					var stars := event.keycode - KEY_0
+					ui.set_rating(player.current_path, stars)
+					_show_status(("Rated %s (%d/5)" % [Library.rating_stars(stars), stars]) if stars > 0 else "Rating cleared")
+			elif not ctrl and not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
 				player.seek_to(player.get_stream_length() * (event.keycode - KEY_0) / 10.0)
 		KEY_N, KEY_PAGEDOWN:
 			if not event.echo:
@@ -1841,6 +2035,8 @@ func _handle_key(event: InputEventKey) -> bool:
 					Settings.apply("visualizer_zoom", 1.0)
 				else:
 					Settings.apply("picture_zoom", 1.0)
+					if not is_zero_approx(Settings.photo_pan_x) or not is_zero_approx(Settings.photo_pan_y):
+						Settings.reset(PackedStringArray(["photo_pan_x", "photo_pan_y"]))
 				_show_status("Speed and zoom reset")
 		_:
 			if event.keycode not in KEY_NUMERIC_ACTIONS:

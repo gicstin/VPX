@@ -5,14 +5,24 @@ const PITCH_LIMIT := 40.0
 const REVEAL_RATE := 20.0
 const REVEAL_SCALE := 0.97
 const CURVE_SEGMENTS := 32
+const PEEK_OPACITY := 0.24
+const PEEK_RATE := 16.0
+const POINTER_GLOW_RATE := 12.0
 
 @export var panel_size := Vector2(1.8, 1.112)
 @export var curve_radius := 1.9
 @export var viewport: SubViewport
 
 var base_opacity := 1.0
+var peek_factor := 1.0
+var peeking := false
 var reveal := 1.0
 var closing := false
+var pointer_uv := Vector2(-1.0, -1.0)
+var pointer_glow := 0.0
+var pointer_target := 0.0
+var ambient_tint := Color.BLACK
+var target_ambient_tint := Color.BLACK
 
 @onready var quad: MeshInstance3D = $Quad
 @onready var shape: CollisionShape3D = $Area/Shape
@@ -23,9 +33,13 @@ func _ready() -> void:
 	var material := ShaderMaterial.new()
 	material.shader = preload("res://shaders/ui_panel.gdshader")
 	material.set_shader_parameter("panel_texture", viewport.get_texture())
+	material.set_shader_parameter("glass_strength", 1.0)
+	material.set_shader_parameter("panel_aspect", Vector2(panel_size.x / maxf(panel_size.y, 0.001), 1.0))
+	material.set_shader_parameter("accent_color", VpxTheme.ACCENT)
 	quad.material_override = material
 	material.render_priority = 16
 	_update_collision()
+	Settings.changed.connect(_sync_accent)
 
 
 func _build_mesh() -> Mesh:
@@ -98,14 +112,34 @@ func _process(delta: float) -> void:
 	if not visible:
 		return
 	var target := 0.0 if closing else 1.0
-	if is_equal_approx(reveal, target):
-		return
-	reveal = lerpf(reveal, target, 1.0 - exp(-delta * REVEAL_RATE))
-	if absf(reveal - target) < 0.01:
-		reveal = target
-	_apply_reveal()
+	var dirty := false
+	if not is_equal_approx(reveal, target):
+		reveal = lerpf(reveal, target, 1.0 - exp(-delta * REVEAL_RATE))
+		if absf(reveal - target) < 0.01:
+			reveal = target
+		dirty = true
+	var target_peek := PEEK_OPACITY if peeking else 1.0
+	if not is_equal_approx(peek_factor, target_peek):
+		peek_factor = lerpf(peek_factor, target_peek, 1.0 - exp(-delta * PEEK_RATE))
+		if absf(peek_factor - target_peek) < 0.005:
+			peek_factor = target_peek
+		dirty = true
+	if dirty:
+		_apply_reveal()
+	var mat := quad.material_override as ShaderMaterial
+	if mat != null:
+		if not is_equal_approx(pointer_glow, pointer_target):
+			pointer_glow = lerpf(pointer_glow, pointer_target, 1.0 - exp(-delta * POINTER_GLOW_RATE))
+			if absf(pointer_glow - pointer_target) < 0.004:
+				pointer_glow = pointer_target
+			mat.set_shader_parameter("pointer_glow", pointer_glow)
+		if not ambient_tint.is_equal_approx(target_ambient_tint):
+			ambient_tint = ambient_tint.lerp(target_ambient_tint, 1.0 - exp(-delta * 6.0))
+			mat.set_shader_parameter("ambient_tint", ambient_tint)
 	if closing and reveal <= 0.0:
 		closing = false
+		peeking = false
+		peek_factor = 1.0
 		visible = false
 
 
@@ -117,14 +151,53 @@ func open() -> void:
 func close() -> void:
 	if visible:
 		closing = true
+		peeking = false
 
 
 func is_open() -> bool:
 	return visible and not closing
 
 
+func effective_opacity() -> float:
+	return base_opacity * peek_factor * reveal
+
+
+func set_peek(active: bool) -> void:
+	peeking = active
+
+
+func set_pointer_uv(uv: Vector2) -> void:
+	var mat := quad.material_override as ShaderMaterial
+	if uv.x >= 0.0 and uv.y >= 0.0:
+		pointer_uv = uv
+		pointer_target = 1.0
+		if mat != null:
+			mat.set_shader_parameter("pointer_uv", pointer_uv)
+	else:
+		pointer_target = 0.0
+
+
+func set_video_glow(enabled: bool, stereo_layout := 0, glow_lod := 6.5) -> void:
+	var mat := quad.material_override as ShaderMaterial
+	if mat == null:
+		return
+	mat.set_shader_parameter("video_glow", enabled)
+	mat.set_shader_parameter("stereo_layout", stereo_layout)
+	mat.set_shader_parameter("glow_lod", glow_lod)
+
+
+func set_ambient_tint(color: Color) -> void:
+	target_ambient_tint = color
+
+
+func _sync_accent() -> void:
+	var mat := quad.material_override as ShaderMaterial
+	if mat != null:
+		mat.set_shader_parameter("accent_color", VpxTheme.ACCENT)
+
+
 func _apply_reveal() -> void:
-	(quad.material_override as ShaderMaterial).set_shader_parameter("opacity", base_opacity * reveal)
+	(quad.material_override as ShaderMaterial).set_shader_parameter("opacity", effective_opacity())
 	quad.scale = Vector3.ONE * lerpf(REVEAL_SCALE, 1.0, reveal)
 
 

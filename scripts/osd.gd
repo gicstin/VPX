@@ -2,7 +2,7 @@ extends FloatPanel
 
 const SHOW_SECONDS := 1.2
 const TIMELINE_SHOW_SECONDS := 2.0
-const PILL_SURFACE_ALPHA := 0.92
+const PILL_SURFACE_ALPHA := 0.86
 const TIMELINE_WIDTH := 0.84
 const TIMELINE_HEIGHT := 0.104
 const STATUS_WIDTH := 0.56
@@ -70,14 +70,21 @@ func _build() -> Control:
 	progress = ProgressBar.new()
 	progress.show_percentage = false
 	progress.custom_minimum_size.y = 8
-	progress.add_theme_stylebox_override("background", VpxTheme.flat(VpxTheme.TRACK, 4, 0, 0))
-	progress.add_theme_stylebox_override("fill", VpxTheme.accent_flat(4, 0, 0))
+	progress.add_theme_stylebox_override("background", VpxTheme.flat(Color(VpxTheme.TRACK, 0.55), 4, 0, 0))
+	var fill := VpxTheme.accent_flat(4, 0, 0)
+	fill.shadow_color = Color(VpxTheme.ACCENT, 0.35)
+	fill.shadow_size = 6
+	progress.add_theme_stylebox_override("fill", fill)
 	rows.add_child(progress)
 	return root
 
 
 func _pill_style(radius: int, margin_h: int, margin_v: int) -> StyleBoxFlat:
-	return VpxTheme.outlined(Color(VpxTheme.SURFACE_2, PILL_SURFACE_ALPHA), VpxTheme.RIM_BORDER, 1, radius, margin_h, margin_v)
+	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.30), 0.25)
+	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, PILL_SURFACE_ALPHA), border, 1, radius, margin_h, margin_v)
+	box.shadow_color = VpxTheme.SHADOW
+	box.shadow_size = 12
+	return box
 
 
 func _status_icon_name(title: String) -> String:
@@ -90,7 +97,7 @@ func _status_icon_name(title: String) -> String:
 		return "pause"
 	if lower.contains("playing"):
 		return "play"
-	if lower.contains("favourite") or lower.contains("favorite"):
+	if lower.contains("favourite") or lower.contains("favorite") or lower.contains("rated") or lower.contains("rating"):
 		return "star"
 	if lower.contains("recenter") or lower.contains("level"):
 		return "recenter"

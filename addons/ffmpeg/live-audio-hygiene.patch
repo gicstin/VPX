@@ -1,0 +1,168 @@
+diff --git a/register_types.cpp b/register_types.cpp
+index c9b8142..a803bc5 100644
+--- a/register_types.cpp
++++ b/register_types.cpp
+@@ -29,7 +29,13 @@
+ /**************************************************************************/
+ 
+ #include "register_types.h"
++#include <cstdarg>
+ #include <cstdlib>
++#include <cstring>
++
++extern "C" {
++#include <libavutil/log.h>
++}
+ 
+ #ifdef GDEXTENSION
+ #include "gdextension_build/gdex_print.h"
+@@ -78,10 +84,24 @@ static void print_codecs() {
+ 	}
+ }
+ 
++static void vpx_ffmpeg_log_callback(void *p_ptr, int p_level, const char *p_fmt, va_list p_vl) {
++	static const bool verbose = getenv("VPX_FFMPEG_LOG_VERBOSE") != nullptr;
++	if (!verbose) {
++		if (p_level > AV_LOG_WARNING) {
++			return;
++		}
++		if (p_fmt != nullptr && (strstr(p_fmt, "Found duplicated MOOV Atom") != nullptr || strstr(p_fmt, "Failed to send close message") != nullptr)) {
++			return;
++		}
++	}
++	av_log_default_callback(p_ptr, p_level, p_fmt, p_vl);
++}
++
+ void initialize_ffmpeg_module(ModuleInitializationLevel p_level) {
+ 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+ 		return;
+ 	}
++	av_log_set_callback(vpx_ffmpeg_log_callback);
+ 	if (getenv("VPX_PRINT_CODECS") != nullptr) {
+ 		print_codecs();
+ 	}
+@@ -112,6 +132,7 @@ void uninitialize_ffmpeg_module(ModuleInitializationLevel p_level) {
+ 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+ 		return;
+ 	}
++	av_log_set_callback(av_log_default_callback);
+ #ifdef GDEXTENSION
+ 	ResourceLoader::get_singleton()->remove_resource_format_loader(ffmpeg_loader);
+ #else
+diff --git a/video_decoder.cpp b/video_decoder.cpp
+index 3501ea6..de0dc6e 100644
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -739,7 +739,6 @@ void VideoDecoder::prepare_decoding() {
+ 			avio_seek(format_context->pb, 0, SEEK_SET);
+ 			rewind = 0;
+ 		}
+-		print_line(vformat("Audio-only file, %s, %.1f s", metadata["codec"], duration / 1000.0));
+ 		return;
+ 	}
+ 
+@@ -1323,51 +1322,50 @@ void VideoDecoder::_seek_audio_only(double p_target_timestamp) {
+ }
+ 
+ Ref<Image> VideoDecoder::_cover_image() {
+-	Ref<Image> blank = Image::create(1280, 720, false, Image::FORMAT_RGBA8);
+-	blank->fill(Color(0.07f, 0.08f, 0.11f, 1.0f));
+-	if (format_context == nullptr) {
+-		return blank;
+-	}
+-	for (unsigned i = 0; i < format_context->nb_streams; i++) {
+-		AVStream *stream = format_context->streams[i];
+-		if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->attached_pic.size <= 0) {
+-			continue;
+-		}
+-		const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+-		if (codec == nullptr) {
+-			continue;
+-		}
+-		AVCodecContext *ctx = avcodec_alloc_context3(codec);
+-		if (ctx == nullptr || avcodec_parameters_to_context(ctx, stream->codecpar) < 0 || avcodec_open2(ctx, codec, nullptr) < 0) {
+-			avcodec_free_context(&ctx);
+-			continue;
+-		}
+-		AVPacket *packet = av_packet_clone(&stream->attached_pic);
+-		AVFrame *frame = av_frame_alloc();
+-		const bool decoded = packet != nullptr && frame != nullptr && avcodec_send_packet(ctx, packet) >= 0 && avcodec_receive_frame(ctx, frame) >= 0;
+-		av_packet_free(&packet);
+-		if (!decoded) {
++	if (format_context != nullptr) {
++		for (unsigned i = 0; i < format_context->nb_streams; i++) {
++			AVStream *stream = format_context->streams[i];
++			if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->attached_pic.size <= 0) {
++				continue;
++			}
++			const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
++			if (codec == nullptr) {
++				continue;
++			}
++			AVCodecContext *ctx = avcodec_alloc_context3(codec);
++			if (ctx == nullptr || avcodec_parameters_to_context(ctx, stream->codecpar) < 0 || avcodec_open2(ctx, codec, nullptr) < 0) {
++				avcodec_free_context(&ctx);
++				continue;
++			}
++			AVPacket *packet = av_packet_clone(&stream->attached_pic);
++			AVFrame *frame = av_frame_alloc();
++			const bool decoded = packet != nullptr && frame != nullptr && avcodec_send_packet(ctx, packet) >= 0 && avcodec_receive_frame(ctx, frame) >= 0;
++			av_packet_free(&packet);
++			if (!decoded) {
++				av_frame_free(&frame);
++				avcodec_free_context(&ctx);
++				continue;
++			}
++			SwsContext *scaler = sws_getContext(frame->width, frame->height, (AVPixelFormat)frame->format, frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
++			Ref<Image> image;
++			if (scaler != nullptr) {
++				PackedByteArray bytes;
++				bytes.resize((int64_t)frame->width * frame->height * 4);
++				uint8_t *dst = bytes.ptrw();
++				int dst_stride = frame->width * 4;
++				sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, &dst, &dst_stride);
++				sws_freeContext(scaler);
++				image = Image::create_from_data(frame->width, frame->height, false, Image::FORMAT_RGBA8, bytes);
++			}
+ 			av_frame_free(&frame);
+ 			avcodec_free_context(&ctx);
+-			continue;
+-		}
+-		SwsContext *scaler = sws_getContext(frame->width, frame->height, (AVPixelFormat)frame->format, frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+-		Ref<Image> image;
+-		if (scaler != nullptr) {
+-			PackedByteArray bytes;
+-			bytes.resize((int64_t)frame->width * frame->height * 4);
+-			uint8_t *dst = bytes.ptrw();
+-			int dst_stride = frame->width * 4;
+-			sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, &dst, &dst_stride);
+-			sws_freeContext(scaler);
+-			image = Image::create_from_data(frame->width, frame->height, false, Image::FORMAT_RGBA8, bytes);
+-		}
+-		av_frame_free(&frame);
+-		avcodec_free_context(&ctx);
+-		if (image.is_valid() && image->get_width() > 0) {
+-			return image;
++			if (image.is_valid() && image->get_width() > 0) {
++				return image;
++			}
+ 		}
+ 	}
++	Ref<Image> blank = Image::create(16, 9, false, Image::FORMAT_RGBA8);
++	blank->fill(Color(0.07f, 0.08f, 0.11f, 1.0f));
+ 	return blank;
+ }
+ 
+diff --git a/video_decoder.h b/video_decoder.h
+index 425fc2c..77190f5 100644
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -488,7 +488,7 @@ public:
+ 	int get_adaptive_tier() const { return adaptive_tier.load(); }
+ 	void set_smooth_decode(bool p_smooth) { smooth_decode.store(p_smooth); }
+ 	void set_audio_tempo(double p_tempo) { requested_tempo.store(p_tempo); }
+-	bool can_seek() const { return format_context != nullptr && format_context->pb != nullptr && (format_context->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && (audio_format_context == nullptr || (audio_format_context->pb != nullptr && (audio_format_context->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0)); }
++	bool can_seek() const { return format_context != nullptr && !(uses_network_io() && duration <= 0.0) && format_context->pb != nullptr && (format_context->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && (audio_format_context == nullptr || (audio_format_context->pb != nullptr && (audio_format_context->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0)); }
+ 	void set_audio_filter(int p_filter) { requested_audio_filter.store(p_filter); }
+ 	void set_tempo_quality(int p_quality) { requested_tempo_quality.store(p_quality); }
+ 	int get_tempo_processor() const { return tempo_processor.load(); }

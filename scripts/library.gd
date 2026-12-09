@@ -1,14 +1,17 @@
 extends Node
 
 signal watch_changed(path: String)
+signal rating_changed(path: String, rating: int)
 
 const PATH := "user://library.json"
 const SAVE_DELAY := 1.0
 const MAX_ENTRIES := 5000
 const MAX_LINKS := 60
+const MAX_RATING := 5
 
 var entries := {}
 var favorites := {}
+var ratings := {}
 var dirty := false
 var save_timer := 0.0
 var writer: Thread
@@ -18,6 +21,7 @@ func _ready() -> void:
 	_load()
 	_import_legacy()
 	_index_favorites()
+	_index_ratings()
 
 
 func is_favorite(path: String) -> bool:
@@ -37,6 +41,41 @@ func set_favorite(path: String, on: bool) -> void:
 
 func favorite_paths() -> PackedStringArray:
 	return PackedStringArray(favorites.keys())
+
+
+func rating(path: String) -> int:
+	return clampi(int(ratings.get(path, 0)), 0, MAX_RATING)
+
+
+func set_rating(path: String, value: int) -> void:
+	if path.is_empty():
+		return
+	var clamped := clampi(value, 0, MAX_RATING)
+	if clamped == rating(path):
+		return
+	if clamped > 0:
+		ratings[path] = clamped
+		set_pref(path, "rating", clamped)
+	else:
+		ratings.erase(path)
+		erase_pref(path, "rating")
+	rating_changed.emit(path, clamped)
+
+
+func rated_paths(min_rating := 1) -> PackedStringArray:
+	var minimum := clampi(min_rating, 1, MAX_RATING)
+	var result := PackedStringArray()
+	for path: String in ratings:
+		if int(ratings[path]) >= minimum:
+			result.append(path)
+	return result
+
+
+static func rating_stars(value: int) -> String:
+	var clamped := clampi(value, 0, MAX_RATING)
+	if clamped <= 0:
+		return ""
+	return "★".repeat(clamped) + "☆".repeat(MAX_RATING - clamped)
 
 
 func play_count(path: String) -> int:
@@ -154,6 +193,8 @@ func rekey_paths(mapping: Dictionary) -> void:
 			entries.erase(old)
 	favorites.clear()
 	_index_favorites()
+	ratings.clear()
+	_index_ratings()
 	_mark_dirty()
 
 
@@ -175,6 +216,8 @@ func _replace_paths(value: Variant, mapping: Dictionary) -> Variant:
 
 func clear() -> void:
 	entries.clear()
+	favorites.clear()
+	ratings.clear()
 	_mark_dirty()
 
 
@@ -262,7 +305,7 @@ func _prune() -> void:
 	var excess := entries.size() - MAX_ENTRIES
 	if excess <= 0:
 		return
-	var paths: Array = entries.keys().filter(func(path: String) -> bool: return path not in favorites)
+	var paths: Array = entries.keys().filter(func(path: String) -> bool: return path not in favorites and path not in ratings)
 	paths.sort_custom(func(a: String, b: String) -> bool:
 		return float(entries[a].get("seen", 0)) < float(entries[b].get("seen", 0)))
 	for i in mini(excess, paths.size()):
@@ -273,6 +316,13 @@ func _index_favorites() -> void:
 	for path in entries:
 		if entries[path].get("favorite", false):
 			favorites[path] = true
+
+
+func _index_ratings() -> void:
+	for path in entries:
+		var value := clampi(int(entries[path].get("rating", 0)), 0, MAX_RATING)
+		if value > 0:
+			ratings[path] = value
 
 
 func _import_legacy() -> void:

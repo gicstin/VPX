@@ -3,7 +3,7 @@ extends Node
 signal finished(result: Dictionary)
 signal cover_found(path: String, cover: Dictionary)
 
-enum Sort { NAME, DATE, SIZE, PLAY_COUNT, LAST_WATCHED }
+enum Sort { NAME, DATE, SIZE, PLAY_COUNT, LAST_WATCHED, RATING }
 
 const BackgroundTask := preload("res://scripts/background_task.gd")
 const SCAN_TIMEOUT := 15.0
@@ -278,6 +278,8 @@ func _accept_file(state: Dictionary, directory: String, name: String) -> void:
 			state["keys"][entry] = state["request"].get("filter", {}).get("play_counts", {}).get(path, 0)
 		Sort.LAST_WATCHED:
 			state["keys"][entry] = state["request"].get("filter", {}).get("played_at", {}).get(path, 0.0)
+		Sort.RATING:
+			state["keys"][entry] = int(state["request"].get("filter", {}).get("ratings", {}).get(path, 0))
 
 
 func _resolve_faces(state: Dictionary, only_directory := "") -> void:
@@ -305,6 +307,9 @@ func _passes(filter: Dictionary, path: String) -> bool:
 	if filter.has("favorites") and not filter["favorites"].has(path):
 		return false
 	if filter.get("unplayed", false) and (PanoramaFiles.is_image(path) or int(filter.get("play_counts", {}).get(path, 0)) > 0):
+		return false
+	var min_rating := int(filter.get("min_rating", 0))
+	if min_rating > 0 and int(filter.get("ratings", {}).get(path, 0)) < min_rating:
 		return false
 	var kind: int = filter.get("kind", Settings.LibraryFilter.ALL)
 	if kind == Settings.LibraryFilter.ALL:
@@ -591,6 +596,8 @@ func _ordered_playlist(files: PackedStringArray, request: Dictionary) -> PackedS
 			keys[path] = filter.get("play_counts", {}).get(path, 0)
 		elif sort == Sort.LAST_WATCHED:
 			keys[path] = filter.get("played_at", {}).get(path, 0.0)
+		elif sort == Sort.RATING:
+			keys[path] = int(filter.get("ratings", {}).get(path, 0))
 		elif sort != Sort.NAME:
 			var source := path.trim_suffix("/")
 			keys[path] = FileAccess.get_modified_time(source) if sort == Sort.DATE else FileAccess.get_size(source)

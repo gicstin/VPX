@@ -26,6 +26,9 @@ var marks: SeekMarks
 var cursor: Panel
 var current_label: Label
 var hint_label: Label
+var fine_badge: PanelContainer
+var fine_label: Label
+var fine_meter: ProgressBar
 var preview_panel: Panel
 var preview_image: TextureRect
 var preview_next_image: TextureRect
@@ -47,6 +50,7 @@ var scrub_anchor_dir := Vector3.FORWARD
 var scrub_fraction := 0.0
 var last_raw_fraction := 0.0
 var fine_scrub_active := false
+var fine_scrub_scale := 1.0
 
 
 func _init() -> void:
@@ -66,7 +70,11 @@ func _ready() -> void:
 
 
 func _surface_box(radius: int) -> StyleBoxFlat:
-	return VpxTheme.outlined(Color(VpxTheme.SURFACE_2, SURFACE_ALPHA), VpxTheme.RIM_BORDER, 1, radius, 0, 0)
+	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.28), 0.25)
+	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.88), border, 1, radius, 0, 0)
+	box.shadow_color = VpxTheme.SHADOW
+	box.shadow_size = 14
+	return box
 
 
 func _build() -> Control:
@@ -88,12 +96,36 @@ func _build() -> Control:
 	root.add_child(current_label)
 	hint_label = Label.new()
 	hint_label.position = Vector2(420, 281)
-	hint_label.size = Vector2(632, 32)
+	hint_label.size = Vector2(452, 32)
 	hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	hint_label.add_theme_font_size_override("font_size", 21)
 	hint_label.add_theme_color_override("font_color", VpxTheme.MUTED)
 	hint_label.text = "Aim to scrub · move vertically for fine scrub"
 	root.add_child(hint_label)
+	fine_badge = PanelContainer.new()
+	fine_badge.position = Vector2(886, 279)
+	fine_badge.size = Vector2(166, 36)
+	fine_badge.add_theme_stylebox_override("panel", VpxTheme.pill_badge_style(false))
+	var fine_row := HBoxContainer.new()
+	fine_row.add_theme_constant_override("separation", 8)
+	fine_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	fine_badge.add_child(fine_row)
+	fine_meter = ProgressBar.new()
+	fine_meter.show_percentage = false
+	fine_meter.custom_minimum_size = Vector2(46, 8)
+	fine_meter.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	fine_meter.max_value = 1.0
+	fine_meter.value = 1.0
+	fine_meter.add_theme_stylebox_override("background", VpxTheme.flat(VpxTheme.TRACK, 4, 0, 0))
+	fine_meter.add_theme_stylebox_override("fill", VpxTheme.accent_flat(4, 0, 0))
+	fine_row.add_child(fine_meter)
+	fine_label = Label.new()
+	fine_label.add_theme_font_override("font", tabular_font)
+	fine_label.add_theme_font_size_override("font_size", 18)
+	fine_label.add_theme_color_override("font_color", VpxTheme.MUTED)
+	fine_label.text = "1.00×"
+	fine_row.add_child(fine_label)
+	root.add_child(fine_badge)
 	progress = ProgressBar.new()
 	progress.position = BAR_RECT.position
 	progress.size = BAR_RECT.size
@@ -110,6 +142,7 @@ func _build() -> Control:
 	cursor.position = Vector2(BAR_RECT.position.x, BAR_RECT.position.y - 9)
 	cursor.size = Vector2(8, BAR_RECT.size.y + 18)
 	cursor.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.ACCENT_HOVER, 4, 0, 0))
+	marks.set_hover(-1.0, false)
 	cursor.visible = false
 	root.add_child(cursor)
 	preview_panel = Panel.new()
@@ -251,9 +284,11 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 				last_raw_fraction = raw_fraction
 		if scrub_moved:
 			var scale := _fine_scrub_scale(dy)
+			fine_scrub_scale = scale
 			fine_scrub_active = scale < 0.95
 			scrub_fraction = clampf(scrub_fraction + (raw_fraction - last_raw_fraction) * scale, 0.0, 1.0)
 			last_raw_fraction = raw_fraction
+	_sync_fine_gauge()
 	var fraction := scrub_fraction
 	var raw_x := BAR_RECT.position.x + fraction * BAR_RECT.size.x - cursor.size.x * 0.5
 	if hover_time < 0.0:
@@ -267,7 +302,11 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 	var length := player.get_stream_length()
 	var raw_time := fraction * length
 	var local_bar_x := fraction * BAR_RECT.size.x
-	var snapped := marks.mark_at(Vector2(local_bar_x, 17.0))
+	var local_bar_pt := Vector2(local_bar_x, marks.size.y * 0.5)
+	var snapped_bm := marks.bookmark_at(local_bar_pt)
+	var snapped := snapped_bm if snapped_bm >= 0.0 else marks.mark_at(local_bar_pt)
+	if marks.set_hover(snapped, snapped_bm >= 0.0):
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	hover_time = snapped if snapped >= 0.0 else raw_time
 	if snapped >= 0.0 and length > 0.0:
 		raw_x = BAR_RECT.position.x + clampf(snapped / length, 0.0, 1.0) * BAR_RECT.size.x - cursor.size.x * 0.5
@@ -275,13 +314,13 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 	if hint_label.text != wanted_hint:
 		hint_label.text = wanted_hint
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	if absf(raw_x - cursor_target_x) >= CURSOR_DEADZONE_PIXELS:
+	var moved := absf(raw_x - cursor_target_x) >= CURSOR_DEADZONE_PIXELS
+	if moved:
 		cursor_target_x = raw_x
-		var shown_fraction := clampf((raw_x + cursor.size.x * 0.5 - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0)
-		preview_label.text = _format_preview_label(snapped if snapped >= 0.0 else shown_fraction * length)
-		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	elif preview_label.text.is_empty():
-		preview_label.text = _format_preview_label(hover_time)
+	var shown_fraction := clampf((cursor_target_x + cursor.size.x * 0.5 - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0)
+	var wanted_label := _format_preview_label(snapped if snapped >= 0.0 else shown_fraction * length)
+	if moved or preview_label.text != wanted_label:
+		preview_label.text = wanted_label
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if preview_request_x < 0.0 or (absf(raw_x - preview_request_x) >= PREVIEW_MOVE_PIXELS and now - preview_requested_at >= PREVIEW_REQUEST_MSEC):
 		preview_request_x = raw_x
@@ -329,12 +368,24 @@ func clear_hover() -> void:
 	scrub_engaged = false
 	scrub_moved = false
 	fine_scrub_active = false
+	fine_scrub_scale = 1.0
+	_sync_fine_gauge()
+	marks.set_hover(-1.0, false)
 	cursor.visible = false
 	preview_panel.visible = false
 	_clear_preview_image()
 	preview_label.text = ""
 	previews.stop(self)
 	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func _sync_fine_gauge() -> void:
+	if fine_badge == null:
+		return
+	fine_badge.add_theme_stylebox_override("panel", VpxTheme.pill_badge_style(fine_scrub_active))
+	fine_label.text = "%.2f×" % fine_scrub_scale
+	fine_label.add_theme_color_override("font_color", VpxTheme.ACCENT_HOVER if fine_scrub_active else VpxTheme.MUTED)
+	fine_meter.value = clampf((fine_scrub_scale - FINE_SCRUB_MIN_SCALE) / maxf(1.0 - FINE_SCRUB_MIN_SCALE, 0.01), 0.05, 1.0)
 
 
 func ready_to_seek() -> bool:

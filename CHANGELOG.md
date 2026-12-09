@@ -6,6 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
+### Added
+
+- Custom borderless Desktop title bar with accent-tinted logo, live media title, non-focus-stealing minimize/maximize/restore/close controls, 8-edge resize handles, usable-area maximize with drag-to-restore, and automatic fade-out during idle playback.
+- Spatial frosted glass shaders (`desktop_glass.gdshader`, `ui_panel.gdshader`) with rim sheen, pointer-tracking accent glow, and live ambient video/media tinting across the VR menu, Desktop menu, OSD, and radial quick-wheel.
+- Dynamic media accent colour option (`Settings.dynamic_accent`) that extracts a vibrant accent from the playing media's artwork, paired with album-tinted glow in the floating music controls and automatic restoration when choosing a manual swatch.
+- VR radial quick-wheel menu (`vr_radial_menu.gd`) opened by holding B/Y on a controller (or in Desktop) with 8 quick actions: Recenter, Passthrough, Format, Subtitles, Visuals, Bookmark, Favourite, and Cinema.
+- Interactive 7.1 spatial audio stage radar (`spatial_stage.gd`) in Audio settings showing live head-tracked surround speaker rotation with drag-to-preview and double-click reset.
+- 5-star media ratings across Library cards, the PlayerBar 5-star popover, the music controls panel, card context menu, and `Ctrl+1`–`Ctrl+5` (`Ctrl+0` to clear), with `Highest rated` sorting, `1★+`–`5★` minimum-rating filters, and settings/library backup persistence.
+- Library tabs dropdown (`library_tabs.gd`) showing the open tab count with a searchable list of all tabs, and automatic hiding of inactive tab close buttons when the tab bar is crowded.
+- Clickable `2D`/`3D` format badge quick-presets popover in the player bar and geometric projection icons on every format preset button in the Format page and Quick Panel.
+- Collapsible navigation rail (`Settings.rail_collapsed`) that toggles between a pinned full rail and an icon-only rail expanding smoothly on hover.
+- Peek-through slider tuning that dims the menu sheet while dragging picture and screen sliders so adjustments can be viewed live behind the menu.
+- Media card enhancements including an animated equalizer bars badge on the currently playing item, smooth hover zoom and sheen, and a hover-scrub preview bar.
+- Live fine-scrubbing scale gauge (`0.10×`–`1.00×`) and hovered bookmark/chapter highlighting on the VR floating seek bar.
+
+### Changed
+
+- Updated floating mini player scaling to resolve per-monitor display DPI across Windows, macOS, Wayland, and X11 (replacing the fixed `1.6×` UI scale) and re-fit smoothly when moving between displays.
+- Promoted the VR player bar's now-playing title into a dedicated full-width header row so long titles remain readable without truncation, while keeping Desktop's compact two-row transport bar.
+- Unified Desktop 2D video tilt with the Spirit Level (single Tilt axis driving `flat_rotation`), added `Ctrl+Left`/`Ctrl+Right` fine tilt and `Ctrl+Down` level shortcuts, and included flat rotation and mirror toggles in level, picture-position, and Picture resets.
+- Improved Desktop UI and visualizer performance by setting Desktop UI supersampling to `1.0×`, throttling 3D visualizer quality/MSAA/resolution scale while covered by the Desktop menu, skipping oscilloscope capture when unused, and caching shared media card styles and materials.
+
+### Fixed
+
+- Fixed the floating music mini player in visualizer and photo view rendering greyed out and nearly invisible by removing nested `CLIP_CHILDREN_AND_DRAW` inside its `CanvasGroup` fade container and clipping the album glow and spectrum with rounded shader masks instead.
+- Fixed 2D flat video panning and zoom clamping so panning stays bounded to the zoomed picture edges without exposing black voids at `1.0×` zoom and smoothly re-clamps when zooming out, while retaining full wrap panning on tiled photos.
+- Fixed subtitle visibility and OSD clearance by preserving subtitle label height and scheduling full render passes when lifting subtitles above the OSD timeline, adding cull margins for curved/lifted screens, yielding OpenXR compositor video layers when native subtitle overlays are unavailable, and initializing embedded subtitles immediately at playback start without requiring a seek.
+- Fixed VR pointer hover state leaking across `SubViewport` panels when retargeting or deactivating the pointer.
+
 ## [0.0.16] - 2026-12-06
 
 ### Added
