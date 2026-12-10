@@ -38,7 +38,8 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
-	visible = (resonance == null or not resonance.active) and Settings.background == Settings.Background.CINEMA and (Settings.projection == Settings.ProjectionMode.FLAT or not screen.visible)
+	var screen_active: bool = screen != null and (screen.visible or bool(screen.get("hidden_by_layer")))
+	visible = (resonance == null or not resonance.active) and Settings.background == Settings.Background.CINEMA and (Settings.projection == Settings.ProjectionMode.FLAT or not screen_active)
 	if not visible:
 		return
 	var forward := -anchor.global_basis.z
@@ -50,8 +51,8 @@ func _process(delta: float) -> void:
 	var quad := screen.mesh as QuadMesh
 	var half := quad.size * 0.5 if quad != null else Vector2(1.7, 1.0)
 	var texture := player.get_video_texture() if not player.is_image() else null
-	var glowing := screen.visible and texture != null and texture.get_width() > 0
-	var target_lights := HOUSE_LIGHT_PLAY if (screen.visible and not player.paused and not player.current_path.is_empty()) else HOUSE_LIGHT_PAUSE
+	var glowing := screen_active and texture != null and texture.get_width() > 0
+	var target_lights := HOUSE_LIGHT_PLAY if (screen_active and not player.paused and not player.current_path.is_empty()) else HOUSE_LIGHT_PAUSE
 	house_lights = lerpf(house_lights, target_lights, 1.0 - exp(-delta * HOUSE_LIGHT_SPEED))
 	room_material.set_shader_parameter("screen_center", screen.global_position)
 	room_material.set_shader_parameter("screen_right", screen.global_basis.x.normalized())
@@ -63,7 +64,7 @@ func _process(delta: float) -> void:
 	room_material.set_shader_parameter("house_lights", house_lights)
 	room_material.set_shader_parameter("brightness", float(Settings.brightness) * (0.45 if player.paused else 1.0))
 	room_material.set_shader_parameter("video_glow", glowing)
-	room_material.set_shader_parameter("fallback_glow", Color(0.28, 0.29, 0.34) if screen.visible else Color(0.04, 0.04, 0.05))
+	room_material.set_shader_parameter("fallback_glow", Color(0.28, 0.29, 0.34) if screen_active else Color(0.04, 0.04, 0.05))
 	if glowing:
 		var eye_width := texture.get_width() * (0.5 if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE else 1.0)
 		room_material.set_shader_parameter("glow_lod", maxf(log(eye_width / GLOW_CELLS) / log(2.0), 0.0))

@@ -1,11 +1,18 @@
 extends XRController3D
 
 const VRSeekBar := preload("res://scripts/vr_seek_bar.gd")
+const RadialMenu := preload("res://scripts/vr_radial_menu.gd")
 
 signal menu_toggled
 signal radial_opened
 signal radial_aimed(stick: Vector2)
+signal radial_triggered
+signal radial_gripped
+signal radial_back_requested
 signal radial_confirmed
+signal radial_cancelled
+signal panel_resize_started(corner: int, point: Vector3)
+signal panel_resize_ended
 signal play_pause
 signal seek(seconds: float)
 signal file_step(direction: int)
@@ -78,6 +85,9 @@ var stick_tap_allowed := false
 var by_held := false
 var by_hold_time := 0.0
 var by_radial_active := false
+var resize_handle_corner := 0
+var resizing_panel := false
+var panel_grabbing := false
 var active := true:
 	set(value):
 		if active and not value:
@@ -94,6 +104,7 @@ var click_lock := Quaternion.IDENTITY
 var click_locked := false
 var laser_rest := Quaternion.IDENTITY
 var seek_bar: VRSeekBar
+var radial_menu: RadialMenu
 var extra_panels: Array[FloatPanel] = []
 var hit_panel: Node3D
 var target_viewport: SubViewport
@@ -177,13 +188,18 @@ func _lock_click() -> void:
 
 
 func _process(delta: float) -> void:
-	if is_instance_valid(pressed_viewport) and (not active or not get_is_active() or (is_instance_valid(pressed_panel) and not pressed_panel.visible)):
+	var panel_open: bool = panel != null and panel.is_open()
+	if is_instance_valid(pressed_viewport) and (not active or not get_is_active() or (is_instance_valid(pressed_panel) and (not pressed_panel.visible or (pressed_panel == panel and not panel_open)))):
 		_cancel_click()
 	if not get_is_active():
 		if last_uv != Vector2(-1, -1) and active:
 			_push_motion(Vector2(-1, -1))
 		if active and panel != null and panel.has_method("set_pointer_uv"):
 			panel.set_pointer_uv(Vector2(-1.0, -1.0))
+		if resize_handle_corner != 0:
+			resize_handle_corner = 0
+			if active and panel != null and panel.has_method("set_handle_hover"):
+				panel.set_handle_hover(0)
 		last_uv = Vector2(-1, -1)
 		hit_panel = null
 		hovered = null
@@ -191,9 +207,58 @@ func _process(delta: float) -> void:
 		return
 	_update_aim()
 	_update_radial_hold(delta)
+	var wheel_open := radial_menu != null and radial_menu.active
+	if wheel_open:
+		if last_uv != Vector2(-1, -1) and active:
+			_push_motion(Vector2(-1, -1))
+		if active and panel != null and panel.has_method("set_pointer_uv"):
+			panel.set_pointer_uv(Vector2(-1.0, -1.0))
+		if resize_handle_corner != 0:
+			resize_handle_corner = 0
+			if active and panel != null and panel.has_method("set_handle_hover"):
+				panel.set_handle_hover(0)
+		last_uv = Vector2(-1, -1)
+		hit_panel = null
+		hovered = null
+		var owns := _owns_radial()
+		laser.visible = owns
+		if owns:
+			var wheel_hit := radial_menu.hit_from_ray(global_position, aim_direction())
+			var hit_wheel := bool(wheel_hit.get("ok", false))
+			_scale_laser(float(wheel_hit.distance) if hit_wheel else LASER_FREE_LENGTH)
+		return
+	if resizing_panel:
+		laser.visible = get_is_active() and active
+		return
 	if not by_radial_active:
 		_update_stick(delta)
 	_update_recenter_hold(delta)
+	if panel_open and panel.has_method("hit_resize_handle") and not is_instance_valid(pressed_viewport) and not picking and not grip_held and not trigger_held:
+		var handle_hit: Dictionary = panel.hit_resize_handle(global_position, aim_direction())
+		if handle_hit.get("ok", false):
+			var corner := int(handle_hit.corner)
+			if corner != resize_handle_corner:
+				resize_handle_corner = corner
+				if active:
+					panel.set_handle_hover(corner)
+					if Settings.hover_haptics:
+						pulse(PULSE_HOVER)
+			elif active:
+				panel.set_handle_hover(corner)
+			if last_uv != Vector2(-1, -1) and active:
+				_push_motion(Vector2(-1, -1))
+			if active and panel.has_method("set_pointer_uv"):
+				panel.set_pointer_uv(Vector2(-1.0, -1.0))
+			last_uv = Vector2(-1, -1)
+			hit_panel = panel
+			hovered = null
+			laser.visible = active
+			_scale_laser(float(handle_hit.distance))
+			return
+	if resize_handle_corner != 0:
+		resize_handle_corner = 0
+		if active and panel != null and panel.has_method("set_handle_hover"):
+			panel.set_handle_hover(0)
 	var hit := _panel_hit()
 	_retarget(hit)
 	if picking or grip_held:
@@ -210,7 +275,7 @@ func _process(delta: float) -> void:
 		laser.visible = _laser_allowed()
 		_scale_laser(global_position.distance_to(seek_hit.point) if seek_hit.get("ok", false) else LASER_FREE_LENGTH)
 		return
-	laser.visible = (panel.visible or hit_panel != null) and get_is_active() and active
+	laser.visible = (panel_open or hit_panel != null) and get_is_active() and active
 	if hit.uv == Vector2(-1, -1):
 		if last_uv != hit.uv and active:
 			_push_motion(hit.uv)
@@ -230,7 +295,7 @@ func _process(delta: float) -> void:
 
 
 func _laser_allowed() -> bool:
-	return not Settings.laser_menu_only or panel.visible or hit_panel != null
+	return not Settings.laser_menu_only or (panel != null and panel.is_open()) or hit_panel != null
 
 
 func _hover_feedback() -> void:
@@ -254,7 +319,7 @@ func pointing_at_panel() -> bool:
 func _panel_hit() -> Dictionary:
 	if is_instance_valid(pressed_viewport) and is_instance_valid(pressed_panel):
 		return _surface_hit(pressed_panel, pressed_viewport, true)
-	var best := _surface_hit(panel, viewport) if panel.visible and ray.is_colliding() else _miss()
+	var best := _surface_hit(panel, viewport) if panel != null and panel.is_open() else _miss()
 	for extra in extra_panels:
 		if not extra.interactive():
 			continue
@@ -395,8 +460,9 @@ func _retarget(hit: Dictionary) -> void:
 
 
 func _scale_laser(length: float) -> void:
-	laser.scale.z = length
-	laser.position = laser.quaternion * laser_rest.inverse() * Vector3(0, 0, -length * 0.5)
+	var clamped := maxf(length, 0.01)
+	laser.scale = Vector3(1.0, clamped, 1.0)
+	laser.position = laser.quaternion * laser_rest.inverse() * Vector3(0, 0, -clamped * 0.5)
 
 
 func _mouse_pos(uv: Vector2) -> Vector2:
@@ -456,12 +522,29 @@ func _push_button(uv: Vector2, is_pressed: bool) -> void:
 	destination.push_input(event, true)
 
 
+func cancel_resize() -> void:
+	resizing_panel = false
+	resize_handle_corner = 0
+	trigger_held = false
+	grip_held = false
+	if panel != null and panel.has_method("set_handle_hover"):
+		panel.set_handle_hover(0)
+
+
 func _cancel_click() -> void:
 	var was_trigger_held := trigger_held
+	var was_resizing := resizing_panel
 	trigger_held = false
 	ax_clicking = false
+	resizing_panel = false
+	if resize_handle_corner != 0:
+		resize_handle_corner = 0
+		if panel != null and panel.has_method("set_handle_hover"):
+			panel.set_handle_hover(0)
 	_push_button(Vector2(-1, -1), false)
 	_release_click()
+	if was_resizing:
+		panel_resize_ended.emit()
 	if was_trigger_held:
 		trigger_held_changed.emit(false)
 
@@ -513,6 +596,21 @@ func _scroll_continuous(stick_y: float, delta: float) -> void:
 	_push_scroll(stick_y > 0.0, SCROLL_RATE * pow(amount, SCROLL_CURVE) * delta)
 
 
+func _owns_radial() -> bool:
+	if radial_menu == null or not radial_menu.active:
+		return false
+	var owner: XRController3D = radial_menu.owner_controller
+	if owner != null and is_instance_valid(owner):
+		return owner == self
+	return active or by_radial_active
+
+
+func clear_radial_hold() -> void:
+	by_held = false
+	by_hold_time = 0.0
+	by_radial_active = false
+
+
 func _update_radial_hold(delta: float) -> void:
 	if not by_held:
 		return
@@ -521,8 +619,10 @@ func _update_radial_hold(delta: float) -> void:
 		by_radial_active = true
 		radial_opened.emit()
 		pulse(PULSE_LIGHT)
-	if by_radial_active:
-		radial_aimed.emit(get_vector2("primary"))
+	if by_radial_active and _owns_radial():
+		var stick := get_vector2("primary")
+		if stick.length() >= RadialMenu.DEADZONE:
+			radial_aimed.emit(stick)
 
 
 func _update_recenter_hold(delta: float) -> void:
@@ -544,8 +644,36 @@ func pulse(strength: float) -> void:
 
 
 func _on_button_pressed(name: String) -> void:
+	var wheel_open := radial_menu != null and radial_menu.active
+	var owns := _owns_radial()
+	var owner_holding: bool = wheel_open and radial_menu.owner_controller != null and is_instance_valid(radial_menu.owner_controller) and bool(radial_menu.owner_controller.get("by_radial_active"))
 	match name:
 		"trigger_click":
+			if wheel_open:
+				if not owns:
+					if owner_holding:
+						return
+					if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+						radial_menu.owner_controller = self
+						_claim()
+						owns = true
+					else:
+						return
+				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					radial_menu.aim_from_ray(global_position, aim_direction())
+				radial_triggered.emit()
+				pulse(PULSE_LIGHT)
+				return
+			if not picking and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
+				var handle_hit: Dictionary = panel.hit_resize_handle(global_position, aim_direction())
+				if handle_hit.get("ok", false):
+					_claim()
+					resize_handle_corner = int(handle_hit.corner)
+					resizing_panel = true
+					trigger_held = true
+					panel_resize_started.emit(resize_handle_corner, handle_hit.get("point", panel.global_position))
+					pulse(PULSE_LIGHT)
+					return
 			trigger_held = true
 			_claim()
 			if picking or pointing_at_panel():
@@ -556,9 +684,33 @@ func _on_button_pressed(name: String) -> void:
 			_push_button(last_uv, true)
 			trigger_held_changed.emit(true)
 		"grip_click":
+			if wheel_open:
+				if not owns:
+					return
+				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					radial_menu.aim_from_ray(global_position, aim_direction())
+				radial_gripped.emit()
+				pulse(PULSE_LIGHT)
+				return
+			if not picking and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
+				var handle_hit: Dictionary = panel.hit_resize_handle(global_position, aim_direction())
+				if handle_hit.get("ok", false):
+					_claim()
+					resize_handle_corner = int(handle_hit.corner)
+					resizing_panel = true
+					grip_held = true
+					panel_resize_started.emit(resize_handle_corner, handle_hit.get("point", panel.global_position))
+					pulse(PULSE_LIGHT)
+					return
 			grip_held = true
 			grab_started.emit()
 		"by_button":
+			if wheel_open:
+				if not owns and owner_holding:
+					return
+				radial_back_requested.emit()
+				pulse(PULSE_LIGHT)
+				return
 			if picking:
 				pick_cancelled.emit()
 				return
@@ -566,15 +718,32 @@ func _on_button_pressed(name: String) -> void:
 			by_hold_time = 0.0
 			by_radial_active = false
 		"menu_button":
+			if wheel_open:
+				radial_back_requested.emit()
+				pulse(PULSE_LIGHT)
+				return
 			if picking:
 				pick_cancelled.emit()
 				return
 			menu_toggled.emit()
 		"primary_click":
+			if wheel_open:
+				return
 			stick_clicked = true
 			stick_click_time = 0.0
 			stick_tap_allowed = not grip_held and not trigger_held and not picking
 		"ax_button":
+			if wheel_open:
+				if not owns:
+					return
+				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					radial_menu.aim_from_ray(global_position, aim_direction())
+				if radial_menu.can_go_back() and (radial_menu.hub_hovered or radial_menu.selected < 0):
+					radial_back_requested.emit()
+				else:
+					radial_triggered.emit()
+				pulse(PULSE_LIGHT)
+				return
 			if grip_held and trigger_held and not picking:
 				level_requested.emit()
 				return
@@ -608,11 +777,25 @@ func _claim() -> void:
 func _on_button_released(name: String) -> void:
 	match name:
 		"trigger_click":
+			if resizing_panel:
+				trigger_held = false
+				if not grip_held:
+					resizing_panel = false
+					panel_resize_ended.emit()
+				return
+			var was_trigger_held := trigger_held
 			trigger_held = false
 			_push_button(last_uv, false)
 			_release_click()
-			trigger_held_changed.emit(false)
+			if was_trigger_held:
+				trigger_held_changed.emit(false)
 		"grip_click":
+			if resizing_panel:
+				grip_held = false
+				if not trigger_held:
+					resizing_panel = false
+					panel_resize_ended.emit()
+				return
 			grip_held = false
 			grab_ended.emit()
 		"ax_button":
@@ -624,6 +807,8 @@ func _on_button_released(name: String) -> void:
 			if by_radial_active:
 				by_radial_active = false
 				by_held = false
+				if radial_menu != null and radial_menu.active and radial_menu.pinned:
+					return
 				radial_confirmed.emit()
 			elif by_held:
 				by_held = false
@@ -708,12 +893,12 @@ func _zoom_stick_active() -> bool:
 
 func _library_shortcut_active() -> bool:
 	var ui := _ui()
-	return panel.visible and ui != null and ui.library_navigation_active()
+	return panel != null and panel.is_open() and ui != null and ui.library_navigation_active()
 
 
 func _continuous_stick_action() -> int:
 	var ui := _ui()
-	if ui == null or picking or (not grip_held and not trigger_held and pointing_at_panel()) or (grip_held and not trigger_held and _library_shortcut_active()):
+	if ui == null or picking or panel_grabbing or resizing_panel or (not grip_held and not trigger_held and pointing_at_panel()) or (grip_held and not trigger_held and _library_shortcut_active()):
 		return -1
 	var action := Settings.chord_action if grip_held and trigger_held else (Settings.grip_action if grip_held else Settings.trigger_action)
 	if not grip_held and not trigger_held:
@@ -754,6 +939,8 @@ func _flick_horizontal(direction: int, hold_scale: float, repeated: bool) -> voi
 
 
 func _flick_vertical(direction: int, repeated: bool) -> void:
+	if panel_grabbing or resizing_panel:
+		return
 	if grip_held and not trigger_held and _library_shortcut_active():
 		if direction > 0 and not repeated and _ui().navigate_library_up():
 			pulse(PULSE_LIGHT)

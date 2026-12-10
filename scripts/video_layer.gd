@@ -3,9 +3,13 @@ extends Node
 const PIXELS_PER_DEGREE := 32.0
 const MAX_SIZE := 8192
 const MIN_SIZE := 256
+const SIZE_BUCKET := 64
 const REFRESH_INTERVAL := 0.5
 const OUTPUT_FLAT := 1
 const OUTPUT_EQUIRECT := 2
+const EQUIRECT_RADIUS := 50.0
+const EQUIRECT_MAX_VERTICAL := 1.5707
+const MAX_CENTRAL_ANGLE := 6.2830
 
 var player: VPXPlayer
 var screen: MeshInstance3D
@@ -22,6 +26,7 @@ var last_serial := -1
 var refresh_timer := 0.0
 var dirty := true
 var active := false
+var unsupported_kinds := {}
 
 
 func _ready() -> void:
@@ -38,6 +43,8 @@ func _wanted() -> bool:
 	if subtitle_view != null and subtitle_view.has_method("needs_3d_overlay") and bool(subtitle_view.call("needs_3d_overlay")):
 		return false
 	if not Settings.compositor_layer or (not xr_active and not force_offscreen):
+		return false
+	if xr_active and unsupported_kinds.get(_kind(), false):
 		return false
 	if player.is_immersive_visualizer_active():
 		return false
@@ -58,7 +65,8 @@ func _process(delta: float) -> void:
 	var key := "%s %d %s %s" % [_kind(), eyes, sizes, Settings.background]
 	if key != config_key:
 		_teardown()
-		_build(eyes, sizes)
+		if not _build(eyes, sizes):
+			return
 		config_key = key
 		active = true
 	_place()
@@ -106,7 +114,8 @@ func _source_eye_size() -> Vector2:
 func _layer_sizes() -> Vector2i:
 	var source := _source_eye_size()
 	if Settings.projection == Settings.ProjectionMode.FLAT:
-		var width := minf(maxf(source.x, source.y) if absf(Settings.flat_rotation) > 0.001 else source.x, Settings.screen_size * PIXELS_PER_DEGREE)
+		var raw_width := minf(maxf(source.x, source.y) if absf(Settings.flat_rotation) > 0.001 else source.x, Settings.screen_size * PIXELS_PER_DEGREE)
+		var width := ceilf(raw_width / float(SIZE_BUCKET)) * float(SIZE_BUCKET)
 		var height := width / maxf(screen.flat_rotated_aspect(), 0.1)
 		return _clamp_size(Vector2(width, height))
 	var span := _span_degrees()
@@ -125,7 +134,7 @@ func _clamp_size(size: Vector2) -> Vector2i:
 	return Vector2i(maxi(int(size.x * scale) & ~1, MIN_SIZE), maxi(int(size.y * scale) & ~1, MIN_SIZE))
 
 
-func _build(eyes: int, size: Vector2i) -> void:
+func _build(eyes: int, size: Vector2i) -> bool:
 	var kind := _kind()
 	var alpha := Settings.background == Settings.Background.PASSTHROUGH
 	for eye in eyes:
@@ -149,8 +158,8 @@ func _build(eyes: int, size: Vector2i) -> void:
 		quad.material_override = screen.material
 		quad.set_instance_shader_parameter("layer_output", OUTPUT_FLAT if kind != "equirect" else OUTPUT_EQUIRECT)
 		quad.set_instance_shader_parameter("layer_eye", (eye + 1) if eyes == 2 else 1)
-		var span := deg_to_rad(_span_degrees())
-		quad.set_instance_shader_parameter("layer_angles", Vector4(span, PI * 0.5, PI * 0.5, 0.0))
+		var span := clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
+		quad.set_instance_shader_parameter("layer_angles", Vector4(span, EQUIRECT_MAX_VERTICAL, EQUIRECT_MAX_VERTICAL, 0.0))
 		viewport.add_child(quad)
 		add_child(viewport)
 		viewports.append(viewport)
@@ -175,10 +184,14 @@ func _build(eyes: int, size: Vector2i) -> void:
 		origin.add_child(layer)
 		layers.append(layer)
 	var native := xr_active and not layers.is_empty() and layers[0].is_natively_supported()
-	screen.hidden_by_layer = native
-	Log.info("compositor layer %s, %d eye image(s) %dx%d%s" % [kind, eyes, size.x, size.y, "" if native else " (screen mesh stays)"])
 	if xr_active and not native:
 		Log.warn("runtime has no native %s layer, keeping the screen mesh" % kind)
+		unsupported_kinds[kind] = true
+		_teardown()
+		return false
+	screen.hidden_by_layer = native
+	Log.info("compositor layer %s, %d eye image(s) %dx%d%s" % [kind, eyes, size.x, size.y, "" if native else " (offscreen)"])
+	return true
 
 
 func _teardown() -> void:
@@ -196,10 +209,15 @@ func _teardown() -> void:
 
 
 func _place() -> void:
+	var span := clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
+	if _kind() == "equirect":
+		var angles := Vector4(span, EQUIRECT_MAX_VERTICAL, EQUIRECT_MAX_VERTICAL, 0.0)
+		for quad in quads:
+			quad.set_instance_shader_parameter("layer_angles", angles)
 	if layers.is_empty():
 		return
 	var to_origin := origin.global_transform.affine_inverse()
-	var target := screen.global_transform
+	var target := Transform3D(screen.global_basis.orthonormalized(), screen.global_position)
 	for layer in layers:
 		if layer is OpenXRCompositionLayerQuad:
 			var quad_mesh := screen.mesh as QuadMesh
@@ -210,19 +228,20 @@ func _place() -> void:
 			var cylinder := layer as OpenXRCompositionLayerCylinder
 			var bend: float = screen.curve_inverse_radius()
 			var radius := 1.0 / maxf(bend, 0.0001)
-			var width := Settings.flat_screen_width()
 			var quad_mesh := screen.mesh as QuadMesh
+			var width := quad_mesh.size.x if quad_mesh != null else Settings.flat_screen_width()
 			var height := quad_mesh.size.y if quad_mesh != null else width * 9.0 / 16.0
+			var angle := clampf(width * bend, 0.001, MAX_CENTRAL_ANGLE)
 			cylinder.radius = radius
-			cylinder.central_angle = minf(width * bend, TAU)
-			cylinder.aspect_ratio = width / maxf(height, 0.01)
+			cylinder.central_angle = angle
+			cylinder.aspect_ratio = (radius * angle) / maxf(height, 0.01)
 			layer.transform = to_origin * target * Transform3D(Basis.IDENTITY, Vector3(0, 0, radius))
 		elif layer is OpenXRCompositionLayerEquirect:
 			var equirect := layer as OpenXRCompositionLayerEquirect
-			equirect.radius = 0.0
-			equirect.central_horizontal_angle = deg_to_rad(_span_degrees())
-			equirect.upper_vertical_angle = PI * 0.5
-			equirect.lower_vertical_angle = PI * 0.5
+			equirect.radius = EQUIRECT_RADIUS
+			equirect.central_horizontal_angle = span
+			equirect.upper_vertical_angle = EQUIRECT_MAX_VERTICAL
+			equirect.lower_vertical_angle = EQUIRECT_MAX_VERTICAL
 			layer.transform = to_origin * target
 
 

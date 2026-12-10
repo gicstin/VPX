@@ -72,8 +72,6 @@ func _build() -> Control:
 	progress.custom_minimum_size.y = 8
 	progress.add_theme_stylebox_override("background", VpxTheme.flat(Color(VpxTheme.TRACK, 0.55), 4, 0, 0))
 	var fill := VpxTheme.accent_flat(4, 0, 0)
-	fill.shadow_color = Color(VpxTheme.ACCENT, 0.35)
-	fill.shadow_size = 6
 	progress.add_theme_stylebox_override("fill", fill)
 	rows.add_child(progress)
 	return root
@@ -81,22 +79,39 @@ func _build() -> Control:
 
 func _pill_style(radius: int, margin_h: int, margin_v: int) -> StyleBoxFlat:
 	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.30), 0.25)
-	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, PILL_SURFACE_ALPHA), border, 1, radius, margin_h, margin_v)
-	box.shadow_color = VpxTheme.SHADOW
-	box.shadow_size = 12
-	return box
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, PILL_SURFACE_ALPHA), border, 1, radius, margin_h, margin_v)
 
 
 func _status_icon_name(title: String) -> String:
 	var lower := title.to_lower()
+	if lower.contains("unmuted"):
+		return "volume"
 	if lower.contains("muted"):
-		return "mute"
+		return "volume_off"
 	if lower.contains("volume"):
 		return "volume"
 	if lower.contains("paused"):
 		return "pause"
 	if lower.contains("playing"):
 		return "play"
+	if lower.contains("visual"):
+		return "sparkle"
+	if lower.contains("speed"):
+		return "speed"
+	if lower.contains("loop"):
+		return "loop"
+	if lower.contains("passthrough"):
+		return "passthrough"
+	if lower.contains("cinema"):
+		return "theater"
+	if lower.contains("spatial"):
+		return "headset"
+	if lower.contains("zoom"):
+		return "expand"
+	if lower.contains("brightness") or lower.contains("picture"):
+		return "picture"
+	if lower.contains("format"):
+		return "projection"
 	if lower.contains("favourite") or lower.contains("favorite") or lower.contains("rated") or lower.contains("rating"):
 		return "star"
 	if lower.contains("recenter") or lower.contains("level"):
@@ -171,7 +186,7 @@ func _process(delta: float) -> void:
 
 
 func _wants_timeline() -> bool:
-	return get_viewport().use_xr or (not player.is_image() and not player.is_music_mode())
+	return not player.is_image() and not player.is_music_mode()
 
 
 func _sync_placement_params(timeline: bool) -> void:

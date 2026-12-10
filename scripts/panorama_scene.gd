@@ -53,7 +53,8 @@ func _exit_tree() -> void:
 func _process(_delta: float) -> void:
 	_prune_discarded()
 	_poll_loader()
-	visible = (resonance == null or not resonance.active) and Settings.background == Settings.Background.PANORAMA and (Settings.projection == Settings.ProjectionMode.FLAT or (screen != null and not screen.visible))
+	var screen_active: bool = screen != null and (screen.visible or bool(screen.get("hidden_by_layer")))
+	visible = (resonance == null or not resonance.active) and Settings.background == Settings.Background.PANORAMA and (Settings.projection == Settings.ProjectionMode.FLAT or not screen_active)
 	if not visible:
 		return
 	if is_instance_valid(view_origin):

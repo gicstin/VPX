@@ -234,10 +234,7 @@ func _panel_style(is_collapsed: bool) -> StyleBoxFlat:
 	var pad := 0 if is_collapsed else VpxTheme.island_padding()
 	var glow_accent := album_glow_color if album_glow_color.a > 0.5 else VpxTheme.ACCENT
 	var border := VpxTheme.RIM_BORDER.lerp(Color(glow_accent.r, glow_accent.g, glow_accent.b, 0.34), 0.32)
-	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), border, 1, _outer_radius(), pad, pad)
-	box.shadow_color = VpxTheme.SHADOW
-	box.shadow_size = 18
-	return box
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), border, 1, _outer_radius(), pad, pad)
 
 
 func _apply_label_font(label: Label, font_size: int) -> void:

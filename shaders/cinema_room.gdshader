@@ -31,7 +31,8 @@ vec3 video_color(vec2 uv)
 		uv.x *= 0.5;
 	else if (stereo_layout == 2)
 		uv.y *= 0.5;
-	return video_to_linear(yuv_to_rgb_gamma(sample_yuva_lod(uv, glow_lod).xyz));
+	vec3 sample_rgb = sample_yuva_lod(uv, glow_lod).xyz;
+	return video_to_linear(packed_rgb ? sample_rgb : yuv_to_rgb_gamma(sample_rgb));
 }
 
 float hash(vec2 p)

@@ -10,6 +10,8 @@ signal pick_requested
 signal recenter_requested
 signal reset_position_requested
 signal level_requested
+signal spatial_calibrate_requested
+signal spatial_reset_requested
 
 const BackgroundTask := preload("res://scripts/background_task.gd")
 const VIDEO_EXTENSIONS := ["mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "vob", "wmv", "flv", "mpg", "mpeg"]
@@ -67,7 +69,7 @@ const BOOKMARK_WORDS := ["Intro", "Outro", "Opening", "Ending", "Credits", "Scen
 const CHEAT_SHEET := [
 	["Trigger", "Click the menu"],
 	["A / X", "Play / pause, or click when pointing at the menu"],
-	["B / Y", "Menu (tap) · Radial quick-wheel (hold)"],
+	["B / Y", "Menu (tap) · Quick wheel (hold; Trigger previews, Grip opens / backs out)"],
 	["Hold stick click 1 s", "Recenter"],
 	["Tap stick click (music)", "Next music scene"],
 	["Grip + A / X", "Favourite what is playing"],
@@ -76,13 +78,13 @@ const CHEAT_SHEET := [
 	["Grip + stick ◀ ▶", "Seek 5 min"],
 	["Grip + trigger + ◀ ▶", "Previous / next video"],
 	["Stick ▲ ▼", "Volume, zoom on a photo, or scroll the menu"],
-	["Grip + ▲ ▼", "Screen size on flat video, zoom on 3D"],
+	["Grip + ▲ ▼", "Screen size on flat video, zoom on 3D, or resize held menu"],
 	["Grip + ▲ in Library", "Go up one folder"],
 	["Grip + move", "Pan a flat photo, or drag the picture"],
 	["Grip + trigger + move", "Free rotate video, twist to roll"],
 	["Grip + trigger + A / X", "Level the picture"],
 	["Release near level", "Snaps flat"],
-	["Grip on the menu", "Move the menu"],
+	["Grip on the menu", "Move menu · Two-hand grip or corner handles resize"],
 	["Trigger drag on the library", "Scroll"],
 	["Esc", "Library, or close the menu"],
 	["Tab", "Move through the menu (Shift reverses)"],
@@ -332,6 +334,10 @@ var rail_style_accent := Color(0, 0, 0, 0)
 var rail_style_vr := false
 var vr_settings_wrapper: Control
 var vr_settings_header: Button
+var vr_size_row: HBoxContainer
+var vr_size_minus: Button
+var vr_size_value: Button
+var vr_size_plus: Button
 var desktop_display_mode := false
 var pointer_position := Vector2(-1, -1)
 var pointer_held := false
@@ -476,8 +482,8 @@ func _ready() -> void:
 	pages.add_theme_constant_override("margin_top", VpxTheme.FOCUS_ROOM)
 	pages.add_theme_constant_override("margin_bottom", VpxTheme.FOCUS_ROOM)
 	VpxTheme.bleed_scroll(page_scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
-	VpxTheme.scroll_fade(page_scroll, SCROLL_RESERVE)
-	VpxTheme.scroll_fade(file_scroll, SCROLL_RESERVE)
+	VpxTheme.scroll_fade(page_scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
+	VpxTheme.scroll_fade(file_scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
 	_connect_controls()
 	var control_row := %PlayerBar.get_node_or_null("BarRows/ControlRow") as Control
 	if control_row != null:
@@ -631,6 +637,7 @@ func _build_rail() -> void:
 	rail_pin_button.focus_mode = FOCUS_NONE
 	rail_pin_button.pressed.connect(_toggle_rail_collapsed)
 	brand.add_child(rail_pin_button)
+	_build_vr_size_controls(rail)
 	for button: Button in _rail_buttons():
 		button.clip_text = true
 		button.custom_minimum_size.x = 0
@@ -704,8 +711,6 @@ func _refresh_rail_style(force := false) -> void:
 	rail_style_accent = VpxTheme.ACCENT
 	var rail_pad := VpxTheme.island_padding()
 	rail_box = VpxTheme.section_card_style(VpxTheme.radius_lg(), rail_pad, rail_pad)
-	rail_box.shadow_color = Color(VpxTheme.SHADOW, 0.0)
-	rail_box.shadow_size = 18
 	rail_container.add_theme_stylebox_override("panel", rail_box)
 	_reset_rail_label_colors()
 
@@ -735,6 +740,65 @@ func _toggle_rail_collapsed() -> void:
 	var next := not Settings.rail_collapsed
 	Settings.apply("rail_collapsed", next)
 	_sync_rail_mode(true)
+
+
+func _build_vr_size_controls(rail: VBoxContainer) -> void:
+	vr_size_row = HBoxContainer.new()
+	vr_size_row.name = "VRSizeRow"
+	vr_size_row.add_theme_constant_override("separation", 6)
+	rail.add_child(vr_size_row)
+	rail.move_child(vr_size_row, %ModeButton.get_index())
+	vr_size_minus = Button.new()
+	vr_size_minus.theme_type_variation = &"Chip"
+	vr_size_minus.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vr_size_minus.focus_mode = FOCUS_NONE
+	Tooltips.set_text(vr_size_minus, "Make VR menu workspace smaller")
+	vr_size_minus.pressed.connect(func() -> void:
+		Settings.preview_vr_panel_dimensions(snappedf(Settings.vr_panel_width - 0.1, 0.05), snappedf(Settings.vr_panel_height - 0.1, 0.05))
+		Settings.commit())
+	vr_size_row.add_child(vr_size_minus)
+	vr_size_value = Button.new()
+	vr_size_value.theme_type_variation = &"Chip"
+	vr_size_value.size_flags_horizontal = SIZE_EXPAND_FILL
+	vr_size_value.clip_text = true
+	vr_size_value.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	vr_size_value.focus_mode = FOCUS_NONE
+	VpxTheme.apply_tabular_numerals(vr_size_value)
+	Tooltips.set_text(vr_size_value, "VR menu workspace size · Click to reset to 100%")
+	vr_size_value.pressed.connect(func() -> void:
+		Settings.apply("vr_panel_size", 1.0))
+	vr_size_row.add_child(vr_size_value)
+	vr_size_plus = Button.new()
+	vr_size_plus.theme_type_variation = &"Chip"
+	vr_size_plus.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vr_size_plus.focus_mode = FOCUS_NONE
+	Tooltips.set_text(vr_size_plus, "Make VR menu workspace larger")
+	vr_size_plus.pressed.connect(func() -> void:
+		Settings.preview_vr_panel_dimensions(snappedf(Settings.vr_panel_width + 0.1, 0.05), snappedf(Settings.vr_panel_height + 0.1, 0.05))
+		Settings.commit())
+	vr_size_row.add_child(vr_size_plus)
+	Settings.changed.connect(_refresh_vr_size_controls)
+	Settings.vr_panel_size_changed.connect(_refresh_vr_size_controls)
+	_refresh_vr_size_controls()
+
+
+func _refresh_vr_size_controls() -> void:
+	if vr_size_row == null:
+		return
+	var hit := VpxTheme.min_hit()
+	var icon_sz := 20 if VpxTheme.is_vr() else 16
+	vr_size_minus.custom_minimum_size = Vector2(hit, hit)
+	vr_size_plus.custom_minimum_size = Vector2(hit, hit)
+	vr_size_value.custom_minimum_size = Vector2(0, hit)
+	vr_size_minus.icon = VpxTheme.icon("minus", icon_sz)
+	vr_size_plus.icon = VpxTheme.icon("plus", icon_sz)
+	var w_pct := roundi(Settings.vr_panel_width * 100.0)
+	var h_pct := roundi(Settings.vr_panel_height * 100.0)
+	var uniform := absf(Settings.vr_panel_width - Settings.vr_panel_height) < 0.015
+	vr_size_value.text = "%d%%" % w_pct if uniform else "%d×%d" % [w_pct, h_pct]
+	Tooltips.set_text(vr_size_value, "VR workspace %d%% × %d%% · Click to reset to 100%%" % [w_pct, h_pct])
+	vr_size_minus.disabled = Settings.vr_panel_width <= Settings.VR_PANEL_SIZE_MIN + 0.001 and Settings.vr_panel_height <= Settings.VR_PANEL_SIZE_MIN + 0.001
+	vr_size_plus.disabled = Settings.vr_panel_width >= Settings.VR_PANEL_SIZE_MAX - 0.001 and Settings.vr_panel_height >= Settings.VR_PANEL_SIZE_MAX - 0.001
 
 
 func _sync_rail_mode(from_toggle := false) -> void:
@@ -869,7 +933,6 @@ func _layout_rail(force := false) -> void:
 	rail_container.size = Vector2(rail_width, rail_slot.size.y)
 	if rail_box != null:
 		rail_box.bg_color = Color(VpxTheme.SURFACE_1, lerpf(0.88, 0.96, floating))
-		rail_box.shadow_color = Color(VpxTheme.SHADOW, VpxTheme.SHADOW.a * floating)
 	if rail_scroll != null:
 		rail_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if open > 0.5 else ScrollContainer.SCROLL_MODE_SHOW_NEVER
 	var labeled := open > 0.45
@@ -904,6 +967,11 @@ func _layout_rail(force := false) -> void:
 		if rail_pin_button.visible != show_pin:
 			rail_pin_button.visible = show_pin
 		rail_pin_button.modulate.a = clampf((open - 0.38) / 0.42, 0.0, 1.0) if show_pin else 0.0
+	if vr_size_row != null:
+		var show_size := VpxTheme.is_vr() and open >= 0.55
+		if vr_size_row.visible != show_size:
+			vr_size_row.visible = show_size
+		vr_size_row.modulate.a = clampf((open - 0.55) / 0.35, 0.0, 1.0) if show_size else 0.0
 	var label_alpha := 1.0 if open >= 0.99 else roundf(clampf((open - 0.14) / 0.52, 0.0, 1.0) * 24.0) / 24.0
 	_fade_rail_labels(label_alpha)
 
@@ -1016,6 +1084,8 @@ func _build_media_page() -> void:
 	spatial_controls.name_requested.connect(func() -> void:
 		keyboard_purpose = "spatial_preset"
 		keyboard.open("Save spatial sound preset", "", "Name your sound preset"))
+	spatial_controls.calibrate_center_requested.connect(spatial_calibrate_requested.emit)
+	spatial_controls.reset_center_requested.connect(spatial_reset_requested.emit)
 	audio.add_child(spatial_controls)
 	audio.add_child(preload("res://scripts/stereo_controls.gd").new())
 	Rows.toggle(audio, "Downmix to mono", &"audio_mono")
@@ -1188,6 +1258,9 @@ func _build_vr_settings() -> void:
 		var node := menu_rows.get_node_or_null(node_name)
 		if node != null:
 			node.reparent(rows, false)
+	Rows.stepper(rows, "VR menu width", &"vr_panel_width", Settings.VR_PANEL_SIZE_MIN, Settings.VR_PANEL_SIZE_MAX, 0.05, {"scale": 100.0, "suffix": "%", "resettable": true})
+	Rows.stepper(rows, "VR menu height", &"vr_panel_height", Settings.VR_PANEL_SIZE_MIN, Settings.VR_PANEL_SIZE_MAX, 0.05, {"scale": 100.0, "suffix": "%", "resettable": true})
+	Rows.hint(rows, "Drag the curved bottom corners to expand width and height for more grid items, or use two-hand grip / Grip + stick ▲ ▼.")
 	vr_settings_wrapper.visible = VpxTheme.is_vr()
 
 
@@ -3715,8 +3788,8 @@ func _grid_columns(canvas_width: float) -> int:
 	var rail_w := _rail_collapsed_width() if Settings.rail_collapsed else expanded_w
 	var available := maxf(canvas_width - rail_w - 64.0, 400.0)
 	var card_span := (MediaCard.card_width() + GRID_SEPARATION) * Settings.text_size
-	var max_cols := 4 if VpxTheme.is_vr() else GRID_COLUMNS
-	return clampi(floori(available / maxf(card_span, 160.0)), 2, max_cols)
+	var max_cols := 10
+	return clampi(floori((available + GRID_SEPARATION) / maxf(card_span, 160.0)), 2, max_cols)
 
 
 func _section(columns: int, h_separation: int, v_separation: int, layout: MediaCard.Layout) -> VirtualGrid:
@@ -5250,6 +5323,7 @@ func _build_spirit_level() -> void:
 	section.add_child(reset)
 	Rows.toggle(Rows.section(pages.get_node("Controls"), "Spirit level"), "Show spirit level while dragging", &"show_level")
 	Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Laser only on menus", &"laser_menu_only")
+	Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Keep quick wheel open (B/Y goes back)", &"radial_sticky")
 
 
 func _build_format_help() -> void:
@@ -5362,6 +5436,7 @@ func refresh_profile() -> void:
 		_fit_rail_width()
 		rail_slot.custom_minimum_size.x = _rail_collapsed_width() if Settings.rail_collapsed else rail_expanded_width
 		rail_width = rail_expanded_width if rail_open else _rail_collapsed_width()
+		_refresh_vr_size_controls()
 		_layout_rail(true)
 	for page_name: String in page_buttons:
 		var tab: Button = page_buttons[page_name]
@@ -5485,15 +5560,14 @@ func refresh_adaptive_layout() -> void:
 	var wanted := Vector2(viewport.size_2d_override) if viewport.size_2d_override != Vector2i.ZERO else Vector2(viewport.size)
 	if wanted.x <= 0.0 or wanted.y <= 0.0:
 		wanted = Vector2(1554, 960)
-	if get_tree().root.use_xr and not wanted.is_equal_approx(Vector2(1554, 960)):
-		wanted = Vector2(1554, 960)
-		viewport.size_2d_override = Vector2i(wanted)
 	var changed := not wanted.is_equal_approx(accessibility_size) or not is_equal_approx(accessibility_text_size, Settings.text_size) or accessibility_rail_collapsed != Settings.rail_collapsed
 	if not changed:
 		return
 	accessibility_size = wanted
 	accessibility_text_size = Settings.text_size
 	accessibility_rail_collapsed = Settings.rail_collapsed
+	if quick != null:
+		quick._apply_panel_bounds()
 	var columns := _grid_columns(wanted.x)
 	for grid in [folder_grid, media_grid]:
 		if is_instance_valid(grid):

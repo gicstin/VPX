@@ -3,6 +3,7 @@ extends Node
 signal changed
 signal zoom_changed(snap: bool)
 signal screen_size_changed
+signal vr_panel_size_changed
 
 enum ProjectionMode { FLAT, EQUIRECT_360, EQUIRECT_180, FISHEYE, EAC, CUBEMAP }
 enum VisualizerGrab { DEFAULT, SCENE_AND_AUDIO, AUDIO_ONLY }
@@ -146,6 +147,11 @@ const ZOOM_MIN := 0.5
 const ZOOM_MAX := 8.0
 const ZOOM_RATE := 0.8
 const SCREEN_SIZE_RATE := 30.0
+const VR_PANEL_SIZE_MIN := 0.70
+const VR_PANEL_SIZE_MAX := 1.85
+const VR_PANEL_SIZE_RATE := 0.75
+const VR_PANEL_BASE_SIZE := Vector2(1.8, 1.112)
+const VR_PANEL_BASE_CANVAS := Vector2(1554.0, 960.0)
 const FORMAT_PRESETS := [
 	["2D flat", ProjectionMode.FLAT, Stereo.MONO],
 	["3D SBS", ProjectionMode.FLAT, Stereo.SIDE_BY_SIDE],
@@ -222,8 +228,18 @@ var visualizer_sync := 0.0
 var visualizer_auto_change := false
 var visualizer_grab_mode := VisualizerGrab.DEFAULT
 var ui_size := 1.0
+var vr_panel_width := 1.0
+var vr_panel_height := 1.0
+var vr_panel_size: float:
+	get:
+		return (vr_panel_width + vr_panel_height) * 0.5
+	set(value):
+		var clamped := clampf(value, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX)
+		vr_panel_width = clamped
+		vr_panel_height = clamped
 var text_size := 1.0
 var rail_collapsed := false
+var radial_sticky := false
 var accent_color := VpxTheme.DEFAULT_ACCENT
 var dynamic_accent := false
 var media_accent_color := Color(0, 0, 0, 0)
@@ -232,6 +248,7 @@ var spatial_audio_explicit := false
 var spatial_preset := SpatialPresets.CURRENT
 var spatial_overrides := {}
 var spatial_advanced := false
+var spatial_yaw_offset := 0.0
 var stereo_mode := StereoMode.OFF
 var stereo_angle := 30.0
 var stereo_amount := 1.0
@@ -352,13 +369,16 @@ var subtitle_size_format := ""
 
 func _ready() -> void:
 	subtitle_language = Languages.system_language()
-	for property in _persisted() + PackedStringArray(["audio_delay", "subtitle_delay", "playback_speed", "sleep_timer"]) + PackedStringArray(VIEW_ADJUST.keys()):
+	for property in _persisted() + PackedStringArray(["audio_delay", "subtitle_delay", "playback_speed", "sleep_timer", "vr_panel_size"]) + PackedStringArray(VIEW_ADJUST.keys()):
 		defaults[property] = get(property)
 	load_config()
 	picture_zoom = clampf(picture_zoom, ZOOM_MIN, ZOOM_MAX) if is_finite(picture_zoom) else 1.0
 	_validate_visualizer()
 	ui_size = clampf(ui_size, 0.8, 1.25) if is_finite(ui_size) else 1.0
+	vr_panel_width = clampf(vr_panel_width, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX) if is_finite(vr_panel_width) else 1.0
+	vr_panel_height = clampf(vr_panel_height, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX) if is_finite(vr_panel_height) else 1.0
 	text_size = clampf(text_size, 1.0, 1.5) if is_finite(text_size) else 1.0
+	spatial_yaw_offset = wrapf(spatial_yaw_offset, -180.0, 180.0) if is_finite(spatial_yaw_offset) else 0.0
 	profiles.load_store()
 	_sync_accent()
 	changed.connect(_sync_accent)
@@ -569,10 +589,15 @@ func apply(property: StringName, value: Variant) -> void:
 			if name in VISUALIZER_PRESETS and name not in favorites:
 				favorites.append(name)
 		value = favorites
-	if property in [&"ui_size", &"text_size"]:
+	if property in [&"ui_size", &"text_size", &"vr_panel_size", &"vr_panel_width", &"vr_panel_height"]:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
-		value = clampf(float(value), 0.8, 1.25) if property == &"ui_size" else clampf(float(value), 1.0, 1.5)
+		value = clampf(float(value), VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX) if property in [&"vr_panel_size", &"vr_panel_width", &"vr_panel_height"] else (clampf(float(value), 0.8, 1.25) if property == &"ui_size" else clampf(float(value), 1.0, 1.5))
+	if property == &"spatial_yaw_offset":
+		if not (value is float or value is int) or not is_finite(float(value)):
+			return
+		var wrapped := wrapf(float(value), -180.0, 180.0)
+		value = 0.0 if absf(wrapped) < 0.05 else snappedf(wrapped, 0.1)
 	if property in [&"music_visualizer_mode", &"visualizer_preset", &"visualizer_quality", &"visualizer_grab_mode", &"visualizer_intensity", &"visualizer_sensitivity", &"visualizer_motion", &"visualizer_zoom", &"visualizer_sync", &"visualizer_overlay_opacity", &"visualizer_background_dim", &"visualizer_atmosphere"]:
 		if not (value is int or value is float) or not is_finite(float(value)):
 			return
@@ -611,7 +636,10 @@ func apply(property: StringName, value: Variant) -> void:
 		return
 	if property == &"spatial_overrides":
 		value = SpatialPresets.sanitize(value)
-	if get(property) == value:
+	if property == &"vr_panel_size":
+		if is_equal_approx(vr_panel_width, float(value)) and is_equal_approx(vr_panel_height, float(value)):
+			return
+	elif get(property) == value:
 		return
 	set(property, value)
 	if property in [&"visualizer_favorites", &"visualizer_starred_only"] and visualizer_starred_only and VISUALIZER_PRESETS[visualizer_preset] not in visualizer_favorites:
@@ -664,6 +692,23 @@ func preview_screen_size(value: float) -> void:
 	screen_size = clampf(value, 20.0, 140.0)
 	save_config()
 	screen_size_changed.emit()
+
+
+func preview_vr_panel_size(value: float) -> void:
+	preview_vr_panel_dimensions(value, value)
+
+
+func preview_vr_panel_dimensions(width: float, height: float) -> void:
+	if not is_finite(width) or not is_finite(height):
+		return
+	var cw := clampf(width, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX)
+	var ch := clampf(height, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX)
+	if is_equal_approx(vr_panel_width, cw) and is_equal_approx(vr_panel_height, ch):
+		return
+	vr_panel_width = cw
+	vr_panel_height = ch
+	save_config()
+	vr_panel_size_changed.emit()
 
 
 func set_spatial_default(for_vr: bool) -> void:
@@ -862,6 +907,10 @@ func load_config() -> void:
 	window_session = saved_window if saved_window is Dictionary else {}
 	for property in _persisted():
 		set(property, config.get_value("player", property, get(property)))
+	if not config.has_section_key("player", "vr_panel_width") and not config.has_section_key("player", "vr_panel_height") and config.has_section_key("player", "vr_panel_size"):
+		var legacy_panel := float(config.get_value("player", "vr_panel_size", 1.0))
+		if is_finite(legacy_panel):
+			vr_panel_size = legacy_panel
 	if not library_folder_scroll is Dictionary:
 		library_folder_scroll = {}
 	if not config.has_section_key("player", "immersive_music_visualizer"):
@@ -933,8 +982,8 @@ func _persisted() -> PackedStringArray:
 		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth", "subtitle_depth_auto",
 		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
-		"auto_crop", "deband", "dither", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_advanced", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
-		"remote_control", "flat_video_pan", "music_visualizer", "audio_stretch_quality", "accent_color", "dynamic_accent", "ui_size", "text_size", "rail_collapsed",
+		"auto_crop", "deband", "dither", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_advanced", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
+		"remote_control", "flat_video_pan", "music_visualizer", "audio_stretch_quality", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])
 

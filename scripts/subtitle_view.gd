@@ -199,19 +199,22 @@ func _sync_xr_layer() -> void:
 		render_passes = maxi(render_passes, RENDER_PASSES)
 	quad.visible = false
 	var to_origin := origin.global_transform.affine_inverse()
+	var layer_scale := maxf(quad.global_basis.get_scale().x, 0.01)
+	var quad_pose := Transform3D(quad.global_basis.orthonormalized(), quad.global_position)
 	if xr_layer is OpenXRCompositionLayerCylinder:
 		var cylinder := xr_layer as OpenXRCompositionLayerCylinder
-		var radius := 1.0 / maxf(bend, 0.0001)
-		var width := mesh.size.x
-		var height := maxf(mesh.size.y, 0.01)
+		var radius := (1.0 / maxf(bend, 0.0001)) * layer_scale
+		var width := mesh.size.x * layer_scale
+		var height := maxf(mesh.size.y * layer_scale, 0.01)
+		var angle := clampf(width / maxf(radius, 0.001), 0.001, 6.2830)
 		cylinder.radius = radius
-		cylinder.central_angle = minf(width * bend, TAU)
-		cylinder.aspect_ratio = width / height
-		cylinder.transform = to_origin * quad.global_transform * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.0, radius))
+		cylinder.central_angle = angle
+		cylinder.aspect_ratio = (radius * angle) / height
+		cylinder.transform = to_origin * quad_pose * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.0, radius))
 	elif xr_layer is OpenXRCompositionLayerQuad:
 		var q := xr_layer as OpenXRCompositionLayerQuad
-		q.quad_size = mesh.size
-		q.transform = to_origin * quad.global_transform
+		q.quad_size = mesh.size * layer_scale
+		q.transform = to_origin * quad_pose
 
 
 func _teardown_xr_layer() -> void:
@@ -368,6 +371,7 @@ func _place(delta: float) -> void:
 		material.set_shader_parameter("flat_curve", screen.curve_inverse_radius())
 		return
 	material.set_shader_parameter("flat_curve", 0.0)
+	scale = Vector3.ONE
 	var forward := FloatPanel.level_forward(camera)
 	if follow == Vector3.ZERO:
 		follow = forward

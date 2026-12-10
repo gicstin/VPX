@@ -1,6 +1,8 @@
 extends VBoxContainer
 
 signal name_requested
+signal calibrate_center_requested
+signal reset_center_requested
 
 const Rows := preload("res://scripts/rows.gd")
 const SpatialStage := preload("res://scripts/spatial_stage.gd")
@@ -78,6 +80,8 @@ class ParamSwitch:
 func _ready() -> void:
 	add_theme_constant_override("separation", 6)
 	stage = SpatialStage.new()
+	stage.calibrate_center_requested.connect(calibrate_center_requested.emit)
+	stage.reset_center_requested.connect(reset_center_requested.emit)
 	add_child(stage)
 	picker = Picker.new()
 	picker.title = "Spatial sound preset"

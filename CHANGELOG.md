@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+### Added
+
+- Overhauled the Quick Wheel with multi-level submenus for Format, Scene, View & Screen, Picture, Playback and Speed, Subtitles (including size and delay), Audio (Stereo Sound and Audio Tracks), Visuals (with an On/Off toggle, current preset name, Compact toggle, and Visuals Tune), and Bookmarks & Rating (1–5★), complete with live highlights and status badges.
+- Added instant live preview in the Quick Wheel by pulling Trigger without closing the wheel, Grip to open submenus or step back, a clickable center Back button, desktop-specific control hints, and a pinned mode ("Keep quick wheel open (B/Y goes back)" in Controls settings, or by clicking the center hub) where B/Y steps back and closes from the root.
+- Added true VR workspace resizing (70% to 185%) that expands the curved VR menu and rearranges library grids into more columns and rows while keeping cards and text crisp at the same physical size. Resize width and height independently with the subtle bottom-corner handles, or resize smoothly with a two-hand Grip spread, single-hand Grip + thumbstick up/down, the quick size pill in the VR sidebar, or the VR menu width and height controls under VR & headset settings.
+- Added forward-facing calibration for Spatial Audio (Set Center and Reset in the 7.1 Spatial Stage card, plus Audio → Set Center in the Quick Wheel) so looking straight ahead and clicking sets your current direction as center and clears any preview offset.
+
+### Fixed
+
+- Fixed VR Quick Wheel pointing and selection so controller lasers, thumbstick aiming, pointer feedback, and Trigger/A/X confirmation work reliably while blocking unintended clicks behind the wheel.
+- Stopped the other VR controller from stealing Quick Wheel aim, laser focus, or input when its pointer passes near the wheel while the active hand holds B/Y.
+- Fixed Quick Wheel behaviour across modes: Visuals now cleanly turns the visualiser off and on (instead of cycling presets, while Next, Previous, and Random turn visuals back on automatically), playback, volume, mute, favourite, and rating controls work in music mode, releasing B/Y after using Trigger or a submenu no longer activates neighboring options, the wheel stays in front of closing menus and resize handles, and the desktop photo bar, cursor auto-hide, and seek previews stay out of the way while the wheel is open.
+- Fixed VR panels (including the main menu, Quick Wheel, floating panels, and music controls) resetting to default size instead of keeping your chosen UI size when reopened, recentered, moved by hand, or following your view.
+- Fixed the Quick Panel drifting out of bounds after resizing the VR workspace, and prevented grabbing with the other hand or cancelling a corner resize from hijacking the resize or leaving trigger and grip controls stuck.
+- Fixed missing mute and unmute icons on the on-screen notification pill, and stopped duplicate VR timeline bars from appearing over photos and music.
+- Removed glare and faint double video reflections on the curved VR menu panel, replacing them with a smooth, even ambient tint that matches the playing video across all playback modes.
+- Smoothed sharp corners, jagged edges, and clipped shadow boxes across the VR gallery, floating VR panels (status pill, seek bar, and music controls), navigation and play buttons, media cards, hover highlights, progress bars, seek previews, and non-widescreen thumbnails.
+- Fixed broken VR video scaling when closing the menu with the headset compositor layer option enabled, keeping 180° and 360° views accurate during field-of-view changes, preventing stutter while smoothly resizing flat screens, avoiding leftover overlays on unsupported headsets, and fixing VR subtitle sizing and vertical placement.
+- Fixed the Cinema room and Panorama background popping in over 180° and 360° VR video when the headset compositor layer option is enabled, and fixed incorrect screen bounce lighting in the Cinema room with some videos.
+- Fixed additional VR pointer issues: laser pointer thickness distortion, a stray cursor dot lingering in the corner after pointing away from a panel, pointer lag, and accidental clicks hitting a menu while it closes.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

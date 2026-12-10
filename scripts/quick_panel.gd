@@ -72,17 +72,15 @@ var level_button: Button
 
 func _panel_style() -> StyleBoxFlat:
 	var pad := VpxTheme.island_padding()
-	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, BACKGROUND_ALPHA), VpxTheme.RIM_BORDER, 1, VpxTheme.radius_section(), pad, pad)
-	box.shadow_color = VpxTheme.SHADOW
-	box.shadow_size = 14
-	return box
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, BACKGROUND_ALPHA), VpxTheme.RIM_BORDER, 1, VpxTheme.radius_section(), pad, pad)
 
 
 func _apply_panel_bounds() -> void:
 	var target := PANEL_SIZE if VpxTheme.is_vr() else PANEL_SIZE_DESKTOP
 	var vp := get_viewport()
 	if vp != null:
-		var vp_size := Vector2(vp.get_visible_rect().size)
+		var sub := vp as SubViewport
+		var vp_size := Vector2(sub.size_2d_override) if sub != null and sub.size_2d_override != Vector2i.ZERO else Vector2(vp.get_visible_rect().size)
 		if vp_size.x > 0.0 and vp_size.y > 0.0:
 			target.x = minf(target.x, maxf(vp_size.x - 40.0, 480.0))
 			target.y = minf(target.y, maxf(vp_size.y - 40.0, 360.0))

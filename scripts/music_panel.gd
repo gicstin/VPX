@@ -59,14 +59,16 @@ func _process(delta: float) -> void:
 
 func place(target: Camera3D) -> void:
 	if placed_by_user and anchor != null:
-		global_transform = anchor.global_transform * placement
+		var world := anchor.global_transform * placement
+		global_transform = Transform3D(world.basis.orthonormalized().scaled(Vector3.ONE * Settings.ui_size), world.origin)
 		return
 	super.place(target)
 
 
 func begin_grab(controller: XRController3D) -> void:
 	grab_controller = controller
-	grab_offset = (controller.aim_transform() as Transform3D).affine_inverse() * global_transform
+	var unscaled := Transform3D(global_basis.orthonormalized(), global_position)
+	grab_offset = (controller.aim_transform() as Transform3D).affine_inverse() * unscaled
 
 
 func end_grab() -> void:
@@ -74,7 +76,8 @@ func end_grab() -> void:
 		return
 	grab_controller = null
 	if anchor != null:
-		placement = anchor.global_transform.affine_inverse() * global_transform
+		var unscaled := Transform3D(global_basis.orthonormalized(), global_position)
+		placement = anchor.global_transform.affine_inverse() * unscaled
 		placed_by_user = true
 
 
@@ -85,8 +88,10 @@ func reset_placement() -> void:
 
 
 func _follow_grab() -> void:
+	var saved_scale := scale
 	var target: Transform3D = grab_controller.aim_transform() * grab_offset
 	global_position = target.origin
 	var away := global_position - camera.global_position
 	if away.length_squared() > 0.0001:
 		look_at(global_position + away, frame.y)
+	scale = saved_scale

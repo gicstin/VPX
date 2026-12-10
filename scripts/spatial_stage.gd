@@ -1,6 +1,9 @@
 class_name SpatialStage
 extends PanelContainer
 
+signal calibrate_center_requested
+signal reset_center_requested
+
 const SPEAKERS := [
 	["C", 0.0, 0.0],
 	["FR", 32.0, 1.0],
@@ -122,6 +125,8 @@ var heading_label: Label
 var preset_label: Label
 var yaw_label: Label
 var gain_label: Label
+var calibrate_button: Button
+var reset_button: Button
 var live_yaw := 0.0
 
 
@@ -155,6 +160,26 @@ func _ready() -> void:
 	gain_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	VpxTheme.apply_tabular_numerals(gain_label)
 	info.add_child(gain_label)
+	var cal_row := HBoxContainer.new()
+	cal_row.add_theme_constant_override("separation", 8)
+	info.add_child(cal_row)
+	calibrate_button = Button.new()
+	calibrate_button.text = "Set Center"
+	calibrate_button.icon = VpxTheme.icon("recenter", 20)
+	calibrate_button.custom_minimum_size.y = VpxTheme.min_hit()
+	calibrate_button.size_flags_horizontal = SIZE_EXPAND_FILL
+	calibrate_button.focus_mode = FOCUS_NONE
+	Tooltips.set_text(calibrate_button, "Look forward and click to calibrate your current facing direction as Center (0°)")
+	calibrate_button.pressed.connect(calibrate_center_requested.emit)
+	cal_row.add_child(calibrate_button)
+	reset_button = Button.new()
+	reset_button.text = "Reset"
+	reset_button.icon = VpxTheme.icon("reset", 20)
+	reset_button.custom_minimum_size.y = VpxTheme.min_hit()
+	reset_button.focus_mode = FOCUS_NONE
+	Tooltips.set_text(reset_button, "Reset spatial center calibration and preview to screen center")
+	reset_button.pressed.connect(reset_center_requested.emit)
+	cal_row.add_child(reset_button)
 	Settings.changed.connect(_sync)
 	_sync()
 	set_process(is_visible_in_tree())
@@ -169,10 +194,53 @@ func set_head_yaw(radians: float) -> void:
 	live_yaw = radians
 
 
+func snap_head_yaw(radians: float) -> void:
+	live_yaw = radians
+	if radar != null:
+		radar.head_yaw = radians
+		radar.queue_redraw()
+	_update_yaw_label()
+
+
+func clear_preview() -> void:
+	if radar != null:
+		radar.preview_yaw = 0.0
+		radar.queue_redraw()
+	_update_yaw_label()
+	_sync_calibration_buttons()
+
+
+func _update_yaw_label() -> void:
+	if yaw_label == null or radar == null:
+		return
+	var total_deg := roundi(rad_to_deg(wrapf(radar.head_yaw + radar.preview_yaw, -PI, PI)))
+	var cal_note := " · Calibrated %+.0f°" % Settings.spatial_yaw_offset if absf(Settings.spatial_yaw_offset) > 0.05 else ""
+	var prev_note := " (preview)" if absf(radar.preview_yaw) > 0.01 else ""
+	var next_yaw := "Head orientation: %+d°%s%s" % [total_deg, cal_note, prev_note]
+	if yaw_label.text != next_yaw:
+		yaw_label.text = next_yaw
+
+
+func _sync_calibration_buttons() -> void:
+	if reset_button == null:
+		return
+	var has_offset := absf(Settings.spatial_yaw_offset) > 0.05
+	var has_preview := radar != null and absf(radar.preview_yaw) > 0.01
+	reset_button.disabled = not has_offset and not has_preview
+
+
 func refresh_profile() -> void:
 	add_theme_stylebox_override("panel", _card_style())
 	if radar != null:
 		radar.custom_minimum_size = Vector2(232, 200) if VpxTheme.is_vr() else Vector2(196, 174)
+	var hit := VpxTheme.min_hit()
+	var icon_sz := 22 if VpxTheme.is_vr() else 18
+	if calibrate_button != null:
+		calibrate_button.custom_minimum_size.y = hit
+		calibrate_button.icon = VpxTheme.icon("recenter", icon_sz)
+	if reset_button != null:
+		reset_button.custom_minimum_size.y = hit
+		reset_button.icon = VpxTheme.icon("reset", icon_sz)
 
 
 func _card_style() -> StyleBoxFlat:
@@ -193,6 +261,8 @@ func _sync() -> void:
 		float(values.get("lfe_gain", 1.0)),
 		float(values.get("bass_db", 0.0)),
 	]
+	_update_yaw_label()
+	_sync_calibration_buttons()
 	radar.queue_redraw()
 
 
@@ -209,8 +279,6 @@ func _process(delta: float) -> void:
 	radar.left_level = lerpf(radar.left_level, target_l, rate)
 	radar.right_level = lerpf(radar.right_level, target_r, rate)
 	radar.head_yaw = lerpf(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
-	var total_deg := roundi(rad_to_deg(wrapf(radar.head_yaw + radar.preview_yaw, -PI, PI)))
-	var next_yaw := "Head orientation: %+d°%s" % [total_deg, " (preview)" if absf(radar.preview_yaw) > 0.01 else ""]
-	if yaw_label.text != next_yaw:
-		yaw_label.text = next_yaw
+	_update_yaw_label()
+	_sync_calibration_buttons()
 	radar.queue_redraw()

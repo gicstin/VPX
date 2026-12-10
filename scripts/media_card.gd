@@ -114,8 +114,8 @@ static var _thumb_bg_styles := {}
 static var _star_style_key := ""
 static var _star_styles := {}
 var _hover_thumb_mat: ShaderMaterial
-var scrub_bar: ColorRect
-var scrub_fill: ColorRect
+var scrub_bar: Panel
+var scrub_fill: Panel
 var scrub_badge: PanelContainer
 var scrub_label: Label
 var previews_source: Node
@@ -786,6 +786,7 @@ func _apply_thumbnail(texture: Texture2D, media: String) -> void:
 		thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	else:
 		thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	_sync_thumb_material()
 
 
 static func _media_icon(media: String) -> String:
@@ -825,41 +826,43 @@ func _thumb_frame(frame_size: Vector2, icon_size: int) -> Control:
 	thumb.set_anchors_preset(PRESET_FULL_RECT)
 	thumb.resized.connect(_sync_thumb_material)
 	thumb_bg.add_child(thumb)
-	_sync_thumb_material()
 	if layout == Layout.CARD:
 		if _sheen_tex == null:
 			var g := Gradient.new()
-			g.colors = PackedColorArray([Color(0.88, 0.95, 1.0, 0.55), Color(0.88, 0.95, 1.0, 0.0)])
+			g.offsets = PackedFloat32Array([0.0, 0.36, 1.0])
+			g.colors = PackedColorArray([Color(0.88, 0.95, 1.0, 0.55), Color(0.88, 0.95, 1.0, 0.0), Color(0.88, 0.95, 1.0, 0.0)])
 			_sheen_tex = GradientTexture2D.new()
 			_sheen_tex.gradient = g
 			_sheen_tex.fill_from = Vector2(0.0, 0.0)
 			_sheen_tex.fill_to = Vector2(0.0, 1.0)
 			_sheen_tex.width = 4
-			_sheen_tex.height = 48
+			_sheen_tex.height = 96
 		hover_sheen = TextureRect.new()
 		hover_sheen.mouse_filter = MOUSE_FILTER_IGNORE
 		hover_sheen.texture = _sheen_tex
 		hover_sheen.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		hover_sheen.stretch_mode = TextureRect.STRETCH_SCALE
-		hover_sheen.set_anchors_preset(PRESET_TOP_WIDE)
-		hover_sheen.offset_bottom = 52
+		hover_sheen.set_anchors_preset(PRESET_FULL_RECT)
 		hover_sheen.modulate.a = 0.0
 		hover_sheen.visible = false
 		thumb_bg.add_child(hover_sheen)
-		scrub_bar = ColorRect.new()
+		scrub_bar = Panel.new()
 		scrub_bar.mouse_filter = MOUSE_FILTER_IGNORE
 		scrub_bar.set_anchors_preset(PRESET_BOTTOM_WIDE)
-		scrub_bar.offset_top = -5
-		scrub_bar.color = Color(0.0, 0.0, 0.0, 0.55)
+		scrub_bar.offset_left = 8
+		scrub_bar.offset_right = -8
+		scrub_bar.offset_top = -10
+		scrub_bar.offset_bottom = -5
+		scrub_bar.add_theme_stylebox_override("panel", VpxTheme.flat(Color(0.0, 0.0, 0.0, 0.6), 3, 0, 0))
 		scrub_bar.visible = false
 		thumb_bg.add_child(scrub_bar)
-		scrub_fill = ColorRect.new()
+		scrub_fill = Panel.new()
 		scrub_fill.mouse_filter = MOUSE_FILTER_IGNORE
 		scrub_fill.anchor_left = 0.0
 		scrub_fill.anchor_top = 0.0
 		scrub_fill.anchor_bottom = 1.0
 		scrub_fill.anchor_right = 0.0
-		scrub_fill.color = VpxTheme.ACCENT_HOVER
+		scrub_fill.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.ACCENT_HOVER, 3, 0, 0))
 		scrub_bar.add_child(scrub_fill)
 		scrub_badge = PanelContainer.new()
 		scrub_badge.theme_type_variation = &"Badge"
@@ -877,12 +880,13 @@ func _thumb_frame(frame_size: Vector2, icon_size: int) -> Control:
 	progress.max_value = 1.0
 	progress.step = 0.0
 	progress.set_anchors_preset(PRESET_BOTTOM_WIDE)
-	progress.offset_top = -4
-	progress.offset_left = 0
-	progress.offset_right = 0
-	progress.offset_bottom = 0
+	progress.offset_top = -9
+	progress.offset_left = 8
+	progress.offset_right = -8
+	progress.offset_bottom = -5
 	progress.visible = false
 	thumb_bg.add_child(progress)
+	_sync_thumb_material()
 	return box
 
 
@@ -939,15 +943,16 @@ static func _thumb_bg_style(radius: int) -> StyleBoxFlat:
 	return _thumb_bg_styles[radius]
 
 
-static func _shared_thumb_material(bounds: Vector2, radius: int) -> ShaderMaterial:
-	var key := Vector3i(maxi(roundi(bounds.x), 1), maxi(roundi(bounds.y), 1), radius)
+static func _shared_thumb_material(bounds: Vector2, radius: int, offset := Vector2.ZERO) -> ShaderMaterial:
+	var key := "%d:%d:%d:%d:%d" % [maxi(roundi(bounds.x), 1), maxi(roundi(bounds.y), 1), roundi(offset.x), roundi(offset.y), radius]
 	var mat: ShaderMaterial = _thumb_materials.get(key)
 	if mat == null:
-		if _thumb_materials.size() > 32:
+		if _thumb_materials.size() > 64:
 			_thumb_materials.clear()
 		mat = ShaderMaterial.new()
 		mat.shader = RoundedArtworkShader
-		mat.set_shader_parameter("bounds", Vector2(key.x, key.y))
+		mat.set_shader_parameter("bounds", Vector2(maxi(roundi(bounds.x), 1), maxi(roundi(bounds.y), 1)))
+		mat.set_shader_parameter("rect_offset", offset)
 		mat.set_shader_parameter("corner_radius", float(radius))
 		mat.set_shader_parameter("zoom", 1.0)
 		_thumb_materials[key] = mat
@@ -957,13 +962,25 @@ static func _shared_thumb_material(bounds: Vector2, radius: int) -> ShaderMateri
 func _sync_thumb_material(zoom := -1.0) -> void:
 	if thumb == null:
 		return
-	var bounds := thumb.size
-	if bounds.x < 1.0 or bounds.y < 1.0:
-		bounds = frame.custom_minimum_size if frame != null and frame.custom_minimum_size.x >= 1.0 else Vector2(card_width() - INSET * 2, (card_width() - INSET * 2) / THUMB_ASPECT)
-	var effective_zoom := zoom if zoom > 0.0 else lerpf(1.0, HOVER_ZOOM, hover_amount)
+	var full_bounds := thumb.size
+	if full_bounds.x < 1.0 or full_bounds.y < 1.0:
+		full_bounds = frame.custom_minimum_size if frame != null and frame.custom_minimum_size.x >= 1.0 else Vector2(card_width() - INSET * 2, (card_width() - INSET * 2) / THUMB_ASPECT)
 	var radius := _thumb_radius()
+	if hover_sheen != null:
+		var sheen_mat := _shared_thumb_material(full_bounds, radius)
+		if hover_sheen.material != sheen_mat:
+			hover_sheen.material = sheen_mat
+	var bounds := full_bounds
+	var offset := Vector2.ZERO
+	if thumb.stretch_mode == TextureRect.STRETCH_KEEP_ASPECT_CENTERED and thumb.texture != null:
+		var tex_size := thumb.texture.get_size()
+		if tex_size.x > 0.0 and tex_size.y > 0.0:
+			var drawn := tex_size * minf(full_bounds.x / tex_size.x, full_bounds.y / tex_size.y)
+			offset = (full_bounds - drawn) * 0.5
+			bounds = drawn
+	var effective_zoom := zoom if zoom > 0.0 else lerpf(1.0, HOVER_ZOOM, hover_amount)
 	if is_equal_approx(effective_zoom, 1.0):
-		var shared := _shared_thumb_material(bounds, radius)
+		var shared := _shared_thumb_material(bounds, radius, offset)
 		if thumb.material != shared:
 			thumb.material = shared
 		return
@@ -971,6 +988,7 @@ func _sync_thumb_material(zoom := -1.0) -> void:
 		_hover_thumb_mat = ShaderMaterial.new()
 		_hover_thumb_mat.shader = RoundedArtworkShader
 	_hover_thumb_mat.set_shader_parameter("bounds", bounds)
+	_hover_thumb_mat.set_shader_parameter("rect_offset", offset)
 	_hover_thumb_mat.set_shader_parameter("corner_radius", float(radius))
 	_hover_thumb_mat.set_shader_parameter("zoom", effective_zoom)
 	if thumb.material != _hover_thumb_mat:

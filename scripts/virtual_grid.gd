@@ -153,7 +153,7 @@ func _sync_columns() -> void:
 		return
 	var min_card := MediaCard.card_width() * VpxTheme.text_size
 	var span := maxf(min_card + h_separation, 160.0)
-	var max_cols := 4 if VpxTheme.is_vr() else 6
+	var max_cols := 10
 	var min_cols := 1 if size.x < min_card * 2.0 + h_separation else 2
 	columns = clampi(floori((size.x + h_separation) / span), min_cols, max_cols)
 

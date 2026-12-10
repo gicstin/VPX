@@ -2,6 +2,7 @@ extends FloatPanel
 
 const SeekPreviews := preload("res://scripts/seek_previews.gd")
 const SeekMarks := preload("res://scripts/seek_marks.gd")
+const RoundedArtworkShader := preload("res://shaders/rounded_artwork.gdshader")
 const BAR_RECT := Rect2(48, 332, 1004, 10)
 const BAR_CENTER_Y := 337.0
 const HIT_RECT := Rect2(36, 293, 1028, 88)
@@ -71,10 +72,7 @@ func _ready() -> void:
 
 func _surface_box(radius: int) -> StyleBoxFlat:
 	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.28), 0.25)
-	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.88), border, 1, radius, 0, 0)
-	box.shadow_color = VpxTheme.SHADOW
-	box.shadow_size = 14
-	return box
+	return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.88), border, 1, radius, 0, 0)
 
 
 func _build() -> Control:
@@ -150,20 +148,26 @@ func _build() -> Control:
 	preview_panel.add_theme_stylebox_override("panel", _surface_box(16))
 	preview_panel.visible = false
 	root.add_child(preview_panel)
-	var image_back := ColorRect.new()
+	var image_back := Panel.new()
 	image_back.position = Vector2(15, 15)
 	image_back.size = Vector2(SeekPreviews.FRAME_SIZE)
-	image_back.color = VpxTheme.RAISED
+	image_back.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.RAISED, 10, 0, 0))
 	preview_panel.add_child(image_back)
+	var preview_mat := ShaderMaterial.new()
+	preview_mat.shader = RoundedArtworkShader
+	preview_mat.set_shader_parameter("bounds", image_back.size)
+	preview_mat.set_shader_parameter("corner_radius", 10.0)
 	preview_image = TextureRect.new()
 	preview_image.position = image_back.position
 	preview_image.size = image_back.size
+	preview_image.material = preview_mat
 	preview_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	preview_panel.add_child(preview_image)
 	preview_next_image = TextureRect.new()
 	preview_next_image.position = image_back.position
 	preview_next_image.size = image_back.size
+	preview_next_image.material = preview_mat
 	preview_next_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview_next_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	preview_next_image.visible = false
@@ -231,7 +235,8 @@ func hit_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 	var local_origin := quad.to_local(origin)
 	if local_origin.z <= 0.0:
 		return {"ok": false}
-	var local_direction := quad.global_basis.inverse() * direction
+	var ray_dir := direction.normalized()
+	var local_direction := quad.global_basis.inverse() * ray_dir
 	if absf(local_direction.z) < 0.0001:
 		return {"ok": false}
 	var distance_to_plane := -local_origin.z / local_direction.z

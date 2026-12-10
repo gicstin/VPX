@@ -3,7 +3,7 @@ extends RefCounted
 const VERSION := 2
 const MAX_BYTES := 16777216
 const LIMITS := {
-	"ui_size": [0.8, 1.25], "text_size": [1, 1.5],
+	"ui_size": [0.8, 1.25], "vr_panel_width": [Settings.VR_PANEL_SIZE_MIN, Settings.VR_PANEL_SIZE_MAX], "vr_panel_height": [Settings.VR_PANEL_SIZE_MIN, Settings.VR_PANEL_SIZE_MAX], "text_size": [1, 1.5], "spatial_yaw_offset": [-180, 180],
 	"music_visualizer_mode": [0, 2], "visualizer_preset": [0, Settings.VISUALIZER_PRESET_MAX], "visualizer_quality": [0, 3], "visualizer_grab_mode": [0, 2],
 	"visualizer_intensity": [0, 1.5], "visualizer_sensitivity": [0.5, 4], "visualizer_motion": [0, 1], "visualizer_zoom": [Settings.VISUALIZER_ZOOM_MIN, Settings.VISUALIZER_ZOOM_MAX], "visualizer_sync": [-0.25, 0.25],
 	"projection": [0, 5], "stereo": [0, 2], "alpha_mask": [0, 2], "background": [0, 4],

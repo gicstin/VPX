@@ -34,6 +34,7 @@ func _ready() -> void:
 	viewport.size_2d_override_stretch = true
 	viewport.disable_3d = true
 	viewport.transparent_bg = true
+	viewport.msaa_2d = SubViewport.MSAA_4X
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	add_child(viewport)
 	content = _build()
@@ -114,10 +115,12 @@ func place_above(other: FloatPanel, gap := 0.02) -> void:
 
 
 func place(camera: Camera3D) -> void:
+	var saved_scale := scale
 	var forward := level_forward(camera)
 	global_position = camera.global_position + forward * distance - frame.y * drop
 	look_at(global_position + forward, frame.y)
 	rotate_object_local(Vector3.RIGHT, deg_to_rad(tilt))
+	scale = saved_scale
 
 
 static func level_forward(camera: Node3D) -> Vector3:

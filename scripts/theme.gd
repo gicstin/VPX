@@ -414,8 +414,6 @@ static func nav_active_style(hovered := false) -> StyleBoxFlat:
 	var box := _nav_style(ACCENT_SOFT)
 	box.border_color = ACCENT_HOVER if hovered else ACCENT
 	box.set_border_width_all(1)
-	box.shadow_color = Color(ACCENT, 0.16)
-	box.shadow_size = 8
 	return box
 
 
@@ -431,11 +429,7 @@ static func elevated_bar_style(radius := -1, margin_h := -1, margin_v := -1) -> 
 	var mh := margin_h if margin_h >= 0 else pad
 	var mv := margin_v if margin_v >= 0 else pad
 	var border := RIM_BORDER.lerp(Color(ACCENT.r, ACCENT.g, ACCENT.b, 0.24), 0.35)
-	var box := outlined(Color(SURFACE_1, 0.92), border, 1, r, mh, mv)
-	box.shadow_color = SHADOW
-	box.shadow_size = 16
-	box.shadow_offset = Vector2(0, 4)
-	return box
+	return outlined(Color(SURFACE_1, 0.92), border, 1, r, mh, mv)
 
 
 static func focus_ring(radius := -1, reach := 4) -> StyleBoxFlat:
@@ -658,11 +652,7 @@ static func _icon_buttons(theme: Theme) -> void:
 		theme.set_stylebox(state, "ValueButton", hover(TRANSPARENT, r, 0, 0))
 	theme.set_type_variation("PlayButton", "Button")
 	var play_normal := flat(ACCENT, 40, 0, 0)
-	play_normal.shadow_color = Color(ACCENT, 0.32)
-	play_normal.shadow_size = 10
 	var play_hover := outlined(ACCENT_HOVER, ON_ACCENT, 3, 40, 0, 0)
-	play_hover.shadow_color = Color(ACCENT_HOVER, 0.44)
-	play_hover.shadow_size = 14
 	theme.set_stylebox("normal", "PlayButton", play_normal)
 	theme.set_stylebox("hover", "PlayButton", play_hover)
 	theme.set_stylebox("pressed", "PlayButton", flat(ACCENT_HOVER, 40, 0, 0))
@@ -708,14 +698,8 @@ static func _cards(theme: Theme) -> void:
 	theme.set_type_variation("Card", "Button")
 	var card_normal := outlined(Color(SURFACE_2, 0.88), RIM_BORDER, 1, r_card, 0, 0)
 	var card_hover := outlined(Color(SURFACE_3, 0.96), ACCENT_HOVER, 2, r_card, 0, 0)
-	card_hover.shadow_color = Color(ACCENT, 0.22)
-	card_hover.shadow_size = 12
 	var card_pressed := outlined(ACCENT_SOFT, ACCENT, 2, r_card, 0, 0)
-	card_pressed.shadow_color = Color(ACCENT, 0.28)
-	card_pressed.shadow_size = 14
 	var card_hover_pressed := outlined(ACCENT_SOFT, ACCENT_HOVER, 2, r_card, 0, 0)
-	card_hover_pressed.shadow_color = Color(ACCENT_HOVER, 0.34)
-	card_hover_pressed.shadow_size = 16
 	theme.set_stylebox("normal", "Card", card_normal)
 	theme.set_stylebox("hover", "Card", card_hover)
 	theme.set_stylebox("pressed", "Card", card_pressed)
@@ -812,8 +796,8 @@ static func _progress(theme: Theme) -> void:
 	theme.set_stylebox("background", "ProgressBar", flat(TRACK, 3, 0, 0))
 	theme.set_stylebox("fill", "ProgressBar", flat(ACCENT, 3, 0, 0))
 	theme.set_type_variation("ResumeBar", "ProgressBar")
-	theme.set_stylebox("background", "ResumeBar", flat(SCRIM, 0, 0, 0))
-	theme.set_stylebox("fill", "ResumeBar", flat(ACCENT, 0, 0, 0))
+	theme.set_stylebox("background", "ResumeBar", flat(SCRIM, 3, 0, 0))
+	theme.set_stylebox("fill", "ResumeBar", flat(ACCENT, 3, 0, 0))
 
 
 static func _file_dialog(theme: Theme) -> void:
@@ -869,15 +853,11 @@ static func _panels(theme: Theme) -> void:
 	theme.set_stylebox("panel", "PanelContainer", outlined(Color(SURFACE_1, 0.90), RIM_BORDER, 1, radius_lg(), pad, pad))
 	theme.set_type_variation("Sheet", "PanelContainer")
 	var sheet := outlined(Color(SURFACE_0, SHEET_ALPHA), BORDER_STRONG, 1, radius_sheet(), 0, 0)
-	sheet.shadow_color = SHADOW
-	sheet.shadow_size = 24
 	theme.set_stylebox("panel", "Sheet", sheet)
 	theme.set_type_variation("Rail", "PanelContainer")
 	theme.set_stylebox("panel", "Rail", flat(TRANSPARENT, 0, 0, 0))
 	theme.set_type_variation("RailOverlay", "Panel")
 	var rail_overlay := outlined(Color(SURFACE_0, 0.94), RIM_BORDER, 1, radius_lg(), 0, 0)
-	rail_overlay.shadow_color = SHADOW
-	rail_overlay.shadow_size = 18
 	theme.set_stylebox("panel", "RailOverlay", rail_overlay)
 	theme.set_type_variation("Group", "PanelContainer")
 	theme.set_stylebox("panel", "Group", section_card_style())
@@ -899,8 +879,6 @@ static func _dialogs(theme: Theme) -> void:
 		theme.set_color("title_outline_modulate", type, TRANSPARENT)
 	theme.set_type_variation("TooltipSurface", "PanelContainer")
 	var tooltip := outlined(SURFACE, BORDER, 1, radius_md(), 14, 10)
-	tooltip.shadow_color = SHADOW
-	tooltip.shadow_size = 8
 	theme.set_stylebox("panel", "TooltipSurface", tooltip)
 	theme.set_type_variation("TooltipLabel", "Label")
 	theme.set_font_size("font_size", "TooltipLabel", font_small())

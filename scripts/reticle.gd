@@ -9,6 +9,10 @@ var last_motion := -10.0
 
 func _input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion:
+		if event.position.x < 0.0 or event.position.y < 0.0:
+			last_motion = -10.0
+			visible = false
+			return
 		pointer = event.position
 		last_motion = Time.get_ticks_msec() / 1000.0
 		queue_redraw()

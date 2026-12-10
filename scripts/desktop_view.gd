@@ -238,10 +238,11 @@ func _process(delta: float) -> void:
 	_fit_camera(window)
 	_update_cursor(delta)
 	osd_cooldown -= delta
-	if osd.visible and not panel.visible and not preview_panel.visible and Settings.seek_previews:
+	var radial_open: bool = main.radial_menu != null and main.radial_menu.active
+	if osd.visible and not panel.visible and not radial_open and not preview_panel.visible and Settings.seek_previews:
 		_update_seek_preview(get_viewport().get_mouse_position())
 	if preview_panel.visible:
-		if not Settings.seek_previews or not osd.visible or panel.visible or previews.path != player.current_path:
+		if not Settings.seek_previews or not osd.visible or panel.visible or radial_open or previews.path != player.current_path:
 			_hide_seek_preview()
 		else:
 			osd.remaining = maxf(osd.remaining, 0.5)
@@ -378,7 +379,8 @@ func _fit_camera(window: Vector2) -> void:
 func _update_cursor(delta: float) -> void:
 	idle += delta
 	var over_title: bool = title_bar != null and title_bar.is_pointer_over_bar()
-	var hide: bool = not over_title and not panel.visible and not player.is_image() and not player.is_music_mode() and not player.paused and player.is_playing() and idle > CURSOR_IDLE_SECONDS
+	var radial_open: bool = main.radial_menu != null and main.radial_menu.active
+	var hide: bool = not over_title and not panel.visible and not radial_open and not player.is_image() and not player.is_music_mode() and not player.paused and player.is_playing() and idle > CURSOR_IDLE_SECONDS
 	var mode := Input.MOUSE_MODE_HIDDEN if hide else Input.MOUSE_MODE_VISIBLE
 	if Input.mouse_mode != mode:
 		Input.mouse_mode = mode
@@ -415,15 +417,20 @@ func handle_input(event: InputEvent) -> bool:
 		return true
 	if main.radial_menu != null and main.radial_menu.active and radial_rect != null:
 		var center := radial_rect.position + radial_rect.size * 0.5
-		var radius := maxf(radial_rect.size.x * 0.44, 1.0)
+		var radius := maxf(radial_rect.size.x * 0.405, 1.0)
 		var delta_v := (mouse.position - center) / radius
-		main.radial_menu.select_vector(Vector2(delta_v.x, -delta_v.y))
+		main.radial_menu.aim_from_2d(Vector2(delta_v.x, -delta_v.y))
 		var mb := mouse as InputEventMouseButton
 		if mb != null and mb.pressed:
 			if mb.button_index == MOUSE_BUTTON_LEFT:
-				main.radial_menu.confirm_wheel()
+				main.radial_menu.trigger_selected()
 			elif mb.button_index == MOUSE_BUTTON_RIGHT:
-				main.radial_menu.cancel_wheel()
+				if main.radial_menu.can_go_back():
+					main.radial_menu.go_back()
+				else:
+					main.radial_menu.cancel_wheel()
+			elif mb.button_index == MOUSE_BUTTON_MIDDLE:
+				main.radial_menu.grip_selected()
 		return true
 	if panel.is_open() or menu_pressed:
 		return _menu_input(mouse)
