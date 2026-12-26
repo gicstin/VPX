@@ -3,6 +3,12 @@ extends Control
 signal selected(page: Control, target: Control, heading: Control)
 signal keyboard_requested
 
+const UILazy := preload("res://scripts/ui_lazy.gd")
+const FADE_RATE := 22.0
+
+var shade: ColorRect
+var dock: MarginContainer
+var stack: VBoxContainer
 var frame: PanelContainer
 var close_button: Button
 var keyboard_button: Button
@@ -11,23 +17,67 @@ var results: VBoxContainer
 var status: Label
 var entries: Array[Dictionary] = []
 var pages: Control
+var previous_focus: WeakRef
+var _built := false
+var _reveal := 1.0
 
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	z_index = 90
+	z_index = 102
+	set_process(false)
 	hide()
-	var shade := ColorRect.new()
-	shade.color = VpxTheme.SCRIM
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_RESIZED and _built and visible:
+		_fit_viewport()
+
+
+func _process(delta: float) -> void:
+	if not visible or _reveal >= 1.0:
+		set_process(false)
+		return
+	_reveal = lerpf(_reveal, 1.0, 1.0 - exp(-delta * FADE_RATE))
+	if 1.0 - _reveal < 0.01:
+		_reveal = 1.0
+	if shade != null:
+		shade.modulate.a = _reveal
+	if frame != null:
+		frame.modulate.a = _reveal
+	if _reveal >= 1.0:
+		set_process(false)
+
+
+func _ensure_ui() -> void:
+	if _built:
+		return
+	_built = true
+	shade = ColorRect.new()
+	shade.color = VpxTheme.MODAL_SCRIM
 	shade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	shade.mouse_filter = MOUSE_FILTER_STOP
+	shade.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+			close()
+			get_viewport().set_input_as_handled())
 	add_child(shade)
-	var center := CenterContainer.new()
-	center.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	add_child(center)
+	dock = MarginContainer.new()
+	dock.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	dock.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(dock)
+	stack = VBoxContainer.new()
+	stack.size_flags_horizontal = SIZE_EXPAND_FILL
+	stack.size_flags_vertical = SIZE_EXPAND_FILL
+	stack.alignment = BoxContainer.ALIGNMENT_BEGIN
+	stack.mouse_filter = MOUSE_FILTER_IGNORE
+	dock.add_child(stack)
 	frame = PanelContainer.new()
-	frame.custom_minimum_size = Vector2(1040, 680) if VpxTheme.is_vr() else Vector2(860, 560)
-	frame.add_theme_stylebox_override("panel", VpxTheme.elevated_bar_style(22, 24, 20))
-	center.add_child(frame)
+	frame.size_flags_horizontal = SIZE_SHRINK_CENTER
+	frame.size_flags_vertical = SIZE_SHRINK_BEGIN
+	frame.mouse_filter = MOUSE_FILTER_STOP
+	frame.add_theme_stylebox_override("panel", _palette_style())
+	stack.add_child(frame)
 	var body := VBoxContainer.new()
 	body.add_theme_constant_override("separation", VpxTheme.gap_inner())
 	frame.add_child(body)
@@ -40,7 +90,7 @@ func _ready() -> void:
 	close_button = Button.new()
 	close_button.text = "Close"
 	close_button.custom_minimum_size.y = VpxTheme.min_hit()
-	close_button.pressed.connect(self.close)
+	close_button.pressed.connect(func() -> void: close())
 	header.add_child(close_button)
 	var input := HBoxContainer.new()
 	input.add_theme_constant_override("separation", VpxTheme.gap_inner())
@@ -80,10 +130,38 @@ func _ready() -> void:
 	margin.add_child(results)
 
 
+func _fit_viewport() -> void:
+	if frame == null or dock == null:
+		return
+	var top_margin := 56 if VpxTheme.is_vr() else 42
+	dock.add_theme_constant_override("margin_top", top_margin)
+	dock.add_theme_constant_override("margin_left", 24)
+	dock.add_theme_constant_override("margin_right", 24)
+	dock.add_theme_constant_override("margin_bottom", 28)
+	var preferred := Vector2(1040.0, 660.0) if VpxTheme.is_vr() else Vector2(820.0, 520.0)
+	var vp := get_viewport()
+	if vp != null:
+		var sub := vp as SubViewport
+		var vp_size := Vector2(sub.size_2d_override) if sub != null and sub.size_2d_override != Vector2i.ZERO else Vector2(vp.get_visible_rect().size)
+		if vp_size.x > 0.0 and vp_size.y > 0.0:
+			preferred.x = minf(preferred.x, maxf(vp_size.x - 48.0, 360.0))
+			preferred.y = minf(preferred.y, maxf(vp_size.y - float(top_margin) - 28.0, 280.0))
+	frame.custom_minimum_size = preferred
+
+
+func _palette_style() -> StyleBoxFlat:
+	var border := VpxTheme.RIM_BORDER.lerp(Color(VpxTheme.ACCENT.r, VpxTheme.ACCENT.g, VpxTheme.ACCENT.b, 0.24), 0.35)
+	var box := VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.97), border, 1, 22, 24, 20)
+	box.shadow_color = Color(0.0, 0.0, 0.0, 0.50)
+	box.shadow_size = 24
+	box.shadow_offset = Vector2(0.0, 8.0)
+	return box
+
+
 func refresh_profile() -> void:
 	if frame != null:
-		frame.custom_minimum_size = Vector2(1040, 680) if VpxTheme.is_vr() else Vector2(860, 560)
-		frame.add_theme_stylebox_override("panel", VpxTheme.elevated_bar_style(22, 24, 20))
+		frame.add_theme_stylebox_override("panel", _palette_style())
+		_fit_viewport()
 	if close_button != null:
 		close_button.custom_minimum_size.y = VpxTheme.min_hit()
 	if field != null:
@@ -95,24 +173,45 @@ func refresh_profile() -> void:
 
 
 func open(source: Control) -> void:
-	pages = source
-	entries.clear()
-	for page: Control in pages.get_children():
-		if page.name != "Library":
-			_index(page, page)
+	_ensure_ui()
+	UILazy.flush_tree(source)
+	if pages != source or entries.is_empty():
+		pages = source
+		entries.clear()
+		for page: Control in pages.get_children():
+			if page.name != "Library":
+				_index(page, page)
+	var focus := get_viewport().gui_get_focus_owner()
+	if focus != null and not is_ancestor_of(focus):
+		previous_focus = weakref(focus)
+	_fit_viewport()
 	_refresh()
+	_reveal = 0.0
+	shade.modulate.a = 0.0
+	frame.modulate.a = 0.0
 	show()
+	set_process(true)
 	field.grab_focus()
 
 
-func close() -> void:
+func close(restore_focus := true) -> void:
+	set_process(false)
+	if not _built:
+		hide()
+		return
 	var focus := get_viewport().gui_get_focus_owner()
 	if focus != null and is_ancestor_of(focus):
 		focus.release_focus()
 	hide()
+	if restore_focus and previous_focus != null:
+		var prev := previous_focus.get_ref() as Control
+		if is_instance_valid(prev) and prev.is_visible_in_tree():
+			prev.grab_focus()
+	previous_focus = null
 
 
 func set_query(text: String) -> void:
+	_ensure_ui()
 	field.text = text
 	field.caret_column = text.length()
 	_refresh()
@@ -126,28 +225,35 @@ func _index(node: Node, page: Control) -> void:
 		if is_section and i + 1 < children.size():
 			var target := children[i + 1] as Control
 			if target != null:
-				var terms := _terms(target, true)
+				var summary_parts: Array[String] = []
+				var term_parts: Array[String] = []
+				_collect_terms(target, summary_parts, term_parts)
 				var title: String = child.text.capitalize()
-				entries.append({"page": page, "target": target, "heading": child, "title": title, "summary": _terms(target), "text": _normalize(str(page.get_meta("settings_path", page.name)) + " " + str(page.name) + " " + title + " " + terms)})
+				entries.append({"page": page, "target": target, "heading": child, "title": title, "summary": " · ".join(PackedStringArray(summary_parts)), "text": _normalize(str(page.get_meta("settings_path", page.name)) + " " + str(page.name) + " " + title + " " + " ".join(PackedStringArray(term_parts)))})
 		_index(child, page)
 
 
-func _terms(node: Node, include_keys := false) -> String:
-	var parts := PackedStringArray()
+func _collect_terms(node: Node, summary_parts: Array[String], term_parts: Array[String]) -> void:
 	if node is SettingRow:
-		parts.append(node.title)
-		if include_keys:
-			parts.append(String(node.setting).replace("_", " "))
-			if node is Choice or node is Dropdown:
-				parts.append(" ".join(node.options))
-		return " ".join(parts)
+		summary_parts.append(node.title)
+		term_parts.append(node.title)
+		term_parts.append(String(node.setting).replace("_", " "))
+		if node is Choice or node is Dropdown:
+			term_parts.append(" ".join(node.options))
+		return
 	elif node is Label or node is BaseButton:
-		parts.append(node.text)
+		if not node.text.is_empty():
+			summary_parts.append(node.text)
+			term_parts.append(node.text)
 	for child in node.get_children():
-		var text := _terms(child, include_keys)
-		if not text.is_empty():
-			parts.append(text)
-	return (" " if include_keys else " · ").join(parts)
+		_collect_terms(child, summary_parts, term_parts)
+
+
+func _terms(node: Node, include_keys := false) -> String:
+	var summary_parts: Array[String] = []
+	var term_parts: Array[String] = []
+	_collect_terms(node, summary_parts, term_parts)
+	return " ".join(PackedStringArray(term_parts)) if include_keys else " · ".join(PackedStringArray(summary_parts))
 
 
 func _normalize(text: String) -> String:
@@ -155,7 +261,7 @@ func _normalize(text: String) -> String:
 
 
 func _is_accordion_group(node: Control) -> bool:
-	return node is PanelContainer and node.get_child_count() > 0 and node.get_child(0).has_meta("accordion_header")
+	return node.has_meta("accordion_header") or (node is PanelContainer and node.get_child_count() > 0 and node.get_child(0).has_meta("accordion_header"))
 
 
 func _available(target: Control, page: Control) -> bool:
@@ -239,7 +345,7 @@ func _refresh() -> void:
 		button.disabled = not available
 		button.pressed.connect(func() -> void:
 			expand_ancestors(target, page)
-			close()
+			close(false)
 			selected.emit(page, target, heading))
 		results.add_child(button)
 		count += 1

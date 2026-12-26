@@ -15,6 +15,7 @@ var ratings := {}
 var dirty := false
 var save_timer := 0.0
 var writer: Thread
+var bookmark_rev := 0
 
 
 func _ready() -> void:
@@ -22,6 +23,7 @@ func _ready() -> void:
 	_import_legacy()
 	_index_favorites()
 	_index_ratings()
+	set_process(dirty or writer != null)
 
 
 func is_favorite(path: String) -> bool:
@@ -141,12 +143,15 @@ func recent_folders(limit: int) -> PackedStringArray:
 
 
 func forget_recent(path: String) -> bool:
-	var entry: Dictionary = entries.get(path, {})
+	if not entries.has(path):
+		return false
+	var entry: Dictionary = (entries[path] as Dictionary).duplicate()
 	if entry.has("folder_visited"):
 		entry["is_directory"] = true
 	var touched := entry.erase("played")
 	touched = entry.erase("folder_visited") or touched
 	if touched:
+		entries[path] = entry
 		_mark_dirty()
 	return touched
 
@@ -160,37 +165,57 @@ func clear_recent() -> int:
 
 
 func get_pref(path: String, key: String, default: Variant = null) -> Variant:
-	var entry: Dictionary = entries.get(path, {})
-	return entry.get(key, default)
+	var entry: Variant = entries.get(path)
+	return entry.get(key, default) if entry is Dictionary else default
 
 
 func set_pref(path: String, key: String, value: Variant) -> void:
 	if path.is_empty():
 		return
-	var entry: Dictionary = entries.get(path, {})
+	var entry: Dictionary = (entries.get(path, {}) as Dictionary).duplicate()
 	entry[key] = value
 	entry["seen"] = Time.get_unix_time_from_system()
 	entries[path] = entry
+	if key == "bookmarks":
+		bookmark_rev += 1
 	_mark_dirty()
 
 
 func erase_pref(path: String, key: String) -> void:
 	if path not in entries:
 		return
-	entries[path].erase(key)
+	var entry: Dictionary = (entries[path] as Dictionary).duplicate()
+	entry.erase(key)
+	entries[path] = entry
+	if key == "bookmarks":
+		bookmark_rev += 1
 	_mark_dirty()
 
 
 func forget(path: String) -> void:
-	if entries.erase(path):
+	var changed := entries.erase(path)
+	if changed:
+		bookmark_rev += 1
+	changed = favorites.erase(path) or changed
+	if ratings.erase(path):
+		changed = true
+		rating_changed.emit(path, 0)
+	if changed:
 		_mark_dirty()
 
 
 func rekey_paths(mapping: Dictionary) -> void:
+	var staged := {}
 	for old: String in mapping:
-		if entries.has(old):
-			entries[mapping[old]] = _replace_paths(entries[old], mapping)
-			entries.erase(old)
+		var next_path: String = str(mapping[old])
+		if old == next_path or not entries.has(old):
+			continue
+		staged[next_path] = _replace_paths(entries[old], mapping)
+		entries.erase(old)
+	for next_path: String in staged:
+		entries[next_path] = staged[next_path]
+	if not staged.is_empty():
+		bookmark_rev += 1
 	favorites.clear()
 	_index_favorites()
 	ratings.clear()
@@ -218,17 +243,22 @@ func clear() -> void:
 	entries.clear()
 	favorites.clear()
 	ratings.clear()
+	bookmark_rev += 1
 	_mark_dirty()
 
 
 func _mark_dirty() -> void:
 	dirty = true
 	save_timer = 0.0
+	set_process(true)
 
 
 func _process(delta: float) -> void:
 	if writer != null and not writer.is_alive():
 		_finish_writer()
+	if not dirty and writer == null:
+		set_process(false)
+		return
 	if not dirty or writer != null:
 		return
 	save_timer += delta
@@ -258,7 +288,7 @@ func save() -> Error:
 func _save_async() -> void:
 	_prune()
 	dirty = false
-	var snapshot := {"version": 1, "files": entries.duplicate(true)}
+	var snapshot := {"version": 1, "files": entries.duplicate()}
 	writer = Thread.new()
 	writer.start(_write_snapshot.bind(snapshot))
 

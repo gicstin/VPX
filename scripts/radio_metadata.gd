@@ -143,8 +143,6 @@ func _refresh() -> void:
 			_download_art(url, generation, artwork_serial)
 		elif not embedded.is_empty():
 			artwork = decode_art(embedded)
-	elif artwork == null and art_request == null and not url.is_empty():
-		_download_art(url, generation, artwork_serial)
 	if dirty:
 		changed.emit()
 

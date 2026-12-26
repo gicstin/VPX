@@ -68,14 +68,12 @@ func _run() -> void:
 	check(settings.spatial_preset == "Classic", "unknown presets are refused")
 
 	settings.set_spatial_value("bass_db", 3.0)
-	settings.apply("spatial_advanced", true)
 	settings.save_config()
 	check(settings.flush() == OK, "settings save")
 	settings.spatial_preset = "Current"
 	settings.spatial_overrides = {}
-	settings.spatial_advanced = false
 	settings.load_config()
-	check(settings.spatial_preset == "Classic" and settings.spatial_overrides == {"bass_db": 3.0} and settings.spatial_advanced, "preset, overrides and fine-tune state persist")
+	check(settings.spatial_preset == "Classic" and settings.spatial_overrides == {"bass_db": 3.0}, "preset and overrides persist")
 	check(settings.store_spatial_preset("Mine") == "" and settings.spatial_preset == "Mine" and settings.spatial_overrides.is_empty(), "Save as stores the merged values and selects the new preset")
 	var mine := SpatialPresets.preset_values("Mine")
 	check(mine["bass_db"] == 3.0 and mine["lfe_gain"] == 0.35 and mine["classic_shadow"], "stored preset keeps Classic values plus the override")
@@ -93,7 +91,6 @@ func _run() -> void:
 
 	check(ClassDB.class_exists("FFmpegVideoStreamPlayback") and ClassDB.class_has_method("FFmpegVideoStreamPlayback", "set_spatial_params"), "extension exposes set_spatial_params")
 
-	settings.apply("spatial_advanced", false)
 	var main = load("res://scenes/main.tscn").instantiate()
 	root.add_child(main)
 	await frames()
@@ -109,9 +106,9 @@ func _run() -> void:
 	check(settings.spatial_preset == "Classic" and picker.button.get_item_text(picker.button.selected) == "Classic", "choosing a preset in the picker applies it")
 	check(controls.update_button.disabled and controls.delete_button.disabled, "built-in presets cannot be updated or deleted")
 	check(not controls.advanced.visible, "fine-tune rows start hidden")
-	settings.apply("spatial_advanced", true)
+	controls.advanced_header.button_pressed = true
 	await frames()
-	check(controls.advanced.visible and controls.advanced.get_child_count() == 8, "fine-tune shows eight parameters")
+	check(controls.advanced.visible and controls.advanced.get_child_count() == 7, "fine-tune shows seven parameters")
 	var bass_row = null
 	for row in controls.advanced.get_children():
 		if row.get("key") == "bass_db":
@@ -123,11 +120,6 @@ func _run() -> void:
 	bass_row._reset_value()
 	await frames()
 	check(settings.spatial_overrides.is_empty() and not picker.button.get_item_text(picker.button.selected).ends_with("Modified"), "tapping the value restores the preset")
-	var normalize = controls.advanced.get_child(controls.advanced.get_child_count() - 1)
-	check(normalize.button.button_pressed, "downmix switch reflects Classic")
-	normalize.button.button_pressed = false
-	await frames()
-	check(settings.spatial_overrides == {"normalize_downmix": false}, "switch writes an override")
 	settings.select_spatial_preset("Current")
 
 	controls.name_requested.emit()
@@ -160,7 +152,7 @@ func _run() -> void:
 	var bounds := Rect2(Vector2.ZERO, main.ui.get_viewport().get_visible_rect().size)
 	check(bounds.encloses(rects[0]) or rects[0].position.x >= 0.0, "action buttons sit inside the window")
 
-	settings.apply("spatial_advanced", true)
+	controls.advanced_header.button_pressed = true
 	await frames()
 	var reference_stepper: Control = null
 	var reference_dropdown: Control = null

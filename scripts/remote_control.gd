@@ -126,6 +126,7 @@ func _drain(index: int) -> void:
 	while buffer.size() >= 4:
 		var length := buffer.decode_u32(0)
 		if length > MAX_MESSAGE:
+			clients[index].disconnect_from_host()
 			buffer = PackedByteArray()
 			break
 		if buffer.size() < 4 + length:

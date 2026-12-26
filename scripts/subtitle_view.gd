@@ -7,7 +7,7 @@ const SIDE_MARGIN := 0.06
 const EXTRA_BELOW := 0.45
 const CANVAS_WIDTH := 1920
 const CANVAS_MAX_HEIGHT := 2400
-const SUPERSAMPLE := 1.5
+const SUPERSAMPLE := 1.0
 const CURVE_SEGMENTS := 48
 const IMMERSIVE_FOV := 60.0
 const IMMERSIVE_ASPECT := 16.0 / 9.0
@@ -22,7 +22,6 @@ const OUTLINE_RATIO := 0.14
 const RENDER_PASSES := 2
 const EYE_DISTANCE := 0.063
 const MAX_LIFT := 0.65
-const AUTO_MARGIN := 0.06
 const LIFT_APPROACH := 4.5
 const LIFT_RECEDE := 2.5
 
@@ -42,6 +41,7 @@ var xr_layer: OpenXRCompositionLayer
 var xr_layer_kind := ""
 var xr_layer_native := false
 var xr_layer_unsupported := false
+var xr_unsupported_kinds := {}
 var shown_key := ""
 var picture := Vector2.ONE
 var canvas_size := Vector2i.ZERO
@@ -52,6 +52,13 @@ var render_passes := 0
 var size_format_key := ""
 var suppressed := false
 var lift := 0.0
+var _last_flat_curve := -1.0
+var _last_geom_key := Vector4.ZERO
+var _last_cue_ids := PackedInt32Array()
+var _last_fmt_proj := -1
+var _last_fmt_stereo := -1
+var _last_fmt_sub_size := -1.0
+var _last_label_style: Array = []
 var osd_clearance := 0.0
 var _shown_clearance := 0.0
 var _applied_clearance := -1.0
@@ -61,6 +68,7 @@ func _ready() -> void:
 	viewport = SubViewport.new()
 	viewport.set_meta("vpx_text_size_exempt", true)
 	viewport.disable_3d = true
+	viewport.gui_disable_input = true
 	viewport.transparent_bg = true
 	viewport.size_2d_override_stretch = true
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
@@ -127,21 +135,24 @@ func _make_label(grow: Control.GrowDirection) -> RichTextLabel:
 
 func _process(delta: float) -> void:
 	var screen_shown: bool = screen.visible or bool(screen.get("hidden_by_layer"))
-	var cues: Array = player.tracks.active_cues() if screen_shown and not suppressed and not player.current_path.is_empty() else []
+	var has_sub: bool = screen_shown and not suppressed and not player.current_path.is_empty() and player.tracks.subtitle_choice >= 0
+	var cues: Array = player.tracks.active_cues() if has_sub else []
 	if cues.is_empty():
 		if visible:
 			visible = false
 			shown_key = ""
 			textures.clear()
-		_teardown_xr_layer()
+			_teardown_xr_layer()
+		elif xr_layer != null:
+			_teardown_xr_layer()
 		lift = 0.0
-		screen.depth_probe.wanted = false
 		return
 	_update_geometry()
-	screen.depth_probe.wanted = _depth_enabled() and Settings.subtitle_depth_auto
-	var format_key := _format_key()
-	if size_format_key != format_key:
-		size_format_key = format_key
+	if Settings.projection != _last_fmt_proj or Settings.stereo != _last_fmt_stereo or not is_equal_approx(Settings.subtitle_size, _last_fmt_sub_size):
+		_last_fmt_proj = Settings.projection
+		_last_fmt_stereo = Settings.stereo
+		_last_fmt_sub_size = Settings.subtitle_size
+		size_format_key = _format_key()
 		shown_key = ""
 		lift = 0.0
 	var key := _cue_key(cues)
@@ -163,7 +174,14 @@ func _exit_tree() -> void:
 
 
 func needs_3d_overlay() -> bool:
-	return visible and xr_layer_unsupported
+	var bend: float = float(screen.curve_inverse_radius()) if screen != null and _flat() else 0.0
+	var kind := "cylinder" if bend > 0.0001 else "quad"
+	var unsupported := xr_layer_unsupported or bool(xr_unsupported_kinds.get(kind, false))
+	if not unsupported:
+		return false
+	if visible:
+		return true
+	return player != null and player.tracks != null and player.tracks.subtitle_choice >= 0 and not suppressed and not player.current_path.is_empty()
 
 
 func _sync_xr_layer() -> void:
@@ -174,6 +192,10 @@ func _sync_xr_layer() -> void:
 		return
 	var bend: float = float(screen.curve_inverse_radius()) if _flat() else 0.0
 	var kind := "cylinder" if bend > 0.0001 else "quad"
+	if xr_unsupported_kinds.get(kind, false):
+		_teardown_xr_layer()
+		quad.visible = true
+		return
 	if xr_layer == null or xr_layer_kind != kind:
 		_teardown_xr_layer()
 		if kind == "cylinder":
@@ -192,10 +214,10 @@ func _sync_xr_layer() -> void:
 		xr_layer_native = xr_layer.is_natively_supported()
 		if not xr_layer_native:
 			_teardown_xr_layer()
-			xr_layer_unsupported = true
+			xr_unsupported_kinds[kind] = true
 			quad.visible = true
 			return
-		xr_layer_unsupported = false
+		xr_unsupported_kinds.erase(kind)
 		render_passes = maxi(render_passes, RENDER_PASSES)
 	quad.visible = false
 	var to_origin := origin.global_transform.affine_inverse()
@@ -245,14 +267,27 @@ func _update_osd_clearance(delta: float) -> void:
 
 
 func _cue_key(cues: Array) -> String:
+	var n := cues.size()
+	if n == _last_cue_ids.size() and not shown_key.is_empty():
+		var same := true
+		for i in n:
+			if int(cues[i]["id"]) != _last_cue_ids[i]:
+				same = false
+				break
+		if same:
+			return shown_key
+	_last_cue_ids.resize(n)
 	var ids := PackedStringArray()
-	for cue in cues:
-		ids.append(str(cue["id"]))
-	return "%s|%v|%v|%.3f|%s" % [",".join(ids), picture.snappedf(0.001), canvas_size, _active_size(), _format_key()]
+	ids.resize(n)
+	for i in n:
+		var cid := int(cues[i]["id"])
+		_last_cue_ids[i] = cid
+		ids[i] = str(cid)
+	return "%s|%v|%v|%.3f|%s" % [",".join(ids), picture.snappedf(0.001), canvas_size, _active_size(), size_format_key]
 
 
 func _format_key() -> String:
-	return "%d:%d" % [Settings.projection, Settings.stereo]
+	return "%d:%d:%.3f" % [Settings.projection, Settings.stereo, Settings.subtitle_size]
 
 
 func _active_size() -> float:
@@ -264,7 +299,12 @@ func _flat() -> bool:
 
 
 func _update_geometry() -> void:
-	if _flat():
+	var is_flat := _flat()
+	var gkey := Vector4(1.0 if is_flat else 0.0, (screen.mesh as QuadMesh).size.x if is_flat else Settings.subtitle_distance, (screen.mesh as QuadMesh).size.y if is_flat else 0.0, 0.0)
+	if gkey == _last_geom_key:
+		return
+	_last_geom_key = gkey
+	if is_flat:
 		picture = (screen.mesh as QuadMesh).size
 	else:
 		var width := 2.0 * Settings.subtitle_distance * tan(deg_to_rad(IMMERSIVE_FOV) * 0.5)
@@ -280,6 +320,7 @@ func _update_geometry() -> void:
 		canvas_size = size
 		viewport.size_2d_override = size
 		viewport.size = Vector2i(Vector2(size) * SUPERSAMPLE)
+		shown_key = ""
 
 
 func _render(cues: Array) -> void:
@@ -291,6 +332,7 @@ func _render(cues: Array) -> void:
 	var top := PackedStringArray()
 	var live := {}
 	for child in bitmap_layer.get_children():
+		bitmap_layer.remove_child(child)
 		child.queue_free()
 	for cue in cues:
 		if cue.has("image"):
@@ -305,20 +347,23 @@ func _render(cues: Array) -> void:
 		if not live.has(id):
 			textures.erase(id)
 	var color: Color = Settings.SUBTITLE_COLORS[clampi(Settings.subtitle_color, 0, Settings.SUBTITLE_COLORS.size() - 1)]
-	for label in [bottom_label, top_label]:
-		label.add_theme_font_size_override("normal_font_size", font_size)
-		label.add_theme_font_size_override("italics_font_size", font_size)
-		label.add_theme_font_size_override("bold_font_size", font_size)
-		label.add_theme_font_size_override("bold_italics_font_size", font_size)
-		label.add_theme_color_override("default_color", color)
-		label.add_theme_constant_override("outline_size", 0 if Settings.subtitle_box else maxi(2, int(font_size * OUTLINE_RATIO)))
-		label.add_theme_constant_override("shadow_offset_x", 0 if Settings.subtitle_box else maxi(1, font_size / 20))
-		label.add_theme_constant_override("shadow_offset_y", 0 if Settings.subtitle_box else maxi(1, font_size / 16))
-		label.add_theme_constant_override("text_highlight_h_padding", font_size / 3)
-		label.add_theme_constant_override("text_highlight_v_padding", font_size / 10)
-		label.add_theme_constant_override("line_separation", font_size / 5 if Settings.subtitle_box else 0)
-		label.offset_left = width * SIDE_MARGIN
-		label.offset_right = -width * SIDE_MARGIN
+	var style_key := [font_size, color, Settings.subtitle_box, width]
+	if style_key != _last_label_style:
+		_last_label_style = style_key
+		for label in [bottom_label, top_label]:
+			label.add_theme_font_size_override("normal_font_size", font_size)
+			label.add_theme_font_size_override("italics_font_size", font_size)
+			label.add_theme_font_size_override("bold_font_size", font_size)
+			label.add_theme_font_size_override("bold_italics_font_size", font_size)
+			label.add_theme_color_override("default_color", color)
+			label.add_theme_constant_override("outline_size", 0 if Settings.subtitle_box else maxi(2, int(font_size * OUTLINE_RATIO)))
+			label.add_theme_constant_override("shadow_offset_x", 0 if Settings.subtitle_box else maxi(1, font_size / 20))
+			label.add_theme_constant_override("shadow_offset_y", 0 if Settings.subtitle_box else maxi(1, font_size / 16))
+			label.add_theme_constant_override("text_highlight_h_padding", font_size / 3)
+			label.add_theme_constant_override("text_highlight_v_padding", font_size / 10)
+			label.add_theme_constant_override("line_separation", font_size / 5 if Settings.subtitle_box else 0)
+			label.offset_left = width * SIDE_MARGIN
+			label.offset_right = -width * SIDE_MARGIN
 	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - _shown_clearance)
 	bottom_label.offset_bottom = bottom_y
 	bottom_label.offset_top = bottom_y
@@ -368,9 +413,14 @@ func _place(delta: float) -> void:
 		var head := camera.global_position
 		var shrink := 1.0 - lift / maxf(head.distance_to(base.origin), 0.5)
 		global_transform = Transform3D(base.basis.scaled(Vector3.ONE * shrink), head + (base.origin - head) * shrink)
-		material.set_shader_parameter("flat_curve", screen.curve_inverse_radius())
+		var curve: float = screen.curve_inverse_radius()
+		if not is_equal_approx(curve, _last_flat_curve):
+			_last_flat_curve = curve
+			material.set_shader_parameter("flat_curve", curve)
 		return
-	material.set_shader_parameter("flat_curve", 0.0)
+	if not is_equal_approx(_last_flat_curve, 0.0):
+		_last_flat_curve = 0.0
+		material.set_shader_parameter("flat_curve", 0.0)
 	scale = Vector3.ONE
 	var forward := FloatPanel.level_forward(camera)
 	if follow == Vector3.ZERO:
@@ -392,14 +442,7 @@ func _depth_enabled() -> bool:
 func _target_lift() -> float:
 	if not _depth_enabled():
 		return 0.0
-	var total := Settings.subtitle_depth
-	var probe: DepthProbe = screen.depth_probe
-	if Settings.subtitle_depth_auto and probe.valid:
-		var shift: float = probe.disparity + Settings.stereo_depth / maxf(Settings.screen_size, 1.0)
-		var probe_lift := scene_lift(screen.displayed_zoom * shift * picture.x, camera.global_position.distance_to(screen.global_position))
-		if probe_lift > 0.0:
-			total = maxf(total, probe_lift + AUTO_MARGIN)
-	return minf(total, MAX_LIFT)
+	return minf(Settings.subtitle_depth, MAX_LIFT)
 
 
 static func scene_lift(parallax: float, distance: float) -> float:
@@ -414,44 +457,59 @@ func recenter() -> void:
 
 
 static func ass_to_bbcode(text: String, is_ass: bool) -> Dictionary:
-	var out := ""
+	if not is_ass and not text.contains("["):
+		return {"text": text.strip_edges(), "top": false}
+	var chunks := PackedStringArray()
 	var top := false
 	var drawing := false
 	var open := {"i": false, "b": false, "u": false, "s": false, "color": false}
 	var i := 0
+	var run_start := 0
 	var length := text.length()
 	while i < length:
 		var c := text[i]
 		if is_ass and c == "{":
+			if not drawing and i > run_start:
+				chunks.append(text.substr(run_start, i - run_start))
 			var close := text.find("}", i)
 			if close < 0:
 				close = length
 			for tag in text.substr(i + 1, close - i - 1).split("\\", false):
 				var result := _apply_tag(tag.strip_edges(), open)
-				out += result["bbcode"]
+				if not str(result["bbcode"]).is_empty():
+					chunks.append(result["bbcode"])
 				if result.has("top"):
 					top = result["top"]
 				if result.has("drawing"):
 					drawing = result["drawing"]
 			i = close + 1
+			run_start = i
 			continue
 		if is_ass and c == "\\" and i + 1 < length:
 			var next := text[i + 1]
-			if next == "N" or next == "n":
-				out += "\n"
+			if next == "N" or next == "n" or next == "h":
+				if not drawing and i > run_start:
+					chunks.append(text.substr(run_start, i - run_start))
+				if not drawing:
+					chunks.append(" " if next == "h" else "\n")
 				i += 2
+				run_start = i
 				continue
-			if next == "h":
-				out += " "
-				i += 2
-				continue
-		if not drawing:
-			out += "[lb]" if c == "[" else c
+		if c == "[":
+			if not drawing and i > run_start:
+				chunks.append(text.substr(run_start, i - run_start))
+			if not drawing:
+				chunks.append("[lb]")
+			i += 1
+			run_start = i
+			continue
 		i += 1
+	if not drawing and length > run_start:
+		chunks.append(text.substr(run_start, length - run_start))
 	for tag in ["color", "s", "u", "b", "i"]:
 		if open[tag]:
-			out += "[/%s]" % tag
-	return {"text": out.strip_edges(), "top": top}
+			chunks.append("[/%s]" % tag)
+	return {"text": "".join(chunks).strip_edges(), "top": top}
 
 
 static func _apply_tag(tag: String, open: Dictionary) -> Dictionary:

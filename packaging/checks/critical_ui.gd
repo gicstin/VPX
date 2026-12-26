@@ -371,6 +371,9 @@ func _test_recent_shortcut() -> void:
 
 
 func _initialize() -> void:
+	if not preload("res://packaging/checks/isolated_data.gd").verify():
+		quit(2)
+		return
 	_run.call_deferred()
 
 

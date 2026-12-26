@@ -20,7 +20,7 @@ const MAX_TEXTURES := 160
 const THUMB_POSITION := 0.3
 const NICE := "15"
 const PROBE_SCRIPT := "exec nice -n %s ffprobe -v error -select_streams V:0 -read_intervals \"%%+#1\" -show_entries stream=width,height,avg_frame_rate,codec_name:stream_tags=stereo_mode:stream_side_data:frame=width,height:frame_tags=stereo_mode:frame_side_data:format=duration -of json \"$1\" > \"$2\""
-const AUDIO_THUMB_SCRIPT := "nice -n %s ffmpeg -v error -y -i \"$1\" -map 0:v -frames:v 1 -vf \"$4\" -q:v 3 \"$2\""
+const AUDIO_THUMB_SCRIPT := "exec nice -n %s ffmpeg -v error -y -i \"$1\" -map 0:v -frames:v 1 -vf \"$4\" -q:v 3 \"$2\""
 const VIDEO_THUMB_SCRIPT := "nice -n %s ffmpeg -v error -y -noaccurate_seek -skip_frame nokey -ss \"$3\" -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\" 2>/dev/null; [ -s \"$2\" ] || exec nice -n 15 ffmpeg -v error -y -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\""
 const IMAGE_THUMB_SCRIPT := "exec nice -n %s ffmpeg -v error -y -i \"$1\" -frames:v 1 -vf \"$4\" -q:v 3 \"$2\""
 const CROP_SHARE := {
@@ -30,9 +30,9 @@ const CROP_SHARE := {
 	Settings.ProjectionMode.EQUIRECT_360: 0.3,
 }
 const STREAM_EXTENSIONS := ["m3u8", "m3u", "pls", "mpd", "xspf", "asx", "aacp"]
-const WebVideo := preload("res://scripts/web_video.gd")
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const FormatDetector := preload("res://scripts/format_detector.gd")
+const MediaProbeNative := preload("res://scripts/media_probe_native.gd")
 
 var entries := {}
 var signatures := {}
@@ -45,7 +45,7 @@ var pending_loads: Array[String] = []
 var loading := {}
 var verifying := {}
 var requested := {}
-var invalidated := {}
+var generations := {}
 var dirty := false
 var save_timer := 0.0
 var available := false
@@ -63,7 +63,7 @@ var stopped := false
 func _ready() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(THUMB_DIR))
 	_load()
-	available = _has_tool("ffmpeg") and _has_tool("ffprobe")
+	available = MediaProbeNative.available() or (_has_tool("ffmpeg") and _has_tool("ffprobe"))
 	if not available:
 		Log.warn("media info: ffmpeg / ffprobe not found, library shows no thumbnails")
 	for i in MAX_JOBS:
@@ -90,10 +90,9 @@ func cached(path: String) -> Dictionary:
 
 
 func file_size(path: String) -> int:
-	if not signatures.has(path):
+	if not signatures.has(path) and (not is_probeable(path) or not available):
 		_verify(path)
-		return 0
-	var signature: String = signatures[path]
+	var signature: String = signatures.get(path, "")
 	var colon := signature.find(":")
 	return signature.substr(colon + 1).to_int() if colon >= 0 else 0
 
@@ -106,8 +105,11 @@ func forget(path: String) -> void:
 
 
 func invalidate(path: String) -> void:
-	invalidated[path] = true
+	generations[path] = int(generations.get(path, 0)) + 1
 	forget(path)
+	var old_thumb: String = str(entries.get(path, {}).get("thumb", ""))
+	if not old_thumb.is_empty():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(THUMB_DIR.path_join(old_thumb)))
 	entries.erase(path)
 	signatures.erase(path)
 	textures.erase(path)
@@ -120,7 +122,7 @@ func _verify(path: String) -> void:
 	if verifying.has(path) or stopped:
 		return
 	verifying[path] = true
-	_push_load({"stage": "stat", "path": path})
+	_push_load({"stage": "stat", "path": path, "gen": int(generations.get(path, 0))})
 
 
 func thumbnail(path: String) -> Texture2D:
@@ -133,7 +135,7 @@ func thumbnail(path: String) -> Texture2D:
 
 
 func is_probeable(path: String) -> bool:
-	if path.is_empty() or WebVideo.needs_resolve(path):
+	if path.is_empty() or PerfHelpers.web_needs_resolve(path):
 		return false
 	if path.begins_with("sacd://") or path.begins_with("vpxzip://"):
 		return false
@@ -146,7 +148,6 @@ func is_probeable(path: String) -> bool:
 
 
 func request(path: String, refresh_signature := false) -> void:
-	invalidated.erase(path)
 	if not is_probeable(path):
 		return
 	if refresh_signature:
@@ -198,6 +199,14 @@ func cancel_pending() -> void:
 	queued.clear()
 	requested.clear()
 	pending_loads.clear()
+	verifying.clear()
+	mutex.lock()
+	var kept: Array[Dictionary] = []
+	for job in load_queue:
+		if job["stage"] == "save":
+			kept.append(job)
+	load_queue = kept
+	mutex.unlock()
 
 
 func duration_text(seconds: float) -> String:
@@ -207,13 +216,17 @@ func duration_text(seconds: float) -> String:
 	return "%d:%02d" % [total / 60, total % 60]
 
 
+var throttled := false
+
+
 func _process(delta: float) -> void:
-	while in_flight.size() < MAX_JOBS and not queue.is_empty():
-		var path: String = queue.pop_front()
-		queued.erase(path)
-		_start_probe(path)
-	while loading.size() < MAX_LOADS and not pending_loads.is_empty():
-		_start_load(pending_loads.pop_front())
+	if not throttled:
+		while in_flight.size() < MAX_JOBS and not queue.is_empty():
+			var path: String = queue.pop_front()
+			queued.erase(path)
+			_start_probe(path)
+		while loading.size() < MAX_LOADS and not pending_loads.is_empty():
+			_start_load(pending_loads.pop_front())
 	_drain_results()
 	if dirty:
 		save_timer += delta
@@ -294,6 +307,7 @@ func _work_loop() -> void:
 		var result := _probe_job(job) if job["stage"] == "probe" else _thumb_job(job)
 		result["stage"] = job["stage"]
 		result["path"] = job["path"]
+		result["gen"] = int(job.get("gen", 0))
 		mutex.lock()
 		results.append(result)
 		mutex.unlock()
@@ -306,7 +320,15 @@ func _load_loop() -> void:
 		if quitting:
 			mutex.unlock()
 			return
-		var job: Dictionary = load_queue.pop_front() if not load_queue.is_empty() else {}
+		var job: Dictionary = {}
+		if not load_queue.is_empty():
+			var pick := 0
+			for i in load_queue.size():
+				if load_queue[i]["stage"] == "load":
+					pick = i
+					break
+			job = load_queue[pick]
+			load_queue.remove_at(pick)
 		mutex.unlock()
 		if job.is_empty():
 			continue
@@ -316,12 +338,12 @@ func _load_loop() -> void:
 		if job["stage"] == "stat":
 			var signature := _stat_signature(job["path"])
 			mutex.lock()
-			results.append({"stage": "stat", "path": job["path"], "sig": signature})
+			results.append({"stage": "stat", "path": job["path"], "sig": signature, "gen": int(job.get("gen", 0))})
 			mutex.unlock()
 			continue
 		var image := Image.load_from_file(job["file"])
 		mutex.lock()
-		results.append({"stage": "load", "path": job["path"], "image": image})
+		results.append({"stage": "load", "path": job["path"], "image": image, "gen": int(job.get("gen", 0))})
 		mutex.unlock()
 
 
@@ -363,7 +385,7 @@ static func _stat_signature(path: String) -> String:
 
 func _start_probe(path: String) -> void:
 	in_flight[path] = true
-	_push_work({"stage": "probe", "path": path, "output": _scratch_path(path, "json")})
+	_push_work({"stage": "probe", "path": path, "output": _scratch_path(path, "json"), "gen": int(generations.get(path, 0))})
 
 
 func _probe_job(job: Dictionary) -> Dictionary:
@@ -384,6 +406,9 @@ func _probe_job(job: Dictionary) -> Dictionary:
 			if size.x > 0 and size.y > 0:
 				result["data"] = {"streams": [{"width": size.x, "height": size.y, "codec_name": "jpeg" if extension in ["jpg", "jpeg"] else extension, "avg_frame_rate": "0/1"}]}
 				return result
+	if MediaProbeNative.available():
+		result["data"] = MediaProbeNative.probe(path)
+		return result
 	if not _run(PROBE_SCRIPT % NICE, [path, job["output"]]):
 		result["timeout"] = true
 		DirAccess.remove_absolute(job["output"])
@@ -398,24 +423,27 @@ func _thumb_job(job: Dictionary) -> Dictionary:
 	if job.has("hdr_source"):
 		var failure := VPXPanorama.write_hdr_preview(job["hdr_source"], job["args"][0], HDR_PREVIEW_WIDTH, 1.0)
 		if not failure.is_empty():
-			Log.warn("media info: HDR preview %s: %s" % [job["hdr_source"], failure])
-			return {"failed": true}
+			return {"failed": true, "warn": "media info: HDR preview %s: %s" % [job["hdr_source"], failure]}
+	var native := MediaProbeNative.run_thumb_job(job, Vector2i(THUMB_WIDTH, THUMB_HEIGHT))
+	if not native.is_empty():
+		return native
 	var ran := _run(job["script"], job["args"])
 	if job.has("hdr_source"):
 		DirAccess.remove_absolute(job["args"][0])
-	if not ran:
-		return {"timeout": true}
 	var output: String = job["output"]
-	if not FileAccess.file_exists(output) or FileAccess.get_size(output) <= 0:
-		return {"failed": true}
+	if not ran or not FileAccess.file_exists(output) or FileAccess.get_size(output) <= 0:
+		DirAccess.remove_absolute(output)
+		return {"timeout": true} if not ran else {"failed": true}
 	return {"image": Image.load_from_file(output)}
 
 
 func _finish_probe(result: Dictionary) -> void:
-	if invalidated.has(result["path"]):
-		in_flight.erase(result["path"])
-		return
 	var path: String = result["path"]
+	if int(result.get("gen", 0)) != int(generations.get(path, 0)):
+		in_flight.erase(path)
+		if requested.has(path):
+			request(path)
+		return
 	signatures[path] = result["sig"]
 	if result.get("missing", false):
 		in_flight.erase(path)
@@ -470,7 +498,7 @@ func _begin_audio(path: String, probe: Dictionary) -> void:
 	var output := ProjectSettings.globalize_path(THUMB_DIR.path_join(thumb))
 	entries[path] = entry
 	_mark_dirty()
-	var job := {"stage": "thumb", "path": path, "output": output, "thumb": thumb, "script": AUDIO_THUMB_SCRIPT % NICE, "args": [path, output, "0", "scale=%d:%d:force_original_aspect_ratio=decrease:flags=bicubic,setsar=1" % [THUMB_WIDTH, THUMB_HEIGHT]]}
+	var job := {"stage": "thumb", "path": path, "output": output, "thumb": thumb, "audio_cover": true, "gen": int(generations.get(path, 0)), "script": AUDIO_THUMB_SCRIPT % NICE, "args": [path, output, "0", "scale=%d:%d:force_original_aspect_ratio=decrease:flags=bicubic,setsar=1" % [THUMB_WIDTH, THUMB_HEIGHT]]}
 	in_flight[path] = job
 	_push_work(job)
 
@@ -496,7 +524,7 @@ func _begin_thumb(path: String, entry: Dictionary, probe: Dictionary) -> void:
 	var output := ProjectSettings.globalize_path(THUMB_DIR.path_join(thumb))
 	entries[path] = entry
 	_mark_dirty()
-	var job := {"stage": "thumb", "path": path, "output": output, "thumb": thumb}
+	var job := {"stage": "thumb", "path": path, "output": output, "thumb": thumb, "gen": int(generations.get(path, 0))}
 	if PanoramaFiles.is_image(path):
 		job["script"] = IMAGE_THUMB_SCRIPT % NICE
 		job["args"] = [source, output, "0", filter]
@@ -511,10 +539,14 @@ func _begin_thumb(path: String, entry: Dictionary, probe: Dictionary) -> void:
 
 
 func _finish_thumb(result: Dictionary) -> void:
-	if invalidated.has(result["path"]):
-		in_flight.erase(result["path"])
-		return
 	var path: String = result["path"]
+	if not str(result.get("warn", "")).is_empty():
+		Log.warn(str(result["warn"]))
+	if int(result.get("gen", 0)) != int(generations.get(path, 0)):
+		in_flight.erase(path)
+		if requested.has(path):
+			request(path)
+		return
 	var job: Variant = in_flight.get(path)
 	in_flight.erase(path)
 	if not entries.has(path) or not job is Dictionary:
@@ -585,18 +617,22 @@ func _format_for(path: String, aspect: float, metadata := {}) -> Dictionary:
 
 
 func _finish_stat(result: Dictionary) -> void:
-	if invalidated.has(result["path"]):
-		verifying.erase(result["path"])
-		return
 	var path: String = result["path"]
 	verifying.erase(path)
+	if int(result.get("gen", 0)) != int(generations.get(path, 0)):
+		return
+	var had_sig := signatures.has(path)
+	var prev_sig: String = signatures.get(path, "")
 	signatures[path] = result["sig"]
 	var entry: Dictionary = entries.get(path, {})
 	if not entry.is_empty() and entry.get("sig", "") != result["sig"]:
 		textures.erase(path)
+		texture_order.erase(path)
 		if requested.has(path):
 			request(path)
-	updated.emit(path)
+		updated.emit(path)
+	elif not had_sig and not str(result["sig"]).is_empty() and prev_sig != str(result["sig"]):
+		updated.emit(path)
 
 
 func _start_load(path: String) -> void:
@@ -604,15 +640,14 @@ func _start_load(path: String) -> void:
 	if thumb.is_empty() or textures.has(path):
 		return
 	loading[path] = true
-	_push_load({"stage": "load", "path": path, "file": ProjectSettings.globalize_path(THUMB_DIR.path_join(thumb))})
+	_push_load({"stage": "load", "path": path, "file": ProjectSettings.globalize_path(THUMB_DIR.path_join(thumb)), "gen": int(generations.get(path, 0))})
 
 
 func _finish_load(result: Dictionary) -> void:
-	if invalidated.has(result["path"]):
-		loading.erase(result["path"])
-		return
 	var path: String = result["path"]
 	loading.erase(path)
+	if int(result.get("gen", 0)) != int(generations.get(path, 0)):
+		return
 	var image: Image = result["image"]
 	if image == null or image.is_empty():
 		if entries.has(path):

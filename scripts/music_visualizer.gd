@@ -1,9 +1,11 @@
 extends FloatPanel
 
 const BUS := "VPX media analysis"
+const MusicWaveform := preload("res://scripts/music_waveform.gd")
 const BANDS := 48
 const ANALYSIS_INTERVAL := 1.0 / 90.0
 const NATIVE_GAP_TIMEOUT := 0.05
+const SPATIAL_STALE_TIMEOUT := 0.5
 const WAVE_SAMPLES := 256
 const WAVE_RATE := 4000.0
 const WAVE_HISTORY := 4096
@@ -16,7 +18,7 @@ const OSCILLOSCOPE := 2
 var player: VPXPlayer
 var camera: Camera3D
 var menu: Node3D
-var field: ResonanceField
+var field: Node3D
 var analyzer: AudioEffectSpectrumAnalyzerInstance
 var bus_index := -1
 var output_bus: StringName = &"Master"
@@ -35,9 +37,15 @@ var fallback_axes := PackedVector3Array()
 var bound_playback: FFmpegVideoStreamPlayback
 var native_analysis := false
 var last_position := -1.0
+var waveform_clean := false
+var last_title_path := ""
+var cached_title := ""
 var last_feature_time := -1.0
+var last_window_msec := -1.0
+var was_silent := false
 var sample_age := 0.0
 var capture_effect: AudioEffectCapture
+var analyzer_enabled := false
 var capturing := false
 var wave_left := PackedFloat32Array()
 var wave_right := PackedFloat32Array()
@@ -112,6 +120,22 @@ func _ready() -> void:
 	if desktop_rect != null:
 		desktop_rect.texture = viewport.get_texture()
 		spectrum.embedded = true
+		desktop_rect.resized.connect(_sync_embedded_viewport)
+		_sync_embedded_viewport()
+
+
+func _sync_embedded_viewport() -> void:
+	if desktop_rect == null or viewport == null:
+		return
+	var target := desktop_rect.size.round()
+	if target.x < 32.0 or target.y < 16.0:
+		return
+	var logical := Vector2i(int(target.x), int(target.y))
+	var backing := Vector2i(int(roundf(target.x * 2.0)), int(roundf(target.y * 2.0)))
+	if viewport.size_2d_override != logical or viewport.size != backing:
+		viewport.size_2d_override = logical
+		viewport.size = backing
+		spectrum.queue_redraw()
 
 
 func _effect_index(target_effect: AudioEffect = null) -> int:
@@ -136,7 +160,8 @@ func _bind() -> void:
 	native_analysis = bound_playback != null and bound_playback.has_method("get_visualizer_state") and bound_playback.has_method("set_visualizer_enabled")
 	if native_analysis:
 		bound_playback.set_visualizer_enabled(analysing)
-	AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analysing)
+	analyzer_enabled = analysing and not native_analysis
+	AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
 	_reset()
 	_request_map()
 
@@ -154,8 +179,8 @@ func _music_source() -> String:
 	return player.current_path if player.is_music_mode() else ""
 
 
-func _poll_map() -> void:
-	if not map_requested and bound_playback != null and analysing:
+func _poll_map(immersive: bool) -> void:
+	if not map_requested and bound_playback != null and immersive:
 		var source := _music_source()
 		if not source.is_empty():
 			map_requested = true
@@ -171,6 +196,7 @@ func _reset() -> void:
 	levels.fill(0.0)
 	targets.fill(0.0)
 	last_feature_time = -1.0
+	last_window_msec = -1.0
 	last_position = -1.0
 	sample_age = 0.0
 	native_features.clear()
@@ -188,23 +214,33 @@ func _process(delta: float) -> void:
 		analysing = wanted
 		if bound_playback != null and native_analysis:
 			bound_playback.set_visualizer_enabled(analysing)
-		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analysing)
+		analyzer_enabled = analysing and not native_analysis
+		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
 		_reset()
 	if bound_playback != player.playback:
 		_bind()
-	_poll_map()
+	_poll_map(immersive)
 	if field != null:
-		field.music_time = player.stream_position - _analysis_delay()
+		field.music_time = player.stream_position - Settings.audio_delay - _analysis_delay() * Settings.playback_speed
+	var visual_changed := false
 	var show_panel := Settings.music_visualizer and musical and not menu.visible and not mini_active
 	if show_panel != enabled:
 		enabled = show_panel
 		if enabled:
-			present(camera)
+			present(camera, true)
+			visual_changed = true
 		else:
 			dismiss()
 	if field != null:
 		field.set_active(immersive)
-	var want_capture := analysing and (immersive or ((Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE))
+	var gap_timeout := maxf(NATIVE_GAP_TIMEOUT, 0.03 / maxf(Settings.playback_speed, 0.25))
+	var use_fallback := analysing and (not native_analysis or sample_age > gap_timeout)
+	if analyzer_enabled != use_fallback:
+		analyzer_enabled = use_fallback
+		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
+	var need_wave_capture: bool = immersive and field != null and (field.needs_wave() or field.needs_scope())
+	var need_scope_capture := (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE
+	var want_capture := analysing and (need_wave_capture or need_scope_capture or (immersive and use_fallback))
 	if capturing != want_capture:
 		capturing = want_capture
 		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(capture_effect), capturing)
@@ -216,32 +252,41 @@ func _process(delta: float) -> void:
 	if not analysing:
 		return
 	var position_now := player.stream_position
-	if last_position >= 0.0 and absf(position_now - last_position) > maxf(0.3, delta * Settings.playback_speed * 4.0):
+	if last_position >= 0.0 and (position_now < last_position - 0.02 or absf(position_now - last_position) > maxf(0.3, delta * Settings.playback_speed * 4.0)):
 		_reset()
 	last_position = position_now
 	var silent := player.paused or not player.is_playing()
 	if silent:
-		_reset_waveform()
+		was_silent = true
+		if not waveform_clean:
+			_reset_waveform()
 		analysis_history.clear()
 		targets.fill(0.0)
 		if field != null:
 			field.silence()
 	else:
+		if was_silent:
+			was_silent = false
+			sample_age = 0.0
+			last_feature_time = -1.0
+			last_window_msec = -1.0
 		if capturing:
 			_sample_waveform()
 		elapsed += delta
 		sample_age += delta
-		if elapsed >= ANALYSIS_INTERVAL:
+		if native_analysis:
+			if not _sample_native() and sample_age > gap_timeout:
+				if not analyzer_enabled:
+					analyzer_enabled = true
+					AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), true)
+				if elapsed >= ANALYSIS_INTERVAL:
+					elapsed = fmod(elapsed, ANALYSIS_INTERVAL)
+					_sample_fallback(false)
+		elif elapsed >= ANALYSIS_INTERVAL:
 			elapsed = fmod(elapsed, ANALYSIS_INTERVAL)
-			if native_analysis:
-				_sample_native()
-			_sample_fallback(not native_analysis)
+			_sample_fallback(true)
 	_smooth_levels(delta)
-	spectrum.levels = levels
-	spectrum.oscilloscope = Settings.music_visualizer_mode == OSCILLOSCOPE
-	spectrum.title = (player.music_path if not player.music_path.is_empty() else player.current_path).get_file().get_basename()
-	if enabled:
-		spectrum.queue_redraw()
+	PerfHelpers.update_visualizer_spectrum(self, silent, visual_changed, Settings.music_visualizer_mode == OSCILLOSCOPE)
 
 
 func _smooth_levels(delta: float) -> void:
@@ -252,6 +297,9 @@ func _smooth_levels(delta: float) -> void:
 
 
 func _reset_waveform() -> void:
+	if waveform_clean:
+		return
+	waveform_clean = true
 	wave_left.fill(0.0)
 	wave_right.fill(0.0)
 	wave_position = 0
@@ -286,151 +334,70 @@ func _sample_waveform() -> void:
 	var available := capture_effect.get_frames_available()
 	if available == 0:
 		return
+	waveform_clean = false
 	var frames := capture_effect.get_buffer(available)
 	var rate := AudioServer.get_mix_rate()
 	var need_scope := (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE and (enabled or mini_active)
-	_capture_frames(frames, rate, need_scope)
+	var need_wave: bool = field != null and bool(field.active) and (field.needs_wave() or field.needs_scope())
+	_capture_frames(frames, rate, need_scope, need_wave)
 	if need_scope:
 		_update_scope(rate, frames.size() / rate)
-	_update_waveform()
+	if need_wave:
+		_update_waveform()
 
 
-func _capture_frames(frames: PackedVector2Array, rate: float, capture_scope := true) -> void:
-	if frames.is_empty():
-		return
-	var power := audio_power
-	var phase := wave_phase
-	var dc := wave_dc
-	var low := wave_low
-	var filtered := wave_filtered
-	var smooth := wave_smooth
-	var bass := wave_bass
-	var scope_filter := scope_low
-	var tone := scope_tone
-	var wave_index := wave_position
-	var wave_step := WAVE_RATE / rate
-	var low_blend := 1.0 - exp(-TAU * 180.0 / rate)
-	var dc_blend := 1.0 - exp(-TAU * 25.0 / rate)
-	var scope_blend := 1.0 - exp(-TAU * 1600.0 / rate)
-	var power_blend := 1.0 - exp(-1.0 / 256.0)
-	if capture_scope:
-		var trigger := mono_low
-		var display := mono_smooth
-		var mono_index := mono_position
-		var mono_size := mono.size()
-		var trigger_blend := 1.0 - exp(-TAU * 300.0 / rate)
-		var display_blend := 1.0 - exp(-TAU * 3000.0 / rate)
-		for frame: Vector2 in frames:
-			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
-			phase += wave_step
-			dc = dc.lerp(frame, dc_blend)
-			low = low.lerp(frame - dc, low_blend)
-			filtered = filtered.lerp(low, low_blend)
-			smooth = smooth.lerp(filtered, low_blend)
-			bass = bass.lerp(smooth, low_blend)
-			scope_filter = scope_filter.lerp(frame - dc, scope_blend)
-			tone = tone.lerp(scope_filter, scope_blend)
-			var mixed := (frame.x + frame.y - dc.x - dc.y) * 0.5
-			trigger = lerpf(trigger, mixed, trigger_blend)
-			display = lerpf(display, mixed, display_blend)
-			mono[mono_index] = display
-			mono_trigger[mono_index] = trigger
-			mono_index += 1
-			if mono_index == mono_size:
-				mono_index = 0
-			if phase >= 1.0:
-				phase -= 1.0
-				wave_left[wave_index] = bass.x
-				wave_right[wave_index] = bass.y
-				scope_left[wave_index] = tone.x
-				scope_right[wave_index] = tone.y
-				wave_index += 1
-				if wave_index == WAVE_HISTORY:
-					wave_index = 0
-		mono_low = trigger
-		mono_smooth = display
-		mono_position = mono_index
-	else:
-		for frame: Vector2 in frames:
-			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
-			phase += wave_step
-			dc = dc.lerp(frame, dc_blend)
-			low = low.lerp(frame - dc, low_blend)
-			filtered = filtered.lerp(low, low_blend)
-			smooth = smooth.lerp(filtered, low_blend)
-			bass = bass.lerp(smooth, low_blend)
-			scope_filter = scope_filter.lerp(frame - dc, scope_blend)
-			tone = tone.lerp(scope_filter, scope_blend)
-			if phase >= 1.0:
-				phase -= 1.0
-				wave_left[wave_index] = bass.x
-				wave_right[wave_index] = bass.y
-				scope_left[wave_index] = tone.x
-				scope_right[wave_index] = tone.y
-				wave_index += 1
-				if wave_index == WAVE_HISTORY:
-					wave_index = 0
-	audio_power = power
-	wave_phase = phase
-	wave_dc = dc
-	wave_low = low
-	wave_filtered = filtered
-	wave_smooth = smooth
-	wave_bass = bass
-	scope_low = scope_filter
-	scope_tone = tone
-	wave_position = wave_index
+func _capture_frames(frames: PackedVector2Array, rate: float, capture_scope := true, capture_wave := true) -> void:
+	MusicWaveform.capture_frames(self, frames, rate, capture_scope, capture_wave)
+
+
+var _wave_out := PackedFloat32Array()
+var _scope_out := PackedFloat32Array()
+var _fallback_data := PackedFloat32Array()
+var _fallback_mags := PackedVector2Array()
 
 
 func _update_waveform() -> void:
 	if field == null or not field.active:
 		return
-	var data := PackedFloat32Array()
-	data.resize(WAVE_SAMPLES * 2)
-	var scope := PackedFloat32Array()
-	scope.resize(WAVE_SAMPLES * 2)
-	var delay_samples := int(_analysis_delay() * WAVE_RATE)
-	for i in WAVE_SAMPLES:
-		var index := posmod(wave_position - WAVE_SAMPLES - delay_samples + i, WAVE_HISTORY)
-		data[i] = wave_left[index]
-		data[WAVE_SAMPLES + i] = wave_right[index]
-		scope[i] = scope_left[index]
-		scope[WAVE_SAMPLES + i] = scope_right[index]
-	field.feed_waveform(data)
-	field.feed_scope(scope)
+	var want_wave: bool = field.needs_wave()
+	var want_scope: bool = field.needs_scope()
+	if not want_wave and not want_scope:
+		return
+	var delay_samples := maxi(0, int(_analysis_delay() * WAVE_RATE))
+	var base := wave_position - WAVE_SAMPLES - delay_samples
+	if want_wave:
+		if _wave_out.size() != WAVE_SAMPLES * 2:
+			_wave_out.resize(WAVE_SAMPLES * 2)
+		for i in WAVE_SAMPLES:
+			var index := (base + i) & 4095
+			_wave_out[i] = wave_left[index]
+			_wave_out[WAVE_SAMPLES + i] = wave_right[index]
+		field.feed_waveform(_wave_out)
+	if want_scope:
+		if _scope_out.size() != WAVE_SAMPLES * 2:
+			_scope_out.resize(WAVE_SAMPLES * 2)
+		for i in WAVE_SAMPLES:
+			var index := (base + i) & 4095
+			_scope_out[i] = scope_left[index]
+			_scope_out[WAVE_SAMPLES + i] = scope_right[index]
+		field.feed_scope(_scope_out)
+
+
+func _presentation_lead() -> float:
+	if DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy":
+		return 0.0
+	if DisplayServer.window_get_vsync_mode() == DisplayServer.VSYNC_DISABLED:
+		return 0.0
+	return 0.5 / PerfHelpers.desktop_refresh_rate()
 
 
 func _analysis_delay() -> float:
-	return clampf(AudioServer.get_output_latency() - minf(Settings.visualizer_sync, Settings.visualizer_advance_limit()), 0.0, 0.5)
+	var min_delay := -0.25 if native_analysis else 0.0
+	return clampf(AudioServer.get_output_latency() - _presentation_lead() - minf(Settings.visualizer_sync, Settings.visualizer_advance_limit()), min_delay, 0.5)
 
 
 func _update_scope(rate: float, delta: float) -> void:
-	var history := mono.size()
-	var window := int(SCOPE_WINDOW * rate)
-	var delay := int(_analysis_delay() * rate)
-	var start := mono_position - delay - window
-	var trigger := start
-	for offset in int(SCOPE_SEARCH * rate):
-		var index := start - offset
-		if mono_trigger[posmod(index - 1, history)] < 0.0 and mono_trigger[posmod(index, history)] >= 0.0:
-			trigger = index
-			break
-	var peak := 0.0
-	var wave := PackedFloat32Array()
-	wave.resize(SCOPE_POINTS)
-	for point in SCOPE_POINTS:
-		var from := trigger + point * window / SCOPE_POINTS
-		var to := maxi(trigger + (point + 1) * window / SCOPE_POINTS, from + 1)
-		var total := 0.0
-		for index in range(from, to):
-			total += mono[posmod(index, history)]
-		wave[point] = total / (to - from)
-		peak = maxf(peak, absf(wave[point]))
-	var wanted_gain := clampf(0.8 / maxf(peak, 0.0001), 1.0, 10.0)
-	scope_gain = lerpf(scope_gain, wanted_gain, 1.0 - exp(-delta * (12.0 if wanted_gain < scope_gain else 2.0)))
-	for point in SCOPE_POINTS:
-		wave[point] = tanh(wave[point] * scope_gain * 1.2)
-	spectrum.wave = wave
+	MusicWaveform.update_scope(self, rate, delta)
 
 
 static func _mix(left: float, right: float) -> float:
@@ -438,29 +405,46 @@ static func _mix(left: float, right: float) -> float:
 	return clampf((linear_to_db(maxf(amplitude, 0.000001)) + 60.0) / 60.0, 0.0, 1.0)
 
 
-func _sample_native() -> void:
+func _sample_native() -> bool:
 	var offset := -_analysis_delay() * 1000.0
-	var features: Dictionary = bound_playback.get_visualizer_state(offset)
+	var features: Dictionary = bound_playback.get_visualizer_state_window(offset, last_window_msec) if bound_playback.has_method("get_visualizer_state_window") else bound_playback.get_visualizer_state(offset)
 	if features.is_empty():
-		return
-	var time := float(features.get("time", -1.0))
-	if time == last_feature_time:
-		return
+		return false
 	var data: PackedFloat32Array = features.get("spectrum", PackedFloat32Array())
 	if data.size() != BANDS * 50:
-		return
+		return false
+	var time := float(features.get("time", -1.0))
+	var window_msec := float(features.get("window_time_msec", time * 1000.0))
+	if time < last_feature_time - 0.002:
+		last_feature_time = -1.0
+		last_window_msec = -1.0
+	elif time == last_feature_time and window_msec == last_window_msec:
+		return sample_age <= maxf(NATIVE_GAP_TIMEOUT, 0.03 / maxf(Settings.playback_speed, 0.25))
 	last_feature_time = time
+	last_window_msec = window_msec
 	sample_age = 0.0
 	native_features = features
 	source_channels = int(features.get("channels", source_channels))
+	for i in BANDS:
+		targets[i] = _mix(data[i], data[BANDS + i])
+	if field != null and field.active:
+		var feed_features := features.duplicate()
+		feed_features["spatial"] = bound_playback.get_audio_info().get("spatial", false)
+		field.feed(data, feed_features)
+	return true
 
 
 func _sample_fallback(reset_age := true) -> void:
-	var data := PackedFloat32Array()
-	data.resize(BANDS * 50)
+	if not reset_age and native_analysis and sample_age <= NATIVE_GAP_TIMEOUT:
+		return
+	if _fallback_data.size() != BANDS * 50:
+		_fallback_data.resize(BANDS * 50)
+	_fallback_data.fill(0.0)
+	var data := _fallback_data
 	var magnitudes := PackedVector2Array()
+	magnitudes.resize(BANDS)
 	for i in BANDS:
-		magnitudes.append(analyzer.get_magnitude_for_frequency_range(frequencies[i], frequencies[i + 1], AudioEffectSpectrumAnalyzerInstance.MAGNITUDE_AVERAGE))
+		magnitudes[i] = analyzer.get_magnitude_for_frequency_range(frequencies[i], frequencies[i + 1], AudioEffectSpectrumAnalyzerInstance.MAGNITUDE_MAX) * 2.0
 	var now := Time.get_ticks_usec() * 0.000001
 	var delta := maxf(0.0, now - last_analysis_time) if last_analysis_time >= 0.0 else ANALYSIS_INTERVAL
 	last_analysis_time = now
@@ -468,7 +452,7 @@ func _sample_fallback(reset_age := true) -> void:
 	while analysis_history.size() > 128 or (analysis_history.size() > 1 and now - float(analysis_history[0]["time"]) > 0.65):
 		analysis_history.pop_front()
 	var selected := {}
-	var selected_time := now - _analysis_delay()
+	var selected_time := now - maxf(0.0, _analysis_delay())
 	for i in range(analysis_history.size() - 1, -1, -1):
 		if float(analysis_history[i]["time"]) <= selected_time:
 			selected = analysis_history[i]
@@ -484,11 +468,12 @@ func _sample_fallback(reset_age := true) -> void:
 	audio_envelope = lerpf(audio_envelope, rms, 1.0 - exp(-delta * (40.0 if rms > audio_envelope else 4.0)))
 	var features := {"rms": rms, "onset": audio_onset, "width": width, "correlation": correlation, "channels": 1 if source_channels == 1 else 2}
 	var native_data: PackedFloat32Array = native_features.get("spectrum", PackedFloat32Array())
-	var spatial := native_analysis and sample_age <= NATIVE_GAP_TIMEOUT and int(native_features.get("channels", 2)) > 2 and native_data.size() == BANDS * 50
+	var spatial := native_analysis and sample_age <= SPATIAL_STALE_TIMEOUT and int(native_features.get("channels", 2)) > 2 and native_data.size() == BANDS * 50
 	if spatial:
 		features["channels"] = native_features["channels"]
 		features["ambisonic"] = native_features.get("ambisonic", false)
 		features["spatial"] = bound_playback.get_audio_info().get("spatial", false)
+		features["lfe"] = float(native_features.get("lfe", 0.0))
 	for i in BANDS:
 		var magnitude := magnitudes[i]
 		data[i] = clampf((linear_to_db(maxf(magnitude.x, 0.000001)) + 60.0) / 60.0, 0.0, 1.0)
@@ -497,36 +482,13 @@ func _sample_fallback(reset_age := true) -> void:
 	if reset_age:
 		sample_age = 0.0
 	if field != null and field.active:
-		_fill_directions(data, magnitudes, correlation, native_data if spatial else PackedFloat32Array())
+		if field.needs_directions():
+			_fill_directions(data, magnitudes, correlation, native_data if spatial else PackedFloat32Array())
 		field.feed(data, features)
 
 
 func _fill_directions(data: PackedFloat32Array, magnitudes: PackedVector2Array, correlation: float, spatial_data := PackedFloat32Array()) -> void:
-	if not spatial_data.is_empty():
-		for band in BANDS:
-			var native_peak := maxf(spatial_data[band], spatial_data[BANDS + band])
-			var peak := maxf(data[band], data[BANDS + band])
-			for cell in 48:
-				var index := (cell + 2) * BANDS + band
-				data[index] = clampf(spatial_data[index] + peak - native_peak, 0.0, 1.0) if spatial_data[index] > 0.0 else 0.0
-		return
-	var diffuse := (1.0 - correlation) * 0.35
-	for band in BANDS:
-		var magnitude := magnitudes[band]
-		var peak := maxf(magnitude.x, magnitude.y)
-		if peak <= 0.000001:
-			continue
-		var pan := (magnitude.y * magnitude.y - magnitude.x * magnitude.x) / maxf(0.000000000001, magnitude.length_squared())
-		var direction := Vector3(pan, 0, -sqrt(maxf(0.0, 1.0 - pan * pan)))
-		for cell in 32:
-			var dot := fallback_axes[cell].dot(direction)
-			if dot <= 0.0:
-				continue
-			var weight := pow(dot, 10.0) * (1.0 - diffuse) + dot * dot * diffuse
-			var value := clampf((linear_to_db(maxf(peak * weight, 0.000001)) + 60.0) / 60.0, 0.0, 1.0)
-			data[(cell + 2) * BANDS + band] = value
-			if cell < 16:
-				data[(cell + 34) * BANDS + band] = value
+	MusicWaveform.fill_directions(fallback_axes, data, magnitudes, correlation, spatial_data)
 
 
 func _exit_tree() -> void:
@@ -554,6 +516,9 @@ class SpectrumCanvas extends Control:
 	var title := ""
 	var embedded := false
 	var scope_indices := PackedInt32Array()
+	var _scope_points := PackedVector2Array()
+	var _scope_fill := PackedVector2Array()
+	var _scope_shades := PackedColorArray()
 	var gradient_state: Array = []
 	var gradients := {}
 	var background := _make_background()
@@ -576,48 +541,56 @@ class SpectrumCanvas extends Control:
 			draw_line(Vector2(area.position.x, area.get_center().y), Vector2(area.end.x, area.get_center().y), VpxTheme.RIM_BORDER, 1.0, true)
 			_draw_scope(area)
 		elif not levels.is_empty():
-			draw_line(Vector2(area.position.x, area.end.y), Vector2(area.end.x, area.end.y), VpxTheme.RIM_BORDER, 1.0, true)
+			draw_line(Vector2(area.position.x, area.end.y), Vector2(area.end.x, area.end.y), Color(1.0, 1.0, 1.0, 0.08), 1.0, true)
 			_draw_spectrum(area)
 
 	func _draw_spectrum(area: Rect2) -> void:
 		var base := area.end.y
 		var points := PackedVector2Array()
+		points.resize(levels.size())
+		var inv_n := area.size.x / float(levels.size() - 1) if levels.size() > 1 else 0.0
 		for i in levels.size():
-			points.append(Vector2(area.position.x + float(i) * area.size.x / (levels.size() - 1), base - clampf(levels[i], 0.0, 1.0) * area.size.y))
+			points[i] = Vector2(area.position.x + float(i) * inv_n, base - clampf(levels[i], 0.0, 1.0) * area.size.y)
 		points = _smooth(points)
 		for i in points.size():
 			points[i].y = clampf(points[i].y, area.position.y, base)
-		var colors := _gradient(points, area, 1.0)
+		var colors := _gradient_ro(points, area, 1.0)
 		var fill := points.duplicate()
-		var fill_colors := _gradient(points, area, 0.45)
+		var fill_colors := _gradient(points, area, 0.30)
 		for i in range(points.size() - 1, -1, -1):
 			fill.append(Vector2(points[i].x, base + 1.0))
 			fill_colors.append(Color(fill_colors[i], 0.0))
 		draw_polygon(fill, fill_colors)
-		draw_polyline_colors(points, _gradient(points, area, 0.18), 6.0, true)
-		draw_polyline_colors(points, colors, 2.2, true)
+		draw_polyline_colors(points, _gradient_ro(points, area, 0.12), 4.0, true)
+		draw_polyline_colors(points, colors, 2.0, true)
 
 	func _draw_scope(area: Rect2) -> void:
 		var middle := area.get_center().y
 		var half := area.size.y * 0.5
-		if wave.size() < 2:
+		var n := wave.size()
+		if n < 2:
 			return
-		var points := PackedVector2Array()
-		for i in wave.size():
-			points.append(Vector2(area.position.x + float(i) * area.size.x / (wave.size() - 1), middle - wave[i] * half))
-		var colors := _gradient(points, area, 1.0)
-		var fill := PackedVector2Array()
-		var shades := PackedColorArray()
-		fill.resize(points.size() * 2)
-		shades.resize(fill.size())
-		for i in points.size():
-			fill[i * 2] = points[i]
-			fill[i * 2 + 1] = Vector2(points[i].x, middle)
-			shades[i * 2] = Color(colors[i], 0.4)
-			shades[i * 2 + 1] = Color(colors[i], 0.0)
-		if scope_indices.size() != (points.size() - 1) * 6:
-			scope_indices.resize((points.size() - 1) * 6)
-			for i in points.size() - 1:
+		if _scope_points.size() != n:
+			_scope_points.resize(n)
+		var inv_n := area.size.x / float(n - 1)
+		for i in n:
+			_scope_points[i] = Vector2(area.position.x + float(i) * inv_n, middle - wave[i] * half)
+		var colors := _gradient_ro(_scope_points, area, 1.0)
+		if _scope_fill.size() != n * 2:
+			_scope_fill.resize(n * 2)
+		for i in n:
+			var pt := _scope_points[i]
+			_scope_fill[i * 2] = pt
+			_scope_fill[i * 2 + 1] = Vector2(pt.x, middle)
+		if _scope_shades.size() != n * 2:
+			_scope_shades.resize(n * 2)
+			for i in n:
+				var c := colors[i]
+				_scope_shades[i * 2] = Color(c, 0.4)
+				_scope_shades[i * 2 + 1] = Color(c, 0.0)
+		if scope_indices.size() != (n - 1) * 6:
+			scope_indices.resize((n - 1) * 6)
+			for i in n - 1:
 				var vertex := i * 2
 				scope_indices[i * 6] = vertex
 				scope_indices[i * 6 + 1] = vertex + 2
@@ -625,22 +598,28 @@ class SpectrumCanvas extends Control:
 				scope_indices[i * 6 + 3] = vertex
 				scope_indices[i * 6 + 4] = vertex + 3
 				scope_indices[i * 6 + 5] = vertex + 1
-		RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), scope_indices, fill, shades)
-		draw_polyline_colors(points, _gradient(points, area, 0.14), 8.0, true)
-		draw_polyline_colors(points, _gradient(points, area, 0.3), 4.0, true)
-		draw_polyline_colors(points, colors, 2.0, true)
+		RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), scope_indices, _scope_fill, _scope_shades)
+		draw_polyline_colors(_scope_points, _gradient_ro(_scope_points, area, 0.14), 8.0, true)
+		draw_polyline_colors(_scope_points, _gradient_ro(_scope_points, area, 0.3), 4.0, true)
+		draw_polyline_colors(_scope_points, colors, 2.0, true)
 
-	func _gradient(points: PackedVector2Array, area: Rect2, alpha: float) -> PackedColorArray:
+	func _gradient_ro(points: PackedVector2Array, area: Rect2, alpha: float) -> PackedColorArray:
 		var state := [area, points.size(), oscilloscope, VpxTheme.ACCENT, VpxTheme.SPECTRUM_END]
 		if gradient_state != state:
 			gradient_state = state
 			gradients.clear()
+			_scope_shades.clear()
 		if not gradients.has(alpha):
 			var colors := PackedColorArray()
-			for point in points:
-				colors.append(Color(VpxTheme.ACCENT.lerp(VpxTheme.SPECTRUM_END, clampf((point.x - area.position.x) / area.size.x, 0.0, 1.0)), alpha))
+			colors.resize(points.size())
+			var inv_w := 1.0 / area.size.x if area.size.x > 0.0 else 0.0
+			for i in points.size():
+				colors[i] = Color(VpxTheme.ACCENT.lerp(VpxTheme.SPECTRUM_END, clampf((points[i].x - area.position.x) * inv_w, 0.0, 1.0)), alpha)
 			gradients[alpha] = colors
-		return gradients[alpha].duplicate()
+		return gradients[alpha]
+
+	func _gradient(points: PackedVector2Array, area: Rect2, alpha: float) -> PackedColorArray:
+		return _gradient_ro(points, area, alpha).duplicate()
 
 	static func _smooth(points: PackedVector2Array) -> PackedVector2Array:
 		var result := PackedVector2Array()

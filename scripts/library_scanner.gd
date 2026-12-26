@@ -6,6 +6,7 @@ signal cover_found(path: String, cover: Dictionary)
 enum Sort { NAME, DATE, SIZE, PLAY_COUNT, LAST_WATCHED, RATING }
 
 const BackgroundTask := preload("res://scripts/background_task.gd")
+const MediaProbeNative := preload("res://scripts/media_probe_native.gd")
 const SCAN_TIMEOUT := 15.0
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const Shuffle := preload("res://scripts/shuffle.gd")
@@ -18,6 +19,8 @@ const EMIT_SORT_FACTOR := 3
 const COVER_BACKLOG := 256
 
 var extensions: Array = []
+var _ext_set: Dictionary = {}
+var _ext_set_size := -1
 var mutex := Mutex.new()
 var cover_requests: Array[String] = []
 var results: Array[Dictionary] = []
@@ -69,6 +72,7 @@ func cover(path: String) -> void:
 	cover_requests.append(path)
 	if cover_requests.size() > COVER_BACKLOG:
 		cover_requests.remove_at(0)
+	set_process(true)
 
 
 func clear_covers() -> void:
@@ -101,7 +105,9 @@ func _submit(request: Dictionary, lane: String) -> int:
 	var serial: int = latest[lane]
 	var job := _start_job(request)
 	jobs[lane] = job
+	set_process(true)
 	job.completed.connect(func(result: Dictionary) -> void:
+		set_process(true)
 		if serial != latest[lane]:
 			return
 		jobs.erase(lane)
@@ -110,7 +116,8 @@ func _submit(request: Dictionary, lane: String) -> int:
 			if not result.get("ok", false) and not result.get("cancelled", false):
 				finished.emit({"kind": request["kind"], "path": request["path"], "done": true, "error": true, "message": result.get("error", "This folder cannot be opened")})
 		elif lane == "cover" and not result.get("ok", false):
-			cover_found.emit(request["path"], {}))
+			for cover_path in request.get("paths", PackedStringArray()):
+				cover_found.emit(cover_path, {}))
 	return serial
 
 
@@ -137,7 +144,10 @@ static func _run_job(p_token: RefCounted, request: Dictionary, p_extensions: Arr
 				shuffle.sync(files, "")
 				worker._post({"serial": request["serial"], "lane": "playlist", "kind": "playlist", "path": request["path"], "files": files, "index": index_of(files), "shuffle": shuffle, "audio_only": request.get("audio_only", false)})
 		"cover":
-			worker._post({"serial": request["serial"], "lane": "cover", "path": request["path"], "cover": worker.folder_cover(request["path"])})
+			for cover_path in request.get("paths", PackedStringArray()):
+				if p_token.is_cancelled():
+					break
+				worker._post({"serial": request["serial"], "lane": "cover", "path": cover_path, "cover": worker.folder_cover(cover_path)})
 	worker.free()
 	return {"ok": true}
 
@@ -158,7 +168,12 @@ func _process(_delta: float) -> void:
 				job.deadline = Time.get_ticks_msec() + int(SCAN_TIMEOUT * 1000.0)
 			finished.emit(result)
 	if not jobs.has("cover") and not cover_requests.is_empty():
-		_submit({"kind": "cover", "path": cover_requests.pop_back()}, "cover")
+		var batch := PackedStringArray()
+		while not cover_requests.is_empty() and batch.size() < 6:
+			batch.append(cover_requests.pop_back())
+		_submit({"kind": "cover", "paths": batch}, "cover")
+	if jobs.is_empty() and cover_requests.is_empty():
+		set_process(false)
 
 
 func _post(result: Dictionary) -> void:
@@ -178,7 +193,12 @@ func _cancelled(serial: int) -> bool:
 
 
 func is_media(name: String) -> bool:
-	return name.get_extension().to_lower() in extensions or PanoramaFiles.is_image(name)
+	if _ext_set_size != extensions.size():
+		_ext_set.clear()
+		for ext in extensions:
+			_ext_set[str(ext).to_lower()] = true
+		_ext_set_size = extensions.size()
+	return _ext_set.has(name.get_extension().to_lower()) or PanoramaFiles.is_image(name)
 
 
 func _new_state(request: Dictionary, path: String) -> Dictionary:
@@ -207,6 +227,27 @@ func _scan_folder(request: Dictionary) -> void:
 		_scan_tree(request, path)
 		return
 	var state := _new_state(request, path)
+	if MediaProbeNative.available() and request.get("filter", {}).is_empty() and int(request["sort"]) == Sort.NAME:
+		var flat := MediaProbeNative.list_folder_flat(path, PackedStringArray(extensions), PackedStringArray(PanoramaFiles.IMAGE_EXTENSIONS))
+		if not flat.is_empty():
+			if not bool(flat.get("has_images", false)):
+				_post({"serial": serial, "lane": "listing", "kind": request["kind"], "path": path, "folders": flat["folders"], "files": flat["files"], "done": true, "entries": int(flat.get("entries", 0)), "truncated": false})
+				return
+			var raw_folders: PackedStringArray = flat.get("folders", PackedStringArray())
+			var raw_files: PackedStringArray = flat.get("files", PackedStringArray())
+			for name in raw_folders:
+				state["folders"].append(name)
+			for name in raw_files:
+				if PanoramaFiles.is_image(name):
+					if not PanoramaFiles.face_of(name).is_empty():
+						_group(state["deferred"], path).append(name)
+						continue
+					_group(state["plain_images"], path).append(name)
+				state["files"].append(name)
+			state["entries"] = raw_folders.size() + raw_files.size()
+			_resolve_faces(state, path)
+			_emit(state, true)
+			return
 	if _read_dir(dir, path, state, serial, PackedStringArray(), false):
 		return
 	_resolve_faces(state, path)
@@ -360,6 +401,17 @@ func _paths(state: Dictionary, entries: Array[String]) -> PackedStringArray:
 func _sort(paths: Array[String], keys: Dictionary, by_key: bool, by_file: bool) -> void:
 	if paths.size() < 2:
 		return
+	if MediaProbeNative.available():
+		var kv := PackedFloat64Array()
+		if by_key:
+			kv.resize(paths.size())
+			for i in paths.size():
+				kv[i] = float(keys[paths[i]])
+		var sorted := MediaProbeNative.natural_sort(PackedStringArray(paths), kv, by_key, by_file)
+		if sorted.size() == paths.size():
+			for i in paths.size():
+				paths[i] = sorted[i]
+			return
 	if by_key or by_file:
 		var names := PackedStringArray()
 		var order: Array[int] = []
@@ -434,6 +486,24 @@ func _scan_playlist(request: Dictionary) -> PackedStringArray:
 	if own_images.size() > 1:
 		return own_images
 	var root := path.get_base_dir().get_base_dir()
+	var own_folder := path.get_base_dir()
+	if MediaProbeNative.available():
+		var flat := MediaProbeNative.list_folder_flat(root, PackedStringArray(extensions), PackedStringArray(PanoramaFiles.IMAGE_EXTENSIONS))
+		if not flat.is_empty() and not bool(flat.get("has_images", false)):
+			var raw_folders: PackedStringArray = flat.get("folders", PackedStringArray())
+			if raw_folders.size() > RESOLVE_SETS_LIMIT:
+				var lazy_images := PackedStringArray()
+				lazy_images.resize(raw_folders.size())
+				var own_found := false
+				for i in raw_folders.size():
+					var fp := raw_folders[i]
+					lazy_images[i] = fp + "/"
+					if fp == own_folder:
+						own_found = true
+				if own_found:
+					request["presorted"] = true
+					return lazy_images
+				return _folder_media(own_folder)
 	var dir := DirAccess.open(root)
 	if dir == null:
 		return _folder_media(path.get_base_dir())
@@ -462,7 +532,6 @@ func _scan_playlist(request: Dictionary) -> PackedStringArray:
 		if PanoramaFiles.is_image(file):
 			images.append(file)
 	var lazy := folders.size() > RESOLVE_SETS_LIMIT
-	var own_folder := path.get_base_dir()
 	var found := false
 	for folder_name in folders:
 		var folder_path := root.path_join(folder_name)
@@ -516,12 +585,27 @@ func _folder_media(path: String) -> PackedStringArray:
 
 
 func folder_cover(path: String) -> Dictionary:
-	var dir := DirAccess.open(path)
-	if dir == null:
-		return {}
-	var shown := _media_names(path, dir.get_files())
+	var shown: Array[String] = []
+	var has_subdir := false
+	var dir: DirAccess = null
+	if MediaProbeNative.available():
+		var fast := MediaProbeNative.folder_cover_fast(path, PackedStringArray(extensions), PackedStringArray(PanoramaFiles.IMAGE_EXTENSIONS))
+		if fast.is_empty():
+			return {}
+		if not fast.has("fallback"):
+			return fast
+		if fast.has("files"):
+			var raw_files: Array[String] = []
+			raw_files.assign(fast["files"])
+			shown = PanoramaFiles.visible_images(path, raw_files)
+			has_subdir = bool(fast.get("has_subdir", false))
 	if shown.is_empty():
-		return {}
+		dir = DirAccess.open(path)
+		if dir == null:
+			return {}
+		shown = _media_names(path, dir.get_files())
+		if shown.is_empty():
+			return {}
 	var first := shown[0]
 	var tied := false
 	for i in range(1, shown.size()):
@@ -534,8 +618,8 @@ func folder_cover(path: String) -> Dictionary:
 	if tied:
 		shown.sort_custom(func(a: String, b: String) -> bool: return a.naturalnocasecmp_to(b) < 0)
 		first = shown[0]
-	var single := shown.size() == 1
-	if single:
+	var single := shown.size() == 1 and not has_subdir
+	if single and dir != null:
 		for name in dir.get_directories():
 			if not name.begins_with("."):
 				single = false
@@ -588,6 +672,8 @@ func _ordered_playlist(files: PackedStringArray, request: Dictionary) -> PackedS
 		filter = filter.duplicate()
 		for key in ["kind", "info", "formats"]:
 			filter.erase(key)
+	if request.get("presorted", false) and sort == Sort.NAME and filter.is_empty():
+		return files
 	for path: String in files:
 		if not path.ends_with("/") and not _passes(filter, path):
 			continue

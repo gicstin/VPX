@@ -4,26 +4,26 @@ enum Profile { DESKTOP, VR }
 
 const Icons := preload("res://scripts/icons.gd")
 
-const SURFACE_0 := Color("0a0d12")
-const SURFACE_1 := Color("11161f")
-const SURFACE_2 := Color("19202d")
-const SURFACE_3 := Color("232c3d")
-const RIM_BORDER := Color(0.84, 0.92, 1.0, 0.13)
+const SURFACE_0 := Color("111111")
+const SURFACE_1 := Color("181818")
+const SURFACE_2 := Color("212121")
+const SURFACE_3 := Color("2c2c2c")
+const RIM_BORDER := Color(1.0, 1.0, 1.0, 0.11)
 const BORDER_SUBTLE := RIM_BORDER
-const BORDER_STRONG := Color(0.86, 0.94, 1.0, 0.28)
+const BORDER_STRONG := Color(1.0, 1.0, 1.0, 0.22)
 const SUCCESS := Color("34d399")
 const DANGER := Color("f87171")
 
 const BACKGROUND := SURFACE_0
 const SURFACE := SURFACE_1
-const FIELD := Color("0d1118")
+const FIELD := Color("0d0d0d")
 const RAISED := SURFACE_3
-const HOVER := Color("2d384c")
+const HOVER := Color("383838")
 const LIST := SURFACE_2
-const BORDER := Color("6a7891")
-const TRACK := Color("435066")
+const BORDER := Color("6e6e6e")
+const TRACK := Color("474747")
 const DEFAULT_ACCENT := Color("70c9dc")
-const DEFAULT_TONES := [Color("a0deeb"), Color("183440"), Color("090c11"), Color("8ed1be")]
+const DEFAULT_TONES := [Color("a0deeb"), Color("24363a"), Color("0f0f0f"), Color("8ed1be")]
 const ACCENT_PRESETS := [
 	["Cyan", Color("70c9dc")],
 	["Blue", Color("82a8ff")],
@@ -34,13 +34,14 @@ const ACCENT_PRESETS := [
 	["Green", Color("8fd694")],
 	["Silver", Color("cfd6dd")],
 ]
-const TEXT := Color("f4f6fa")
-const MUTED := Color("a8b3c4")
+const TEXT := Color("ededed")
+const MUTED := Color("a8a8a8")
 const WARNING := Color("fbbf24")
-const FAINT := Color("69758a")
+const FAINT := Color("737373")
 const FOCUS := Color("f3ce85")
 const FAVORITE := Color("e8bd72")
-const SCRIM := Color("07090ee8")
+const SCRIM := Color("0a0a0ae8")
+const MODAL_SCRIM := Color(0.04, 0.04, 0.04, 0.42)
 const SHADOW := Color("0000008c")
 const OVERLAY_ALPHA := 0.92
 const SHEET_ALPHA := 0.88
@@ -187,6 +188,7 @@ static func apply_tabular_numerals(control: Control) -> void:
 
 static func _refresh_themes() -> void:
 	var live: Array[WeakRef] = []
+	var accent_helper := preload("res://scripts/theme_accent.gd")
 	for reference in themes:
 		var theme := reference.get_ref() as Theme
 		if theme == null:
@@ -194,7 +196,7 @@ static func _refresh_themes() -> void:
 		var fresh := Theme.new()
 		_populate(fresh)
 		_scale_theme(fresh)
-		theme.merge_with(fresh)
+		accent_helper.merge_blocked(theme, fresh)
 		live.append(reference)
 	themes = live
 
@@ -202,9 +204,22 @@ static func _refresh_themes() -> void:
 static func _refresh_profile_tree(node: Node) -> void:
 	if is_instance_valid(node) and node.has_method("refresh_profile"):
 		node.call("refresh_profile")
-	scale_control(node)
+	if not is_equal_approx(text_size, 1.0) or (is_instance_valid(node) and node.has_meta("vpx_font_scaled")):
+		scale_control(node)
 	for child in node.get_children():
 		_refresh_profile_tree(child)
+
+
+static func _refresh_accent_themes() -> void:
+	var live: Array[WeakRef] = []
+	var accent_helper := preload("res://scripts/theme_accent.gd")
+	for reference in themes:
+		var theme := reference.get_ref() as Theme
+		if theme == null:
+			continue
+		accent_helper.apply_to_theme(theme, ACCENT, ACCENT_HOVER, ACCENT_SOFT, ON_ACCENT, TEXT, MUTED, FAINT, RIM_BORDER)
+		live.append(reference)
+	themes = live
 
 
 static func set_accent(color: Color) -> void:
@@ -222,7 +237,7 @@ static func set_accent(color: Color) -> void:
 		ACCENT_SOFT = BACKGROUND.lerp(color, 0.2)
 		ON_ACCENT = color.darkened(0.84)
 		SPECTRUM_END = Color.from_hsv(wrapf(color.h - 0.083, 0.0, 1.0), color.s * 0.8, minf(color.v * 0.98, 1.0))
-	_refresh_themes()
+	_refresh_accent_themes()
 	var boxes: Array[Array] = []
 	for entry in accent_boxes:
 		var box := (entry[0] as WeakRef).get_ref() as StyleBoxFlat
@@ -300,13 +315,17 @@ static func accent_flat(radius := -1, margin_h := 20, margin_v := 10, tone := &"
 	return box
 
 
+static var _shared_theme: Theme
+
+
 static func build() -> Theme:
-	var theme := Theme.new()
-	_configure_fonts(theme)
-	_populate(theme)
-	_scale_theme(theme)
-	themes.append(weakref(theme))
-	return theme
+	if _shared_theme == null:
+		_shared_theme = Theme.new()
+		_configure_fonts(_shared_theme)
+		_populate(_shared_theme)
+		_scale_theme(_shared_theme)
+		themes.append(weakref(_shared_theme))
+	return _shared_theme
 
 
 static func _configure_fonts(theme: Theme) -> void:
@@ -351,6 +370,7 @@ static func _populate(theme: Theme) -> void:
 	_labels(theme)
 	_panels(theme)
 	_dialogs(theme)
+	preload("res://scripts/theme_accent.gd").populate_extra_variations(theme)
 
 
 static func icon(name: String, size := ICON_SIZE) -> Texture2D:
@@ -737,9 +757,9 @@ static func _list_items(theme: Theme) -> void:
 
 static func _line_edit(theme: Theme) -> void:
 	var r := radius_sm()
-	theme.set_stylebox("normal", "LineEdit", outlined(FIELD, BORDER, 2, r, 16, 10))
-	theme.set_stylebox("read_only", "LineEdit", outlined(FIELD, BORDER, 2, r, 16, 10))
-	theme.set_stylebox("focus", "LineEdit", outlined(FIELD, FOCUS, 3, r, 16, 10))
+	theme.set_stylebox("normal", "LineEdit", outlined(FIELD, RIM_BORDER, 1, r, 16, 10))
+	theme.set_stylebox("read_only", "LineEdit", outlined(FIELD, RIM_BORDER, 1, r, 16, 10))
+	theme.set_stylebox("focus", "LineEdit", outlined(FIELD, FOCUS, 2, r, 16, 10))
 	theme.set_color("font_color", "LineEdit", TEXT)
 	theme.set_color("font_placeholder_color", "LineEdit", MUTED)
 	theme.set_color("caret_color", "LineEdit", ACCENT_HOVER)
@@ -753,9 +773,9 @@ static func _line_edit(theme: Theme) -> void:
 static func _popup_menu(theme: Theme) -> void:
 	var r_item := radius_sm()
 	var pad := 8
-	theme.set_stylebox("panel", "PopupMenu", outlined(SURFACE, BORDER, 2, concentric(r_item, pad), pad, pad))
-	theme.set_stylebox("hover", "PopupMenu", outlined(ACCENT_SOFT, ACCENT_HOVER, 2, r_item, 16, 8))
-	theme.set_stylebox("separator", "PopupMenu", flat(RAISED, 0, 0, 1))
+	theme.set_stylebox("panel", "PopupMenu", outlined(SURFACE_1, BORDER_STRONG, 1, concentric(r_item, pad), pad, pad))
+	theme.set_stylebox("hover", "PopupMenu", outlined(ACCENT_SOFT, Color(ACCENT, 0.48), 1, r_item, 16, 8))
+	theme.set_stylebox("separator", "PopupMenu", flat(Color(1.0, 1.0, 1.0, 0.08), 0, 0, 1))
 	theme.set_color("font_color", "PopupMenu", TEXT)
 	theme.set_color("font_disabled_color", "PopupMenu", FAINT)
 	theme.set_color("font_accelerator_color", "PopupMenu", MUTED)
@@ -803,7 +823,7 @@ static func _progress(theme: Theme) -> void:
 static func _file_dialog(theme: Theme) -> void:
 	var r := radius_sm()
 	var pad := 14
-	theme.set_stylebox("panel", "FileDialog", flat(SURFACE, concentric(r, pad), pad, pad))
+	theme.set_stylebox("panel", "FileDialog", outlined(SURFACE_1, BORDER_STRONG, 1, concentric(r, pad), pad, pad))
 	theme.set_stylebox("normal", "FileDialog", flat(SURFACE, r, 8, 4))
 	theme.set_stylebox("hover", "FileDialog", hover(ACCENT_SOFT, r, 8, 4))
 	theme.set_stylebox("pressed", "FileDialog", flat(ACCENT, r, 8, 4))
@@ -866,35 +886,35 @@ static func _panels(theme: Theme) -> void:
 	theme.set_type_variation("PlayerBar", "PanelContainer")
 	theme.set_stylebox("panel", "PlayerBar", elevated_bar_style())
 	theme.set_type_variation("Bubble", "PanelContainer")
-	theme.set_stylebox("panel", "Bubble", outlined(SURFACE_3, ACCENT, 2, radius_sm(), 12, 4))
+	var bubble_border := RIM_BORDER.lerp(Color(ACCENT.r, ACCENT.g, ACCENT.b, 0.45), 0.35)
+	theme.set_stylebox("panel", "Bubble", preload("res://scripts/theme_accent.gd").floating_surface(radius_md(), 12, 6, bubble_border, 0.96, 14))
 
 
 static func _dialogs(theme: Theme) -> void:
 	var r := radius_sm()
 	var dlg_pad := 14
 	for type in ["AcceptDialog", "ConfirmationDialog", "PopupPanel"]:
-		theme.set_stylebox("panel", type, outlined(SURFACE, BORDER, 2, concentric(r, dlg_pad), dlg_pad, dlg_pad))
+		theme.set_stylebox("panel", type, outlined(SURFACE_1, BORDER_STRONG, 1, concentric(r, dlg_pad), dlg_pad, dlg_pad))
 	for type in ["Window", "AcceptDialog", "ConfirmationDialog", "FileDialog"]:
 		theme.set_color("title_color", type, TEXT)
 		theme.set_color("title_outline_modulate", type, TRANSPARENT)
 	theme.set_type_variation("TooltipSurface", "PanelContainer")
-	var tooltip := outlined(SURFACE, BORDER, 1, radius_md(), 14, 10)
-	theme.set_stylebox("panel", "TooltipSurface", tooltip)
+	theme.set_stylebox("panel", "TooltipSurface", preload("res://scripts/theme_accent.gd").floating_surface(radius_md(), 14, 10, RIM_BORDER, 0.96, 12))
 	theme.set_type_variation("TooltipLabel", "Label")
 	theme.set_font_size("font_size", "TooltipLabel", font_small())
 	theme.set_color("font_color", "TooltipLabel", TEXT)
 	theme.set_color("font_shadow_color", "TooltipLabel", TRANSPARENT)
 	var list_pad := 8
 	var r_list := concentric(r, list_pad)
-	theme.set_stylebox("panel", "ItemList", outlined(FIELD, BORDER, 1, r_list, list_pad, list_pad))
+	theme.set_stylebox("panel", "ItemList", outlined(FIELD, RIM_BORDER, 1, r_list, list_pad, list_pad))
 	for state in ["selected", "selected_focus"]:
-		theme.set_stylebox(state, "ItemList", outlined(ACCENT_SOFT, ACCENT, 2, r, 8, 4))
+		theme.set_stylebox(state, "ItemList", outlined(ACCENT_SOFT, ACCENT, 1, r, 8, 4))
 	theme.set_stylebox("cursor", "ItemList", focus_ring(r))
-	theme.set_stylebox("cursor_unfocused", "ItemList", outlined(TRANSPARENT, BORDER, 1, r, 0, 0))
+	theme.set_stylebox("cursor_unfocused", "ItemList", outlined(TRANSPARENT, RIM_BORDER, 1, r, 0, 0))
 	theme.set_stylebox("focus", "ItemList", focus_ring(r_list))
-	theme.set_stylebox("hovered", "ItemList", flat(RAISED, r, 8, 4))
+	theme.set_stylebox("hovered", "ItemList", flat(SURFACE_2, r, 8, 4))
 	for state in ["hovered_selected", "hovered_selected_focus"]:
-		theme.set_stylebox(state, "ItemList", outlined(ACCENT_SOFT, ACCENT_HOVER, 2, r, 8, 4))
+		theme.set_stylebox(state, "ItemList", outlined(ACCENT_SOFT, ACCENT_HOVER, 1, r, 8, 4))
 	theme.set_color("font_hovered_selected_color", "ItemList", TEXT)
 	theme.set_color("font_color", "ItemList", TEXT)
 	theme.set_color("font_selected_color", "ItemList", TEXT)
@@ -902,18 +922,18 @@ static func _dialogs(theme: Theme) -> void:
 
 	for state in ["embedded_border", "embedded_unfocused_border"]:
 		var border := ThemeDB.get_default_theme().get_stylebox(state, "Window").duplicate() as StyleBoxFlat
-		border.bg_color = SURFACE
-		border.border_color = BORDER
+		border.bg_color = SURFACE_1
+		border.border_color = RIM_BORDER
 		border.corner_detail = 16
 		border.anti_aliasing = true
 		border.anti_aliasing_size = 1.0
 		theme.set_stylebox(state, "Window", border)
-	theme.set_stylebox("panel", "Tree", outlined(FIELD, BORDER, 1, r_list, list_pad, list_pad))
+	theme.set_stylebox("panel", "Tree", outlined(FIELD, RIM_BORDER, 1, r_list, list_pad, list_pad))
 	theme.set_stylebox("focus", "Tree", focus_ring(r_list))
 	for state in ["selected", "selected_focus", "hovered_selected", "hovered_selected_focus"]:
-		theme.set_stylebox(state, "Tree", outlined(ACCENT_SOFT, ACCENT, 2, r, 8, 4))
+		theme.set_stylebox(state, "Tree", outlined(ACCENT_SOFT, ACCENT, 1, r, 8, 4))
 	for state in ["hovered", "hovered_dimmed", "button_hover", "custom_button_hover", "title_button_hover"]:
-		theme.set_stylebox(state, "Tree", flat(RAISED, r, 8, 4))
+		theme.set_stylebox(state, "Tree", flat(SURFACE_2, r, 8, 4))
 	for role in ["font_color", "font_hovered_color", "font_hovered_selected_color", "font_selected_color", "title_button_color"]:
 		theme.set_color(role, "Tree", TEXT)
 	for role in ["font_hovered_dimmed_color", "font_disabled_color"]:
@@ -967,12 +987,4 @@ static func _scale_tree(node: Node) -> void:
 
 
 static func scale_control(node: Variant) -> void:
-	if not is_instance_valid(node) or not node is Control or not node.is_inside_tree() or node.get_viewport().has_meta("vpx_text_size_exempt"):
-		return
-	for font_key: String in UI_FONT_KEYS:
-		var metadata := "vpx_font_" + font_key
-		if not node.has_meta(metadata) and not node.has_theme_font_size_override(font_key):
-			continue
-		if not node.has_meta(metadata):
-			node.set_meta(metadata, node.get_theme_font_size(font_key))
-		node.add_theme_font_size_override(font_key, roundi(float(node.get_meta(metadata)) * text_size))
+	preload("res://scripts/theme_accent.gd").scale_control_fast(node, text_size, UI_FONT_KEYS)

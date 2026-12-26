@@ -48,7 +48,13 @@ func _ready() -> void:
 			_sync())
 		status = Rows.hint(self, "")
 	Settings.changed.connect(_sync)
+	visibility_changed.connect(func() -> void:
+		if _sync_dirty and is_visible_in_tree():
+			_sync())
 	_sync()
+
+
+var _sync_dirty := false
 
 
 func _button(row: HBoxContainer, text: String) -> Button:
@@ -62,6 +68,10 @@ func _button(row: HBoxContainer, text: String) -> Button:
 
 
 func _sync() -> void:
+	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self):
+		_sync_dirty = true
+		return
+	_sync_dirty = false
 	selector.clear()
 	selector.add_item("Custom")
 	selector.set_item_metadata(0, "")

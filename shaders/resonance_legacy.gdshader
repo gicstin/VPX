@@ -9,6 +9,15 @@ uniform float presence = 0.0;
 uniform float bass = 0.0;
 uniform float mids = 0.0;
 uniform float treble = 0.0;
+uniform float sub = 0.0;
+uniform float kick = 0.0;
+uniform float snare = 0.0;
+uniform float hat = 0.0;
+uniform float beat_pulse = 0.0;
+uniform float bar_pulse = 0.0;
+uniform float drop_pulse = 0.0;
+uniform float beat_phase = 0.0;
+uniform float bar_phase = 0.0;
 uniform float impulse = 0.0;
 uniform float stereo_width = 0.0;
 uniform float palette = 0.0;
@@ -43,16 +52,17 @@ void vertex() {
 	float phase = INSTANCE_CUSTOM.w * TAU;
 	float t = clock * motion;
 	vec3 point;
+	float hit = max(beat_pulse, kick * 0.85);
 	if (shape == 1) {
 		float az = phase + sin(t * 0.045 + seed * 7.0) * 0.14;
 		float height = lane * 1.8 - 0.9;
 		vec3 direction = vec3(sin(az) * sqrt(1.0 - height * height), height, -cos(az) * sqrt(1.0 - height * height));
 		response = energy_at(band, direction);
-		float radius = 4.5 + seed * 23.0 + sin(t * 0.12 + phase) * 0.25;
+		float radius = 4.5 + seed * 23.0 + sin(t * 0.12 + phase) * 0.25 + sub * 0.65 * intensity + drop_pulse * 1.4;
 		float flash = pow(max(0.0, sin(clock * (0.4 + seed) + phase)), 14.0);
-		float size = (0.035 + seed * 0.04 + response * 0.08 * intensity) * (1.0 + impulse * 0.7);
+		float size = (0.035 + seed * 0.04 + response * 0.08 * intensity) * (1.0 + hit * 0.65 + hat * 0.45);
 		point = direction * radius + VERTEX * size;
-		spark = 0.5 + flash * treble;
+		spark = 0.5 + flash * (treble + hat * 0.6) + hit * 0.22;
 		edge = 0.0;
 	} else {
 		float az = VERTEX.x * TAU + phase;
@@ -63,28 +73,28 @@ void vertex() {
 		float wave = sin(az * (2.0 + floor(seed * 3.0)) + t * 0.28 + phase) * 0.3;
 		wave += sin(az * 7.0 - t * 0.18 + phase) * 0.09;
 		if (shape == 0) {
-			radius += (wave * motion + response * 1.9 + bass * 0.4) * intensity;
-			y += sin(az * 3.0 + t * 0.2 + phase) * (0.35 + response * intensity) * motion;
-			float width = (0.025 + response * 0.15 * intensity + mids * 0.035) * (0.5 + preset.x * 0.85 + preset.y * 0.7 + preset.z * 0.3);
+			radius += (wave * motion + response * 1.9 + bass * 0.45 + sub * 0.95 + drop_pulse * 1.2) * intensity;
+			y += sin(az * 3.0 + t * 0.2 + phase) * (0.35 + response * intensity + bar_pulse * 0.25) * motion;
+			float width = (0.025 + response * 0.15 * intensity + mids * 0.035 + snare * 0.03) * (0.5 + preset.x * 0.85 + preset.y * 0.7 + preset.z * 0.3);
 			y += VERTEX.y * width * (1.0 + stereo_width * 0.3);
 			point = vec3(sin(az) * radius, y, -cos(az) * radius);
 			vec3 architecture = vec3(sin(az) * cos(phase) * radius, cos(az) * radius, sin(az) * sin(phase) * radius);
 			architecture += vec3(-sin(phase), 0.0, cos(phase)) * VERTEX.y * width;
 			point = mix(point, architecture, preset.y);
-			float tilt = sin(phase) * 0.9;
+			float tilt = sin(phase) * 0.9 + bar_pulse * 0.08 * sin(bar_phase * TAU);
 			vec3 orbit = vec3(point.x, point.y * cos(tilt) - point.z * sin(tilt), point.y * sin(tilt) + point.z * cos(tilt));
 			point = mix(point, orbit, preset.z);
 			point.xz += vec2(sin(t * 0.08 + phase), cos(t * 0.1 + phase)) * motion * 0.22;
 		} else {
-			radius += (bass * 0.7 + impulse * 0.3) * intensity;
-			float width = 0.018 + response * 0.055 * intensity;
+			radius += (bass * 0.7 + sub * 0.8 + hit * 0.5 + drop_pulse * 1.0) * intensity;
+			float width = 0.018 + response * 0.055 * intensity + snare * 0.02;
 			radius += VERTEX.y * width * (1.0 + stereo_width * 0.3);
 			point = vec3(sin(az) * radius, cos(phase) * 0.35, -cos(az) * radius);
-			float tilt = phase + sin(t * 0.04 + phase) * 0.12;
+			float tilt = phase + sin(t * 0.04 + phase) * 0.12 + sin(beat_phase * TAU) * 0.03 * motion;
 			point = vec3(point.x, point.y * cos(tilt) - point.z * sin(tilt), point.y * sin(tilt) + point.z * cos(tilt));
 		}
 		edge = VERTEX.y;
-		spark = 1.0;
+		spark = 1.0 + hit * 0.3 + snare * 0.18 + bar_pulse * 0.15;
 	}
 	if (shape != 1) {
 		response = energy_at(band, normalize(point));
@@ -98,12 +108,12 @@ void fragment() {
 	vec3 colour = mix(vec3(0.03, 0.72, 1.0), vec3(0.72, 0.12, 1.0), smoothstep(0.0, 0.65, hue));
 	colour = mix(colour, vec3(1.0, 0.32, 0.12), smoothstep(0.65, 1.0, hue) * 0.7);
 	float aa = max(fwidth(edge), 0.001);
-	float filament = (1.0 - smoothstep(max(0.0, 0.14 - aa), 0.14 + aa, abs(edge))) * min(1.0, 0.28 / aa);
-	float halo = pow(max(0.0, 1.0 - abs(edge)), 2.0);
+	float ae = abs(edge);
+	float filament = (1.0 - smoothstep(max(0.0, 0.14 - aa), 0.14 + aa, ae)) * min(1.0, 0.28 / aa);
+	float fe = max(0.0, 1.0 - ae);
+	float halo = fe * fe;
 	float weight = shape == 1 ? preset.x * 0.35 + preset.y * 0.12 + preset.z : (shape == 0 ? 0.45 + preset.x * 0.75 : 0.35 + preset.y * 0.9);
-	float light = shape == 1 ? (0.35 + response * 2.0 * intensity) * spark : (0.12 * halo + filament * (0.65 + response * 2.5 * intensity + impulse * response));
+	float light = shape == 1 ? (0.35 + response * 2.0 * intensity) * spark : (0.12 * halo + filament * (0.65 + response * 2.5 * intensity + max(beat_pulse, kick * 0.85) * 0.65 * response + snare * 0.3));
 	light *= weight * presence * dim;
 	ALBEDO = colour * light;
-	EMISSION = colour * light * 0.7;
-	ALPHA = 1.0;
 }

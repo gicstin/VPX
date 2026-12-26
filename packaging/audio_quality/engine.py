@@ -12,7 +12,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PATCHES = ROOT / "addons" / "ffmpeg"
-PATCH_ORDER = ["vpx.patch", "resonance.patch", "audio-downmix.patch", "spatial-presets.patch", "stereo-spatial.patch"]
+PATCH_ORDER = ["vpx.patch", "resonance.patch", "audio-downmix.patch", "spatial-presets.patch", "stereo-spatial.patch", "engine-hardening.patch", "pipeline-opt.patch"]
 SOURCE_FILES = ["vpx_spatial_audio.cpp", "vpx_spatial_audio.h"]
 BUILD = ROOT / "build" / "audio_quality"
 

@@ -35,7 +35,7 @@ func run() -> void:
 	settings.music_visualizer_mode = 0
 	settings.volume = 100
 	settings.muted = false
-	settings.spatial_audio = true
+	settings.apply("spatial_audio", true)
 	settings.visualizer_sync = 0.0
 	var directory := ProjectSettings.globalize_path("user://channel_check_%d" % Time.get_ticks_usec())
 	DirAccess.make_dir_recursive_absolute(directory)

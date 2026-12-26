@@ -28,6 +28,7 @@ var scenes: Array = []
 var hovered := -1.0
 var hovered_bookmark := false
 var interactive := true
+var _tri_pts := PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
 
 
 func _ready() -> void:
@@ -169,23 +170,34 @@ func _has_point(point: Vector2) -> bool:
 	return mark_at(point) >= 0.0
 
 
+func near_pointer(pointer: Vector2, pad_y := 10.0) -> bool:
+	return pointer.x >= 0.0 and get_global_rect().grow_individual(0.0, pad_y, 0.0, pad_y).has_point(pointer)
+
+
+func snap_at(point: Vector2) -> Dictionary:
+	var bookmark := bookmark_at(point)
+	var time := bookmark
+	if time < 0.0:
+		time = chapter_at(point)
+	if time < 0.0:
+		time = auto_at(point)
+	if time < 0.0:
+		time = scene_at(point)
+	if time < 0.0 and hovered >= 0.0 and _in_band(point) and absf(point.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
+		time = hovered
+		bookmark = hovered if hovered_bookmark else -1.0
+	return {"time": time, "bookmark": bookmark >= 0.0}
+
+
 func _gui_input(event: InputEvent) -> void:
 	if not interactive:
 		return
 	var mouse := event as InputEventMouse
 	if mouse == null:
 		return
-	var bookmark := bookmark_at(mouse.position)
-	var time := bookmark
-	if time < 0.0:
-		time = chapter_at(mouse.position)
-	if time < 0.0:
-		time = auto_at(mouse.position)
-	if time < 0.0:
-		time = scene_at(mouse.position)
-	if time < 0.0 and hovered >= 0.0 and _in_band(mouse.position) and absf(mouse.position.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
-		time = hovered
-		bookmark = hovered if hovered_bookmark else -1.0
+	var snap := snap_at(mouse.position)
+	var time: float = float(snap.time)
+	var is_bookmark: bool = bool(snap.bookmark)
 	if time < 0.0:
 		if hovered >= 0.0:
 			hovered = -1.0
@@ -193,7 +205,7 @@ func _gui_input(event: InputEvent) -> void:
 		return
 	if event is InputEventMouseMotion:
 		hovered = time
-		hovered_bookmark = bookmark >= 0.0
+		hovered_bookmark = is_bookmark
 		queue_redraw()
 		mark_hovered.emit(time)
 	var button := event as InputEventMouseButton
@@ -204,20 +216,26 @@ func _gui_input(event: InputEvent) -> void:
 
 
 func show_marks(p_length: float, p_inset: float, p_chapters: Array, p_bookmarks: Array, p_loop: Vector2, p_session_start := -1.0, p_jumps: Variant = -1.0, p_scenes: Array = [], p_filter_segments: Array = []) -> void:
+	var next_jumps: Array
+	var next_last := -1.0
+	if p_jumps is Array:
+		next_jumps = p_jumps
+		next_last = float(next_jumps[-1]) if not next_jumps.is_empty() else -1.0
+	else:
+		next_last = float(p_jumps)
+		next_jumps = [next_last] if next_last >= 0.0 else []
+	if is_equal_approx(length, p_length) and is_equal_approx(inset, p_inset) and loop.is_equal_approx(p_loop) and is_equal_approx(session_start, p_session_start) and is_equal_approx(last_jump, next_last) and chapters == p_chapters and bookmarks == p_bookmarks and jump_marks == next_jumps and scenes == p_scenes and filter_segments == p_filter_segments:
+		return
 	length = p_length
 	inset = p_inset
-	chapters = p_chapters
-	bookmarks = p_bookmarks
+	chapters = p_chapters.duplicate()
+	bookmarks = p_bookmarks.duplicate()
 	loop = p_loop
 	session_start = p_session_start
-	if p_jumps is Array:
-		jump_marks = p_jumps.duplicate()
-		last_jump = float(jump_marks[-1]) if not jump_marks.is_empty() else -1.0
-	else:
-		last_jump = float(p_jumps)
-		jump_marks = [last_jump] if last_jump >= 0.0 else []
-	scenes = p_scenes
-	filter_segments = p_filter_segments
+	last_jump = next_last
+	jump_marks = next_jumps.duplicate()
+	scenes = p_scenes.duplicate()
+	filter_segments = p_filter_segments.duplicate()
 	if hovered >= 0.0 and not _has_mark(hovered, hovered_bookmark):
 		hovered = -1.0
 		hovered_bookmark = false
@@ -277,7 +295,10 @@ func _draw() -> void:
 	for time: float in bookmarks:
 		var x := _x(time)
 		var half := PIN_HOVER_HALF if _hovering(time, true) else PIN_HALF
-		draw_colored_polygon(PackedVector2Array([Vector2(x - half, middle - TICK_HEIGHT), Vector2(x + half, middle - TICK_HEIGHT), Vector2(x, middle - 2.0)]), BOOKMARK_COLOR)
+		_tri_pts[0] = Vector2(x - half, middle - TICK_HEIGHT)
+		_tri_pts[1] = Vector2(x + half, middle - TICK_HEIGHT)
+		_tri_pts[2] = Vector2(x, middle - 2.0)
+		draw_colored_polygon(_tri_pts, BOOKMARK_COLOR)
 	var lane := middle + TICK_HEIGHT * 0.5 + 2.0
 	if session_start >= 0.0:
 		var sx := _x(session_start)
@@ -291,7 +312,10 @@ func _draw() -> void:
 		var jx := _x(jt)
 		var half := 5.0 if latest else 4.0
 		var color := VpxTheme.ACCENT if latest else Color(VpxTheme.ACCENT, 0.55)
-		draw_colored_polygon(PackedVector2Array([Vector2(jx - half, lane), Vector2(jx + half, lane), Vector2(jx, lane + 5.0)]), color)
+		_tri_pts[0] = Vector2(jx - half, lane)
+		_tri_pts[1] = Vector2(jx + half, lane)
+		_tri_pts[2] = Vector2(jx, lane + 5.0)
+		draw_colored_polygon(_tri_pts, color)
 	var dot_y := minf(lane + 9.0, _row_height() - 2.0)
 	for time: float in scenes:
 		draw_circle(Vector2(_x(time), dot_y), 1.5, VpxTheme.FAINT)

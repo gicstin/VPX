@@ -34,8 +34,10 @@ func run() -> void:
 	field.set_active(true)
 	var bands := PackedFloat32Array()
 	bands.resize(2400)
-	for band in 96:
-		bands[band] = 0.65
+	for band in 48:
+		var t := float(band) / 47.0
+		bands[band] = 0.25 + 0.65 * (0.5 + 0.5 * sin(t * TAU * 1.5))
+		bands[48 + band] = 0.2 + 0.55 * (0.5 + 0.5 * cos(t * TAU * 2.0))
 	var wave := PackedFloat32Array()
 	wave.resize(512)
 	for sample in 256:
@@ -47,6 +49,9 @@ func run() -> void:
 		field.reset()
 		for frame in 120:
 			field.feed(bands, {"channels": 2, "rms": 0.12, "onset": 0.0})
+			field.clock += 1.0 / 60.0
+			field.travel += 0.02
+			field.spin += 0.015
 			field.beat_age += 1.0 / 60.0
 			field._process(1.0 / 60.0)
 		var title: String = settings.VISUALIZER_PRESETS[index]
@@ -66,12 +71,17 @@ func run() -> void:
 		check(difference(captured, await capture()) < 0.00001, title + " uses only controlled animation clocks")
 		silhouettes.append(captured)
 		field.sky.hide()
-		for turn in 4:
-			camera.rotation.y = turn * PI * 0.5
-			var side := await capture()
-			var black := Image.create_empty(side.get_width(), side.get_height(), false, side.get_format())
-			black.fill(Color.BLACK)
-			check(difference(side, black) > 0.0005, title + " has geometry at yaw " + str(turn * 90))
+		for quality in [1, 2]:
+			field.quality = quality
+			field._apply_quality()
+			for turn in 4:
+				camera.rotation.y = turn * PI * 0.5
+				var side := await capture()
+				var black := Image.create_empty(side.get_width(), side.get_height(), false, side.get_format())
+				black.fill(Color.BLACK)
+				check(difference(side, black) > 0.0005, title + " has geometry at q%d yaw %d" % [quality, turn * 90])
+		field.quality = 1
+		field._apply_quality()
 		camera.rotation.y = 0.0
 		field.sky.show()
 		field.silence()

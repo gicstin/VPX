@@ -4,6 +4,8 @@ var failures := 0
 
 
 func _initialize() -> void:
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_NO_FOCUS, true)
 	_run.call_deferred()
 
 
@@ -34,6 +36,8 @@ func _run() -> void:
 	check(panel_mat in main.screen.glow_materials, "3D panel registered in screen.glow_materials for video-lit glass")
 	if main.desktop_view != null:
 		check(main.desktop_view.menu_glass != null and main.desktop_view.osd_glass != null and main.desktop_view.radial_glass != null, "desktop view binds frosted glass shaders to menu, OSD, and radial wheel")
+		check(main.desktop_view.backdrop.get_index() < main.desktop_view.glass_copy.get_index(), "desktop backdrop draws before glass BackBufferCopy")
+	await _check_glass_contrast()
 
 	# 2. Dynamic media accent extraction & clean restoration
 	var amber_img := Image.create(32, 32, false, Image.FORMAT_RGBA8)
@@ -117,7 +121,7 @@ func _run() -> void:
 	if main.photo_bar != null and main.photo_bar.root != null:
 		var mc = main.photo_bar.root
 		check(mc.panel.clip_children == CanvasItem.CLIP_CHILDREN_DISABLED and mc.spectrum_frame.clip_children == CanvasItem.CLIP_CHILDREN_DISABLED, "MusicControls avoids nested clip_children inside CanvasGroup")
-		check(mc.album_glow.material is ShaderMaterial and mc.spectrum_view.material is ShaderMaterial, "MusicControls clips album glow and spectrum with rounded shader masks")
+		check(mc.cover_image.material is ShaderMaterial and mc.spectrum_view.material is ShaderMaterial, "MusicControls clips cover art and spectrum with rounded shader masks")
 
 	# Restore settings cleanly
 	settings.apply("background", orig_bg)
@@ -127,3 +131,104 @@ func _run() -> void:
 	main.queue_free()
 	await process_frame
 	quit(1 if failures > 0 else 0)
+
+
+func _render_glass_sample(bg_color: Color) -> Color:
+	var vp := SubViewport.new()
+	vp.size = Vector2i(128, 128)
+	vp.disable_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	var bg := ColorRect.new()
+	bg.size = Vector2(128, 128)
+	bg.color = bg_color
+	vp.add_child(bg)
+	var copy := BackBufferCopy.new()
+	copy.copy_mode = BackBufferCopy.COPY_MODE_VIEWPORT
+	vp.add_child(copy)
+	var ui_img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
+	ui_img.fill(Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
+	var rect := TextureRect.new()
+	rect.texture = ImageTexture.create_from_image(ui_img)
+	rect.size = Vector2(128, 128)
+	var mat := ShaderMaterial.new()
+	mat.shader = load("res://shaders/desktop_glass.gdshader")
+	mat.set_shader_parameter("glass_strength", 1.0)
+	mat.set_shader_parameter("backdrop_mix", 0.28)
+	rect.material = mat
+	vp.add_child(rect)
+	root.add_child(vp)
+	for i in 4:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var sample := vp.get_texture().get_image().get_pixel(64, 64)
+	vp.queue_free()
+	await process_frame
+	return sample
+
+
+func _render_vr_panel_sample(bg_color: Color) -> Color:
+	var vp := SubViewport.new()
+	vp.size = Vector2i(128, 128)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	var cam := Camera3D.new()
+	cam.position = Vector3(0.0, 0.0, 1.5)
+	vp.add_child(cam)
+	var bg_mesh := MeshInstance3D.new()
+	var bg_quad := QuadMesh.new()
+	bg_quad.size = Vector2(6.0, 6.0)
+	bg_mesh.mesh = bg_quad
+	bg_mesh.position = Vector3(0.0, 0.0, -1.0)
+	var bg_mat := StandardMaterial3D.new()
+	bg_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bg_mat.albedo_color = bg_color
+	bg_mesh.material_override = bg_mat
+	vp.add_child(bg_mesh)
+	var ui_img := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+	ui_img.fill(Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
+	var vid_img := Image.create(16, 16, false, Image.FORMAT_RGB8)
+	vid_img.fill(bg_color)
+	var panel_mesh := MeshInstance3D.new()
+	var panel_quad := QuadMesh.new()
+	panel_quad.size = Vector2(2.0, 2.0)
+	panel_mesh.mesh = panel_quad
+	var mat := ShaderMaterial.new()
+	mat.shader = load("res://shaders/ui_panel.gdshader")
+	mat.set_shader_parameter("panel_texture", ImageTexture.create_from_image(ui_img))
+	mat.set_shader_parameter("glass_strength", 1.0)
+	mat.set_shader_parameter("video_glow", true)
+	mat.set_shader_parameter("packed_rgb", true)
+	mat.set_shader_parameter("plane_y", ImageTexture.create_from_image(vid_img))
+	mat.set_shader_parameter("opacity", 1.0)
+	panel_mesh.material_override = mat
+	vp.add_child(panel_mesh)
+	root.add_child(vp)
+	for i in 4:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var sample := vp.get_texture().get_image().get_pixel(64, 64)
+	vp.queue_free()
+	await process_frame
+	return sample
+
+
+func _check_glass_contrast() -> void:
+	var desktop_shader: Shader = load("res://shaders/desktop_glass.gdshader")
+	var panel_shader: Shader = load("res://shaders/ui_panel.gdshader")
+	check(desktop_shader.code.contains("dark_glass_tint"), "desktop_glass shader caps backdrop luminance for bright backgrounds")
+	check(panel_shader.code.contains("capped_ambient"), "ui_panel shader caps ambient video glow for bright backgrounds")
+	check(not desktop_shader.code.contains("pointer_glow") and not panel_shader.code.contains("pointer_glow"), "glass shaders omit cursor spotlight hover glow")
+	var neutral_ok := VpxTheme.SURFACE_0.r >= 0.05
+	for c: Color in [VpxTheme.SURFACE_0, VpxTheme.SURFACE_1, VpxTheme.SURFACE_2, VpxTheme.SURFACE_3, VpxTheme.HOVER]:
+		if maxf(c.r, maxf(c.g, c.b)) - minf(c.r, minf(c.g, c.b)) > 0.01:
+			neutral_ok = false
+	check(neutral_ok, "core UI surfaces use neutral charcoal shades above pure black")
+	if DisplayServer.get_name() == "headless":
+		return
+	var desktop_white := await _render_glass_sample(Color.WHITE)
+	var desktop_white_luma := desktop_white.r * 0.299 + desktop_white.g * 0.587 + desktop_white.b * 0.114
+	check(desktop_white_luma < 0.18, "desktop glass stays dark over pure white background (luma=%.3f)" % desktop_white_luma)
+	var desktop_blue := await _render_glass_sample(Color(0.08, 0.35, 0.95))
+	check(desktop_blue.b > desktop_blue.r + 0.04, "desktop glass keeps subtle color tint over colored background (r=%.3f b=%.3f)" % [desktop_blue.r, desktop_blue.b])
+	var vr_white := await _render_vr_panel_sample(Color.WHITE)
+	var vr_white_luma := vr_white.r * 0.299 + vr_white.g * 0.587 + vr_white.b * 0.114
+	check(vr_white_luma < 0.20, "VR panel stays dark over pure white video (luma=%.3f)" % vr_white_luma)

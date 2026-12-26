@@ -23,10 +23,16 @@ class RadarCanvas extends Control:
 	var right_level := 0.0
 	var pulse_phase := 0.0
 	var active_spatial := false
+	var surround_level := 1.35
+	var lfe_gain := 1.0
+	var _cone_pts := PackedVector2Array()
+	var _nose_pts := PackedVector2Array()
 
 	func _init() -> void:
 		custom_minimum_size = Vector2(210, 184)
 		mouse_filter = MOUSE_FILTER_STOP
+		_cone_pts.resize(14)
+		_nose_pts.resize(3)
 		Tooltips.set_text(self, "Drag to preview head-tracked 7.1 rotation · double-click to reset")
 
 	func _gui_input(event: InputEvent) -> void:
@@ -57,15 +63,14 @@ class RadarCanvas extends Control:
 		var radius := minf(size.x, size.y) * 0.37
 		var accent := VpxTheme.ACCENT if active_spatial else VpxTheme.MUTED
 		var accent_hi := VpxTheme.ACCENT_HOVER if active_spatial else VpxTheme.TEXT
-		var values: Dictionary = Settings.spatial_values()
-		var surround := clampf(float(values.get("surround_level", 1.35)), 0.8, 3.0)
-		var lfe := clampf(float(values.get("lfe_gain", 1.0)), 0.0, 2.0)
+		var surround := surround_level
+		var lfe := lfe_gain
 		var energy := clampf((left_level + right_level) * 0.5, 0.0, 1.0)
 
 		# Concentric acoustic rings
 		for frac in [0.36, 0.68, 1.0]:
 			var alpha := 0.22 if frac >= 0.99 else 0.09
-			draw_arc(center, radius * frac, 0.0, TAU, 48, Color(0.84, 0.92, 1.0, alpha), 1.2, true)
+			draw_arc(center, radius * frac, 0.0, TAU, 48, Color(1.0, 1.0, 1.0, alpha), 1.2, true)
 
 		# LFE sub-bass pulse ring
 		if active_spatial and lfe > 0.02:
@@ -97,27 +102,23 @@ class RadarCanvas extends Control:
 				var tsize := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
 				draw_string(font, pos + Vector2(-tsize.x * 0.5, tsize.y * 0.32), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, VpxTheme.TEXT if active_spatial else VpxTheme.MUTED)
 
-		# Head-tracked listener orientation cone
 		var yaw := head_yaw + preview_yaw
 		var cone_r := radius * 0.62
 		var dir_a := yaw - PI * 0.5
-		var cone_pts := PackedVector2Array([center])
+		_cone_pts[0] = center
 		for step in 13:
 			var a := dir_a - 0.52 + float(step) / 12.0 * 1.04
-			cone_pts.append(center + Vector2(cos(a), sin(a)) * cone_r)
-		draw_colored_polygon(cone_pts, Color(accent.r, accent.g, accent.b, 0.18 if active_spatial else 0.08))
+			_cone_pts[step + 1] = center + Vector2(cos(a), sin(a)) * cone_r
+		draw_colored_polygon(_cone_pts, Color(accent.r, accent.g, accent.b, 0.18 if active_spatial else 0.08))
 
-		# Listener head + forward nose pointer
 		draw_circle(center, 13.0, VpxTheme.SURFACE_2)
 		draw_arc(center, 13.0, 0.0, TAU, 24, accent_hi, 2.0, true)
 		var fwd := Vector2(sin(yaw), -cos(yaw))
 		var right := Vector2(cos(yaw), sin(yaw))
-		var nose := PackedVector2Array([
-			center + fwd * 20.0,
-			center + fwd * 12.0 + right * 5.0,
-			center + fwd * 12.0 - right * 5.0,
-		])
-		draw_colored_polygon(nose, accent_hi)
+		_nose_pts[0] = center + fwd * 20.0
+		_nose_pts[1] = center + fwd * 12.0 + right * 5.0
+		_nose_pts[2] = center + fwd * 12.0 - right * 5.0
+		draw_colored_polygon(_nose_pts, accent_hi)
 
 
 var radar: RadarCanvas
@@ -248,13 +249,23 @@ func _card_style() -> StyleBoxFlat:
 	return VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.78), border, 1, VpxTheme.radius_md(), 14, 10)
 
 
+var _sync_dirty := false
+
+
 func _sync() -> void:
 	if preset_label == null:
 		return
+	_sync_calibration_buttons()
+	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self):
+		_sync_dirty = true
+		return
+	_sync_dirty = false
 	add_theme_stylebox_override("panel", _card_style())
 	var active := Settings.spatial_audio
 	radar.active_spatial = active
 	var values: Dictionary = Settings.spatial_values()
+	radar.surround_level = clampf(float(values.get("surround_level", 1.35)), 0.8, 3.0)
+	radar.lfe_gain = clampf(float(values.get("lfe_gain", 1.0)), 0.0, 2.0)
 	preset_label.text = "%s · %s" % [Settings.spatial_preset, "Head-tracked active" if active else "Spatial audio off"]
 	gain_label.text = "Surround %.2f×  ·  LFE %.2f×  ·  Bass %+.1f dB" % [
 		float(values.get("surround_level", 1.35)),
@@ -267,6 +278,10 @@ func _sync() -> void:
 
 
 func _process(delta: float) -> void:
+	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self):
+		return
+	if _sync_dirty:
+		_sync()
 	var bus := AudioServer.get_bus_index(VPXPlayer.OUTPUT_BUS)
 	var target_l := 0.0
 	var target_r := 0.0
@@ -276,9 +291,13 @@ func _process(delta: float) -> void:
 		target_l = clampf((db_l + 54.0) / 48.0, 0.0, 1.0)
 		target_r = clampf((db_r + 54.0) / 48.0, 0.0, 1.0)
 	var rate := 1.0 - exp(-delta * 16.0)
+	var prev_l := radar.left_level
+	var prev_r := radar.right_level
+	var prev_yaw := radar.head_yaw
 	radar.left_level = lerpf(radar.left_level, target_l, rate)
 	radar.right_level = lerpf(radar.right_level, target_r, rate)
 	radar.head_yaw = lerpf(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
-	_update_yaw_label()
-	_sync_calibration_buttons()
-	radar.queue_redraw()
+	if absf(radar.left_level - prev_l) > 0.002 or absf(radar.right_level - prev_r) > 0.002 or absf(radar.head_yaw - prev_yaw) > 0.0005:
+		_update_yaw_label()
+		_sync_calibration_buttons()
+		radar.queue_redraw()

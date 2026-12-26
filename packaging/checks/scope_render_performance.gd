@@ -13,7 +13,7 @@ class ReferenceCanvas extends Control:
 		var area := Rect2(16, 10, size.x - 32, size.y - 16)
 		var middle := area.get_center().y
 		var half := area.size.y * 0.5
-		draw_line(Vector2(area.position.x, middle), Vector2(area.end.x, middle), Color(VpxTheme.ACCENT, 0.3), 1.0, true)
+		draw_line(Vector2(area.position.x, middle), Vector2(area.end.x, middle), VpxTheme.RIM_BORDER, 1.0, true)
 		if wave.size() < 2:
 			return
 		var points := PackedVector2Array()

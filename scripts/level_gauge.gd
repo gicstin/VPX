@@ -7,6 +7,7 @@ func _init() -> void:
 	panel_size = Vector2(0.86, 0.16)
 	texture_density = 1100.0
 	tilt = 0.0
+	always_update = true
 
 
 func _build() -> Control:

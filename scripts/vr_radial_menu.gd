@@ -9,6 +9,8 @@ signal menu_navigated(menu_id: String, depth: int)
 const CANVAS_SIZE := 700.0
 const DEADZONE := 0.28
 const RAY_DEADZONE := 0.38
+const RAY_DEADZONE_PAD := 0.03
+const SLICE_HYSTERESIS_RAD := 0.04
 const RAY_OUTER_LIMIT := 2.4
 const PITCH_LIMIT := 45.0
 const ITEMS := [
@@ -43,6 +45,7 @@ class WheelCanvas extends Control:
 	var close_icon: Texture2D
 	var pointer_norm := Vector2.ZERO
 	var pointer_visible := false
+	var _pill_box: StyleBoxFlat
 
 	func _init() -> void:
 		custom_minimum_size = Vector2(CANVAS_SIZE, CANVAS_SIZE)
@@ -100,6 +103,10 @@ class WheelCanvas extends Control:
 			queue_redraw()
 		return dirty
 
+	var _arc_count := 0
+	var _arc_dirs: Array[PackedVector2Array] = []
+	var _pts_buf := PackedVector2Array()
+
 	func _draw() -> void:
 		var count := items.size()
 		if count <= 0:
@@ -110,10 +117,23 @@ class WheelCanvas extends Control:
 		var inner_r := outer_r * 0.39
 		var step := TAU / float(count)
 		var gap := clampf(0.24 / float(maxi(count, 4)), 0.015, 0.034)
+		var segs := 14
+		if _arc_count != count:
+			_arc_count = count
+			_arc_dirs.clear()
+			_pts_buf.resize((segs + 1) * 2)
+			for ci in count:
+				var cmid := -PI * 0.5 + float(ci) * step
+				var dirs := PackedVector2Array()
+				dirs.resize(segs + 1)
+				for s in segs + 1:
+					var a := lerpf(cmid - step * 0.5 + gap, cmid + step * 0.5 - gap, float(s) / float(segs))
+					dirs[s] = Vector2(cos(a), sin(a))
+				_arc_dirs.append(dirs)
 		var font := get_theme_font("font")
 		var dense := count >= 9
 
-		draw_circle(center, outer_r + 16.0, Color(0.03, 0.05, 0.08, 0.48))
+		draw_circle(center, outer_r + 16.0, Color(0.04, 0.04, 0.04, 0.50))
 
 		for i in count:
 			var item: Dictionary = items[i]
@@ -126,29 +146,26 @@ class WheelCanvas extends Control:
 			var r_out := outer_r + w * 10.0
 			var r_in := inner_r + w * 2.0
 
-			var pts := PackedVector2Array()
-			var segs := 14
+			var dirs := _arc_dirs[i]
 			for s in segs + 1:
-				var a := lerpf(a0, a1, float(s) / float(segs))
-				pts.append(center + Vector2(cos(a), sin(a)) * r_out)
-			for s in range(segs, -1, -1):
-				var a := lerpf(a0, a1, float(s) / float(segs))
-				pts.append(center + Vector2(cos(a), sin(a)) * r_in)
+				var d := dirs[s]
+				_pts_buf[s] = center + d * r_out
+				_pts_buf[2 * segs + 1 - s] = center + d * r_in
 
 			var base_fill := Color(VpxTheme.SURFACE_1, 0.90)
 			if is_active:
 				base_fill = base_fill.lerp(Color(VpxTheme.ACCENT_SOFT, 0.92), 0.38)
 			var active_fill := Color(VpxTheme.ACCENT_SOFT, 0.96)
 			var fill := base_fill.lerp(active_fill, w)
-			draw_colored_polygon(pts, fill)
+			draw_colored_polygon(_pts_buf, fill)
 
 			var idle_border := VpxTheme.ACCENT if is_active else VpxTheme.RIM_BORDER
 			var border_col := idle_border.lerp(VpxTheme.ACCENT_HOVER, w)
 			draw_arc(center, r_out, a0, a1, segs, border_col, (2.6 if is_active else 1.5) + w * 1.8, true)
 			draw_arc(center, r_in, a0, a1, segs, Color(border_col, 0.72), 1.2 + w * 0.6, true)
 			if w > 0.05:
-				draw_line(center + Vector2(cos(a0), sin(a0)) * r_in, center + Vector2(cos(a0), sin(a0)) * r_out, Color(border_col, w * 0.85), 1.6, true)
-				draw_line(center + Vector2(cos(a1), sin(a1)) * r_in, center + Vector2(cos(a1), sin(a1)) * r_out, Color(border_col, w * 0.85), 1.6, true)
+				draw_line(center + dirs[0] * r_in, center + dirs[0] * r_out, Color(border_col, w * 0.85), 1.6, true)
+				draw_line(center + dirs[segs] * r_in, center + dirs[segs] * r_out, Color(border_col, w * 0.85), 1.6, true)
 
 			if is_active:
 				var dot_pos := center + Vector2(cos(mid), sin(mid)) * (r_out - 11.0)
@@ -302,12 +319,13 @@ class WheelCanvas extends Control:
 		var pill_w := minf(t_sz.x + pad_x * 2.0, size.x - 24.0)
 		var py := maxf(center.y - outer_r - 48.0, 10.0)
 		var rect := Rect2(center.x - pill_w * 0.5, py, pill_w, pill_h)
-		var sb := StyleBoxFlat.new()
-		sb.bg_color = Color(VpxTheme.SURFACE_0, 0.92)
-		sb.border_color = VpxTheme.ACCENT if pinned or depth > 0 else VpxTheme.RIM_BORDER
-		sb.set_border_width_all(1)
-		sb.set_corner_radius_all(14)
-		draw_style_box(sb, rect)
+		if _pill_box == null:
+			_pill_box = StyleBoxFlat.new()
+			_pill_box.set_border_width_all(1)
+			_pill_box.set_corner_radius_all(14)
+		_pill_box.bg_color = Color(VpxTheme.SURFACE_0, 0.92)
+		_pill_box.border_color = VpxTheme.ACCENT if pinned or depth > 0 else VpxTheme.RIM_BORDER
+		draw_style_box(_pill_box, rect)
 		var draw_w := pill_w - pad_x * 2.0
 		var text_x := center.x - minf(t_sz.x, draw_w) * 0.5
 		draw_string(font, Vector2(text_x, py + 19.0), text, HORIZONTAL_ALIGNMENT_LEFT, draw_w, fsize, VpxTheme.TEXT)
@@ -624,6 +642,11 @@ func hit_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 	return {"ok": true, "point": point, "vector": norm, "distance": origin.distance_to(point)}
 
 
+func _in_hub(dist: float) -> bool:
+	var limit := RAY_DEADZONE + RAY_DEADZONE_PAD if hub_hovered else (RAY_DEADZONE - RAY_DEADZONE_PAD if selected >= 0 else RAY_DEADZONE)
+	return dist < limit
+
+
 func aim_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 	var hit := hit_from_ray(origin, direction)
 	if not hit.get("ok", false):
@@ -637,7 +660,7 @@ func aim_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 		wheel.pointer_norm = norm
 		wheel.queue_redraw()
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	var in_hub := norm.length() < RAY_DEADZONE
+	var in_hub := _in_hub(norm.length())
 	_set_hub_hovered(in_hub)
 	select_vector(Vector2.ZERO if in_hub else norm)
 	return hit
@@ -648,13 +671,15 @@ func aim_from_2d(norm: Vector2) -> void:
 		return
 	var in_bounds := norm.length() <= RAY_OUTER_LIMIT
 	pointer_in_bounds = in_bounds
-	var in_hub := in_bounds and norm.length() < RAY_DEADZONE
+	var in_hub := in_bounds and _in_hub(norm.length())
 	_set_hub_hovered(in_hub)
 	if wheel != null:
-		wheel.pointer_visible = in_bounds
-		wheel.pointer_norm = norm
-		wheel.queue_redraw()
-		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		var moved := wheel.pointer_visible != in_bounds or (in_bounds and wheel.pointer_norm.distance_squared_to(norm) > 0.000025)
+		if moved:
+			wheel.pointer_visible = in_bounds
+			wheel.pointer_norm = norm
+			wheel.queue_redraw()
+			viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	select_vector(Vector2.ZERO if (in_hub or not in_bounds) else norm)
 
 
@@ -675,9 +700,14 @@ func select_vector(vec: Vector2) -> void:
 	var next := -1
 	var count := current_items.size()
 	if count > 0 and vec.length() >= DEADZONE:
+		var slice_span := TAU / float(count)
 		var angle := atan2(vec.x, vec.y)
-		var normalized := wrapf(angle + PI / float(count), 0.0, TAU)
-		next = clampi(int(floor(normalized / (TAU / float(count)))), 0, count - 1)
+		var normalized := wrapf(angle + slice_span * 0.5, 0.0, TAU)
+		next = clampi(int(floor(normalized / slice_span)), 0, count - 1)
+		if selected >= 0 and selected < count and next != selected:
+			var diff := absf(wrapf(angle - float(selected) * slice_span, -PI, PI))
+			if diff < slice_span * 0.5 + minf(SLICE_HYSTERESIS_RAD, slice_span * 0.25):
+				next = selected
 	if next != selected:
 		selected = next
 		applied_on_hover = false

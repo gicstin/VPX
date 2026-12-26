@@ -1,6 +1,7 @@
 extends RefCounted
 
 const IMAGE_EXTENSIONS := ["jpg", "jpeg", "png", "webp", "exr", "hdr"]
+const _IMAGE_EXT_MAP := {"jpg": true, "jpeg": true, "png": true, "webp": true, "exr": true, "hdr": true}
 const HDR_EXTENSIONS := ["exr", "hdr"]
 const CUBE_ORDER := ["right", "left", "up", "down", "front", "back"]
 const FACE_NAMES := {
@@ -18,7 +19,7 @@ static var letter_regex := RegEx.create_from_string(LETTER_PATTERN)
 
 
 static func is_image(path: String) -> bool:
-	return path.get_extension().to_lower() in IMAGE_EXTENSIONS
+	return _IMAGE_EXT_MAP.has(path.get_extension().to_lower())
 
 
 static func face_of(path: String) -> Dictionary:
@@ -37,10 +38,25 @@ static func face_of(path: String) -> Dictionary:
 	return {}
 
 
+static func inspect_image(path: String) -> Dictionary:
+	var directory := path.get_base_dir()
+	var names := DirAccess.get_files_at(directory)
+	var faces := _cube_faces_from(path, directory, names)
+	if faces.size() == CUBE_ORDER.size():
+		return {"faces": faces, "equirect": "", "size": Vector2i.ZERO}
+	var equirect := _equirect_from(path, directory, names)
+	var probe_target := equirect if not equirect.is_empty() else path
+	return {"faces": faces, "equirect": equirect, "size": probe_size(probe_target)}
+
+
 static func cube_faces(path: String) -> PackedStringArray:
 	var directory := path.get_base_dir()
+	return _cube_faces_from(path, directory, DirAccess.get_files_at(directory))
+
+
+static func _cube_faces_from(path: String, directory: String, names: PackedStringArray) -> PackedStringArray:
 	var own := face_of(path)
-	var sets := _face_sets(directory)
+	var sets := _face_sets_from(Array(names))
 	var key := ""
 	if not own.is_empty():
 		key = _set_key(own)
@@ -64,13 +80,17 @@ static func cube_faces(path: String) -> PackedStringArray:
 
 
 static func equirect_for(path: String) -> String:
+	var directory := path.get_base_dir()
+	return _equirect_from(path, directory, DirAccess.get_files_at(directory))
+
+
+static func _equirect_from(path: String, directory: String, names: PackedStringArray) -> String:
 	var own := face_of(path)
 	if own.is_empty():
 		return path
-	var directory := path.get_base_dir()
 	var best := ""
 	var best_size := -1
-	for name in DirAccess.get_files_at(directory):
+	for name in names:
 		if not is_image(name) or not face_of(name).is_empty():
 			continue
 		if not _extends_prefix(name.get_basename(), own["prefix"]):

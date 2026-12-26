@@ -22,7 +22,6 @@ func _run() -> void:
 	create_timer(30, true, false, true).timeout.connect(func() -> void: quit(2))
 	var settings := root.get_node("Settings")
 	settings.playback_speed = 1.0
-	settings.audio_stretch_quality = 0
 	var host := VBoxContainer.new()
 	root.add_child(host)
 	var rows: Node = load("res://scripts/rows.gd").playback(host)
@@ -34,9 +33,6 @@ func _run() -> void:
 	await process_frame
 	check(warning.visible and warning.text.contains("lowers sound quality"), "warning appears at 1.25x and says quality drops")
 	check(warning.get_theme_color("font_color") != root.get_theme_color("font_color", "Label") or warning.theme_type_variation == &"Warning", "warning uses its own warning style")
-	settings.apply("audio_stretch_quality", 1)
-	await process_frame
-	check(warning.visible and warning.text.contains("Fast mode"), "Fast mode gets its own stronger wording")
 	settings.apply("playback_speed", 0.5)
 	await process_frame
 	check(warning.visible, "warning also shows when slowed down")

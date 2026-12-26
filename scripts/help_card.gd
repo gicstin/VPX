@@ -19,6 +19,9 @@ var version_label: Label
 var fps_timer := 0.0
 var progress: ProgressBar
 var fit_serial := 0
+var _last_fps_text := ""
+var _last_time_text := ""
+var _last_progress := -1.0
 
 
 func _init() -> void:
@@ -49,15 +52,17 @@ func _build() -> Control:
 	status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	footer.add_child(status_label)
 	fps_label = _label(FONT_SIZE, VpxTheme.MUTED)
+	VpxTheme.apply_tabular_numerals(fps_label)
 	footer.add_child(fps_label)
 	time_label = _label(FONT_SIZE, VpxTheme.MUTED)
+	VpxTheme.apply_tabular_numerals(time_label)
 	footer.add_child(time_label)
-	version_label = _label(FONT_SIZE, VpxTheme.MUTED)
+	version_label = _label(FONT_SIZE, VpxTheme.FAINT)
 	footer.add_child(version_label)
 	progress = ProgressBar.new()
 	progress.show_percentage = false
 	progress.custom_minimum_size.y = 5
-	progress.add_theme_stylebox_override("background", VpxTheme.flat(VpxTheme.TRACK, 3, 0, 0))
+	progress.add_theme_stylebox_override("background", VpxTheme.flat(Color(1.0, 1.0, 1.0, 0.14), 3, 0, 0))
 	progress.add_theme_stylebox_override("fill", VpxTheme.accent_flat(3, 0, 0))
 	column.add_child(progress)
 	Settings.changed.connect(_fit)
@@ -75,9 +80,13 @@ func show_help(title: String, entries: Array, camera: Camera3D, status := "") ->
 	for entry in entries:
 		items.add_child(_item(entry[0], entry[1], entry[2]))
 	present(camera)
+	_last_fps_text = ""
+	_last_time_text = ""
+	_last_progress = -1.0
 	_refresh_progress()
 	_refresh_fps()
 	_fit()
+	mark_dirty()
 
 
 func _process(delta: float) -> void:
@@ -93,41 +102,66 @@ func _process(delta: float) -> void:
 func _refresh_fps() -> void:
 	fps_timer = 0.0
 	var has_video := player != null and not player.current_path.is_empty() and not player.is_image() and not player.is_music_mode()
+	var changed := fps_label.visible != has_video
 	fps_label.visible = has_video
 	if not has_video:
+		if changed:
+			mark_dirty()
 		return
 	var shown := player.shown_fps()
-	fps_label.text = "%.0f / %.0f fps" % [shown, player.playback_fps()] if shown > 0.0 else "— / %.0f fps" % player.playback_fps()
+	var text := "%.0f / %.0f fps" % [shown, player.playback_fps()] if shown > 0.0 else "— / %.0f fps" % player.playback_fps()
+	if text != _last_fps_text or changed:
+		_last_fps_text = text
+		fps_label.text = text
+		mark_dirty()
 
 
 func _refresh_progress() -> void:
 	var has_media := player != null and not player.current_path.is_empty() and not player.is_image()
+	var changed := progress.visible != has_media
 	progress.visible = has_media
 	time_label.visible = has_media
 	if not has_media:
+		if changed:
+			mark_dirty()
 		return
 	var length := player.get_stream_length()
-	progress.max_value = maxf(length, 1.0)
-	progress.value = player.stream_position
-	time_label.text = "%s / %s" % [_format_time(player.stream_position), "LIVE" if player.is_live() else _format_time(length)]
+	var max_val := maxf(length, 1.0)
+	if not is_equal_approx(progress.max_value, max_val):
+		progress.max_value = max_val
+		changed = true
+	if absf(player.stream_position - _last_progress) >= 0.08 or _last_progress < 0.0:
+		_last_progress = player.stream_position
+		progress.value = player.stream_position
+		changed = true
+	var text := "%s / %s" % [_format_time(player.stream_position), "LIVE" if player.is_live() else _format_time(length)]
+	if text != _last_time_text:
+		_last_time_text = text
+		time_label.text = text
+		changed = true
+	if changed:
+		mark_dirty()
 
 
 func _fit() -> void:
+	if not visible or not is_inside_tree():
+		return
 	fit_serial += 1
 	var serial := fit_serial
 	await get_tree().process_frame
-	if serial != fit_serial:
+	if serial != fit_serial or not is_inside_tree():
 		return
 	var size := Vector2(WIDTH, maxf(content.get_combined_minimum_size().y / texture_density, MIN_HEIGHT))
 	if not size.is_equal_approx(panel_size):
 		resize(size)
+	mark_dirty()
 
 
 func _item(key: String, text: String, value: String) -> Control:
 	var line := HBoxContainer.new()
 	line.add_theme_constant_override("separation", 8)
 	var chip := PanelContainer.new()
-	chip.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.RAISED, 10, 10, 2))
+	chip.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_2, VpxTheme.RIM_BORDER, 1, 8, 10, 2))
 	var key_label := _label(KEY_FONT_SIZE, VpxTheme.TEXT)
 	key_label.text = key
 	chip.add_child(key_label)

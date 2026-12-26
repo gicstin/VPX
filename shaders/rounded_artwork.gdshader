@@ -14,10 +14,8 @@ void vertex() {
 }
 
 void fragment() {
-	if (zoom > 1.001) {
-		vec2 zoomed_uv = (UV - vec2(0.5)) / zoom + vec2(0.5);
-		COLOR = texture(TEXTURE, zoomed_uv) * vertex_color;
-	}
+	vec2 uv = zoom > 1.001 ? (UV - vec2(0.5)) / zoom + vec2(0.5) : UV;
+	COLOR = texture(TEXTURE, uv) * vertex_color;
 	vec2 pos = local_position - rect_offset;
 	float radius = min(corner_radius, min(bounds.x, bounds.y) * 0.5);
 	vec2 edge = abs(pos - bounds * 0.5) - bounds * 0.5 + radius;

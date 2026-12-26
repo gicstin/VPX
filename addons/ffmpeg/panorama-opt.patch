@@ -1,0 +1,1926 @@
+--- a/vpx_panorama.h
++++ b/vpx_panorama.h
+@@ -15,6 +15,7 @@
+ #include <godot_cpp/variant/rid.hpp>
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -60,10 +61,11 @@
+ 
+ 	struct LayerStore {
+ 		PackedByteArray bytes;
+-		VpxPinnedBuffer *pinned = nullptr;
+ 		uint8_t *data = nullptr;
++		VkDeviceSize buffer_offset = 0;
+ 		int64_t size = 0;
+ 		int width = 0;
++		int stride = 0;
+ 	};
+ 
+ 	struct FaceTemp {
+@@ -102,14 +104,23 @@
+ 	int max_size = 16384;
+ 	int max_extent = 0;
+ 	int64_t mip_budget = 0;
+-	PackedStringArray paths;
++	std::vector<String> source_paths;
++	bool source_is_hdr = false;
+ 
+ 	std::vector<std::thread> workers;
+ 	std::atomic<int> running{ 0 };
+ 	std::atomic<bool> cancelled{ false };
+ 	std::atomic<bool> geometry_ready{ false };
+ 	std::atomic<int> owned_state{ OWNED_PENDING };
++	std::atomic<bool> worker_transfer_submitted{ false };
++	bool can_async_submit = false;
+ 	std::mutex mutex;
++	std::mutex cube_barrier_mutex;
++	std::condition_variable cube_barrier_cv;
++	int cube_barrier_arrived = 0;
++	int cube_barrier_max_dim = 0;
++	bool cube_barrier_ready = false;
++	bool cube_barrier_is_jpeg = false;
+ 	String error;
+ 
+ 	int layers = 0;
+@@ -127,6 +138,7 @@
+ 	bool image_path = false;
+ 	PlaneGeometry geometry[PLANE_COUNT];
+ 	std::vector<LayerStore> stores[PLANE_COUNT];
++	std::vector<VpxPinnedBuffer *> layer_buffers;
+ 	std::vector<Ref<Image>> images[PLANE_COUNT];
+ 	std::vector<Vector2i> face_sizes;
+ 	FaceTemp face_temps[CUBE_FACES][PLANE_COUNT];
+@@ -141,6 +153,11 @@
+ 	VkCommandPool command_pool = VK_NULL_HANDLE;
+ 	VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+ 	VkFence fence = VK_NULL_HANDLE;
++	std::mutex transfer_mutex;
++	VkCommandPool face_cmd_pools[CUBE_FACES] = {};
++	bool face_dma_submitted[CUBE_FACES] = {};
++	bool dst_layout_ready = false;
++	bool any_face_dma = false;
+ 	bool transfer_in_flight = false;
+ 	bool async_mips = false;
+ 	std::vector<VkImageView> async_views;
+@@ -177,6 +194,8 @@
+ 	void _decode_tiled();
+ 	void _launch_cube();
+ 	void _decode_face(int p_face);
++	bool _sync_cube_target(int p_width, int p_height, bool p_is_jpeg);
++	void _mark_decoded_now();
+ 	void _finish_worker();
+ 	bool _decode_file(const String &p_path, int p_slot);
+ 	bool _decode_hdr(const String &p_path, int p_slot);
+@@ -184,9 +203,9 @@
+ 	String _begin_hdr(int p_slot, int p_width, int p_height);
+ 	void _scatter_row(int p_plane, int p_slot, int p_row, const uint8_t *p_src);
+ 	void _prepare_tiles(int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT]);
+-	void _prepare_face(int p_slot, int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT]);
+-	void _allocate_store(LayerStore &r_store, int p_width, int p_height);
+-	void _release_store(LayerStore &r_store);
++	void _prepare_face(int p_slot, int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT], const int p_pad_stride[PLANE_COUNT] = nullptr, const int p_pad_height[PLANE_COUNT] = nullptr);
++	void _allocate_layer_stores(int p_slot, const int p_widths[PLANE_COUNT], const int p_heights[PLANE_COUNT], const int p_strides[PLANE_COUNT], const int p_alloc_heights[PLANE_COUNT]);
++	void _release_layer_stores(int p_slot);
+ 	void _fill_neutral_chroma(int p_slot);
+ 	void _build_images(int p_slot);
+ 	bool _create_image_textures();
+@@ -195,13 +214,14 @@
+ 	int _poll();
+ 	bool _prepare_gpu();
+ 	void _allocate_owned_images();
+-	bool _import_owned_images();
++	bool _import_owned_images(bool p_direct_only);
+ 	Vector2i _scratch_size() const;
+ 	void _free_scratch();
+ 	void _free_owned_images();
+-	bool _submit_transfer();
++	bool _submit_face_dma(int p_face);
++	bool _submit_transfer(bool p_direct_shader_read);
+ 	void _finish_transfer();
+-	bool _record_async_mips();
++	bool _record_async_mips(bool p_direct_shader_read);
+ 	void _free_async_mips();
+ 	bool _upload_staged();
+ 	void _queue_mips();
+--- a/vpx_panorama.cpp
++++ b/vpx_panorama.cpp
+@@ -42,16 +42,30 @@
+ static const char *const PANORAMA_MIP_SHADER = R"(
+ #version 450
+ #define HDR %d
+-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++#define LAYERED %d
++layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
++#if LAYERED
++layout(%s, set = 0, binding = 0) uniform restrict readonly image2DArray src_image;
++layout(%s, set = 0, binding = 1) uniform restrict writeonly image2DArray dst_image;
++#else
+ layout(%s, set = 0, binding = 0) uniform restrict readonly image2D src_image;
+ layout(%s, set = 0, binding = 1) uniform restrict writeonly image2D dst_image;
++#endif
+ layout(push_constant, std430) uniform Params {
+ 	ivec4 sizes;
+ 	ivec4 axis;
+ } params;
+ const float PI = 3.14159265358979;
++const float PI_3 = 1.0471975511965976;
+ const float LOBES = 3.0;
+ const int TAPS = %d;
++float srgb_to_lin(float c) {
++	return c <= 0.04045 ? c * (1.0 / 12.92) : c * (c * (c * (c * -0.0840059 + 0.4615011) + 0.6014382) + 0.0193555) + 0.0017111;
++}
++float lin_to_srgb(float x) {
++	float c = clamp(x, 0.0, 1.0);
++	return c <= 0.0031308 ? c * 12.92 : 1.055 * exp2(log2(c) * (1.0 / 2.4)) - 0.055;
++}
+ float lanczos(float x) {
+ 	x = abs(x);
+ 	if (x < 1e-5) {
+@@ -63,33 +77,68 @@
+ 	float px = PI * x;
+ 	return LOBES * sin(px) * sin(px / LOBES) / (px * px);
+ }
+-shared float lds_tile[8][26];
++float load_sample(ivec2 coord, int layer, int mode) {
++#if LAYERED
++	float v = imageLoad(src_image, ivec3(coord, layer)).r;
++#else
++	float v = imageLoad(src_image, coord).r;
++#endif
++#if !HDR
++	if (mode == 0) {
++		v = srgb_to_lin(v);
++	}
++#endif
++	return v;
++}
++shared float lds_tile[16][48];
+ void main() {
++	int flags = params.axis.x;
++	bool horizontal = (flags & 1) == 0;
++	int mode = (flags >> 1) & 3;
++	int atlas_cols = flags >> 3;
+ 	ivec2 p = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, params.axis.y);
++	int lz = int(gl_GlobalInvocationID.z);
+ 	ivec2 src_size = params.sizes.xy;
+ 	ivec2 dst_size = params.sizes.zw;
+-	bool horizontal = params.axis.x == 0;
+-	float ratio = horizontal ? float(src_size.x) / float(dst_size.x) : float(src_size.y) / float(dst_size.y);
+-	int last = (horizontal ? src_size.x : src_size.y) - 1;
++	int src_dim = horizontal ? src_size.x : src_size.y;
++	int dst_dim = horizontal ? dst_size.x : dst_size.y;
++	int last = src_dim - 1;
++	int src_layer = 0;
++	int dst_layer = 0;
++	ivec2 src_origin = ivec2(0);
++	ivec2 dst_origin = ivec2(0);
++#if LAYERED
++	int col = atlas_cols > 0 ? (lz %% atlas_cols) : 0;
++	int row = atlas_cols > 0 ? (lz / atlas_cols) : 0;
++	if (horizontal) {
++		src_layer = params.axis.z + lz;
++		dst_layer = 0;
++		dst_origin = ivec2(col * dst_size.x, params.axis.w + row * dst_size.y);
++	} else {
++		src_layer = 0;
++		src_origin = ivec2(col * src_size.x, params.axis.w + row * src_size.y);
++		dst_layer = params.axis.z + lz;
++	}
++#endif
+ 	float sum = 0.0;
+ 	float weight = 0.0;
+ 	float lo = 1e30;
+-	float hi = 0.0;
+-	if (abs(ratio - 2.0) < 1e-4) {
++	float hi = -1e30;
++	if (src_dim == dst_dim * 2) {
+ 		const float W2[12] = float[12](0.00735584, 0.03002109, -0.06779438, -0.13288827, 0.27018982, 0.89006658, 0.89006658, 0.27018982, -0.13288827, -0.06779438, 0.03002109, 0.00735584);
+ 		int lx = int(gl_LocalInvocationID.x);
+ 		int ly = int(gl_LocalInvocationID.y);
+ 		if (horizontal) {
+-			int gbase = int(gl_WorkGroupID.x) * 16 - 5;
++			int gbase = int(gl_WorkGroupID.x) * 32 - 5;
+ 			int sy = min(p.y, src_size.y - 1);
+-			for (int t = lx; t < 26; t += 8) {
+-				lds_tile[ly][t] = imageLoad(src_image, ivec2(clamp(gbase + t, 0, last), sy)).r;
++			for (int t = lx; t < 42; t += 16) {
++				lds_tile[ly][t] = load_sample(ivec2(clamp(gbase + t, 0, last), sy) + src_origin, src_layer, mode);
+ 			}
+ 		} else {
+ 			int gbase = (int(gl_WorkGroupID.y) * 8 + params.axis.y) * 2 - 5;
+ 			int sx = min(p.x, src_size.x - 1);
+ 			for (int t = ly; t < 26; t += 8) {
+-				lds_tile[lx][t] = imageLoad(src_image, ivec2(sx, clamp(gbase + t, 0, last))).r;
++				lds_tile[lx][t] = load_sample(ivec2(sx, clamp(gbase + t, 0, last)) + src_origin, src_layer, mode);
+ 			}
+ 		}
+ 		barrier();
+@@ -101,40 +150,87 @@
+ 		for (int i = 0; i < 12; i++) {
+ 			float v = lds_tile[lane][off + i];
+ 			sum += W2[i] * v;
+-#if HDR
+ 			if (i >= 4 && i <= 7) {
+ 				lo = min(lo, v);
+ 				hi = max(hi, v);
+ 			}
+-#endif
+ 		}
+ 		weight = 1.99390136;
++	} else if (src_dim == dst_dim * 2 + 1 && dst_dim >= 16) {
++		const float W_LO[13] = float[13](0.00368917, 0.01505646, -0.03400087, -0.06664736, 0.13550812, 0.44639448, 0.44639448, 0.13550812, -0.06664736, -0.03400087, 0.01505646, 0.00368917, 0.0);
++		const float W_MID[13] = float[13](0.0, 0.01219498, -0.00000000, -0.06774988, 0.00000000, 0.30487447, 0.50136087, 0.30487447, 0.00000000, -0.06774988, -0.00000000, 0.01219498, 0.0);
++		const float W_HI[13] = float[13](0.0, 0.00368917, 0.01505646, -0.03400087, -0.06664736, 0.13550812, 0.44639448, 0.44639448, 0.13550812, -0.06664736, -0.03400087, 0.01505646, 0.00368917);
++		int lx = int(gl_LocalInvocationID.x);
++		int ly = int(gl_LocalInvocationID.y);
++		if (horizontal) {
++			int gbase = int(gl_WorkGroupID.x) * 32 - 5;
++			int sy = min(p.y, src_size.y - 1);
++			for (int t = lx; t < 43; t += 16) {
++				lds_tile[ly][t] = load_sample(ivec2(clamp(gbase + t, 0, last), sy) + src_origin, src_layer, mode);
++			}
++		} else {
++			int gbase = (int(gl_WorkGroupID.y) * 8 + params.axis.y) * 2 - 5;
++			int sx = min(p.x, src_size.x - 1);
++			for (int t = ly; t < 27; t += 8) {
++				lds_tile[lx][t] = load_sample(ivec2(sx, clamp(gbase + t, 0, last)) + src_origin, src_layer, mode);
++			}
++		}
++		barrier();
++		if (p.x >= dst_size.x || p.y >= dst_size.y) {
++			return;
++		}
++		float alpha = (float(horizontal ? p.x : p.y) + 0.5) / float(dst_dim);
++		float c0 = (1.0 - alpha) * (1.0 - 2.0 * alpha);
++		float c1 = 4.0 * alpha * (1.0 - alpha);
++		float c2 = alpha * (2.0 * alpha - 1.0);
++		int lane = horizontal ? ly : lx;
++		int off = (horizontal ? lx : ly) * 2;
++		for (int i = 0; i < 13; i++) {
++			float w = c0 * W_LO[i] + c1 * W_MID[i] + c2 * W_HI[i];
++			float v = lds_tile[lane][off + i];
++			sum += w * v;
++			if (i >= 4 && i <= 8) {
++				lo = min(lo, v);
++				hi = max(hi, v);
++			}
++		}
++		weight = 1.0;
+ 	} else {
+ 		if (p.x >= dst_size.x || p.y >= dst_size.y) {
+ 			return;
+ 		}
++		float ratio = float(src_dim) / float(dst_dim);
+ 		float center = (float(horizontal ? p.x : p.y) + 0.5) * ratio;
+ 		int first = int(floor(center - 0.5)) - (TAPS / 2 - 1);
+ 		for (int i = 0; i < TAPS; i++) {
+-			int s = first + i;
+-			float d = (float(s) + 0.5 - center) / ratio;
++			int s_idx = first + i;
++			float d = (float(s_idx) + 0.5 - center) / ratio;
+ 			float w = lanczos(d);
+-			ivec2 coord = horizontal ? ivec2(clamp(s, 0, last), p.y) : ivec2(p.x, clamp(s, 0, last));
+-			float v = imageLoad(src_image, coord).r;
++			ivec2 coord = (horizontal ? ivec2(clamp(s_idx, 0, last), p.y) : ivec2(p.x, clamp(s_idx, 0, last))) + src_origin;
++			float v = load_sample(coord, src_layer, mode);
+ 			sum += w * v;
+ 			weight += w;
+-#if HDR
+ 			if (abs(d) < 1.0) {
+ 				lo = min(lo, v);
+ 				hi = max(hi, v);
+ 			}
+-#endif
+ 		}
+ 	}
+-#if HDR
+-	imageStore(dst_image, p, vec4(clamp(sum / weight, lo, hi)));
++	float res = sum / max(weight, 1e-6);
++	if (lo <= hi) {
++		res = clamp(res, lo, hi);
++	}
++#if !HDR
++	if (mode == 0) {
++		res = lin_to_srgb(res);
++	} else {
++		res = clamp(res, 0.0, 1.0);
++	}
++#endif
++#if LAYERED
++	imageStore(dst_image, ivec3(p + dst_origin, dst_layer), vec4(res));
+ #else
+-	imageStore(dst_image, p, vec4(clamp(sum / weight, 0.0, 1.0)));
++	imageStore(dst_image, p, vec4(res));
+ #endif
+ }
+ )";
+@@ -149,9 +245,9 @@
+ 
+ static PanoramaMipPipeline *panorama_mip[2] = {};
+ 
+-static String mip_shader_source(bool p_hdr) {
++static String mip_shader_source(bool p_hdr, bool p_layered) {
+ 	const char *format = p_hdr ? "r16f" : "r8";
+-	return vformat(String(PANORAMA_MIP_SHADER), p_hdr ? 1 : 0, format, format, VPXPanorama::MIP_TAPS);
++	return vformat(String(PANORAMA_MIP_SHADER), p_hdr ? 1 : 0, p_layered ? 1 : 0, format, format, format, format, VPXPanorama::MIP_TAPS);
+ }
+ 
+ struct PanoramaAsyncMips {
+@@ -260,10 +356,15 @@
+ 	}
+ 
+ public:
+-	static const int64_t KEEP_BYTES = 512ll * 1024 * 1024;
++	int64_t keep_bytes = 512ll * 1024 * 1024;
+ 
+ 	explicit PanoramaPinnedPool(const std::shared_ptr<VpxVulkanDevice> &p_vk) :
+ 			vk(p_vk) {
++		const Dictionary mem = OS::get_singleton()->get_memory_info();
++		const int64_t phys = (int64_t)mem.get("physical", 0);
++		if (phys >= 24ll * 1024 * 1024 * 1024) {
++			keep_bytes = 1024ll * 1024 * 1024;
++		}
+ 		memory_type = vk->host_cached_memory_type;
+ 		VkPhysicalDeviceMemoryProperties properties = {};
+ 		vk->vkGetPhysicalDeviceMemoryProperties(vk->physical_device, &properties);
+@@ -282,13 +383,20 @@
+ 		return vk == p_vk;
+ 	}
+ 
++	static VkDeviceSize bucket_size(VkDeviceSize p_size) {
++		const VkDeviceSize align = p_size < (16ull * 1024 * 1024) ? (2ull * 1024 * 1024) :
++				(p_size < (64ull * 1024 * 1024) ? (8ull * 1024 * 1024) : (16ull * 1024 * 1024));
++		return ((p_size + align - 1) / align) * align;
++	}
++
+ 	VpxPinnedBuffer *acquire(VkDeviceSize p_size) {
++		const VkDeviceSize max_fit = std::max<VkDeviceSize>(p_size * 4, 16ull * 1024 * 1024);
+ 		{
+ 			std::lock_guard<std::mutex> lock(mutex);
+ 			int best = -1;
+ 			for (int i = 0; i < (int)free_buffers.size(); i++) {
+ 				const VkDeviceSize size = free_buffers[i]->size;
+-				if (size >= p_size && size <= p_size + p_size / 2 && (best < 0 || size < free_buffers[best]->size)) {
++				if (size >= p_size && size <= max_fit && (best < 0 || size < free_buffers[best]->size)) {
+ 					best = i;
+ 				}
+ 			}
+@@ -299,7 +407,7 @@
+ 				return buffer;
+ 			}
+ 		}
+-		return _allocate(p_size);
++		return _allocate(bucket_size(p_size));
+ 	}
+ 
+ 	void release(VpxPinnedBuffer *p_buffer) {
+@@ -308,7 +416,7 @@
+ 			std::lock_guard<std::mutex> lock(mutex);
+ 			free_buffers.push_back(p_buffer);
+ 			free_bytes += (int64_t)p_buffer->size;
+-			while (free_bytes > KEEP_BYTES && !free_buffers.empty()) {
++			while (free_bytes > keep_bytes && !free_buffers.empty()) {
+ 				evicted.push_back(free_buffers.front());
+ 				free_bytes -= (int64_t)free_buffers.front()->size;
+ 				free_buffers.erase(free_buffers.begin());
+@@ -817,7 +925,7 @@
+ 	}
+ 	Ref<RDShaderSource> source;
+ 	source.instantiate();
+-	source->set_stage_source(RD::SHADER_STAGE_COMPUTE, mip_shader_source(p_hdr));
++	source->set_stage_source(RD::SHADER_STAGE_COMPUTE, mip_shader_source(p_hdr, false));
+ 	Ref<RDShaderSPIRV> spirv = p_rd->shader_compile_spirv_from_source(source);
+ 	const String compile_error = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
+ 	ERR_FAIL_COND_V_MSG(!compile_error.is_empty(), nullptr, "Panorama mip shader: " + compile_error);
+@@ -849,7 +957,7 @@
+ 	for (int i = 0; i < 2; i++) {
+ 		Ref<RDShaderSource> source;
+ 		source.instantiate();
+-		source->set_stage_source(RD::SHADER_STAGE_COMPUTE, mip_shader_source(i == 1));
++		source->set_stage_source(RD::SHADER_STAGE_COMPUTE, mip_shader_source(i == 1, true));
+ 		Ref<RDShaderSPIRV> spirv = p_rd->shader_compile_spirv_from_source(source);
+ 		code[i] = spirv->get_stage_bytecode(RD::SHADER_STAGE_COMPUTE);
+ 	}
+@@ -1002,11 +1110,17 @@
+ }
+ 
+ void VPXPanorama::_fail(const String &p_message) {
+-	std::lock_guard<std::mutex> lock(mutex);
+-	if (error.is_empty()) {
+-		error = p_message;
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if (error.is_empty()) {
++			error = p_message;
++		}
++	}
++	{
++		std::lock_guard<std::mutex> lock(cube_barrier_mutex);
++		cancelled.store(true);
+ 	}
+-	cancelled.store(true);
++	cube_barrier_cv.notify_all();
+ }
+ 
+ String VPXPanorama::get_error() {
+@@ -1019,12 +1133,19 @@
+ 	layout = p_layout == LAYOUT_CUBE ? LAYOUT_CUBE : LAYOUT_TILED;
+ 	ERR_FAIL_COND_V_MSG(layout == LAYOUT_CUBE && p_paths.size() != CUBE_FACES, ERR_INVALID_PARAMETER, "cube needs 6 faces");
+ 	ERR_FAIL_COND_V_MSG(layout == LAYOUT_TILED && p_paths.size() != 1, ERR_INVALID_PARAMETER, "tiled layout needs 1 image");
+-	paths = p_paths;
++	source_paths.clear();
++	source_paths.reserve((size_t)p_paths.size());
++	for (int i = 0; i < p_paths.size(); i++) {
++		source_paths.push_back(p_paths[i]);
++	}
++	source_is_hdr = !source_paths.empty() && vpx_is_hdr_path(source_paths[0]);
+ 	wrap = p_wrap;
+ 	max_extent = p_max_extent > 0 ? p_max_extent : 0;
+ 	preview_mode = false;
+ 	source_width = 0;
+ 	source_height = 0;
++	worker_transfer_submitted.store(false);
++	can_async_submit = false;
+ 	const String budget = OS::get_singleton()->get_environment("VPX_PANO_MIP_BUDGET");
+ 	mip_budget = budget.is_empty() ? DEFAULT_MIP_BUDGET : budget.to_int();
+ 
+@@ -1042,17 +1163,21 @@
+ 				panorama_pool = std::make_shared<PanoramaPinnedPool>(vk);
+ 			}
+ 			pool = panorama_pool;
++			if (ensure_async_mips(rd, vk) != nullptr) {
++				can_async_submit = true;
++			}
+ 		}
+ 	}
+ 	start_usec = panorama_usec();
+ 	if (layout == LAYOUT_CUBE) {
+ 		layers = CUBE_FACES;
+ 		face_sizes.assign(CUBE_FACES, Vector2i());
++		layer_buffers.assign(CUBE_FACES, nullptr);
+ 		for (int p = 0; p < PLANE_COUNT; p++) {
+ 			stores[p].assign(CUBE_FACES, LayerStore());
+ 			images[p].assign(CUBE_FACES, Ref<Image>());
+ 		}
+-		running.store(CUBE_FACES);
++		running.store(CUBE_FACES + 1);
+ 		workers.emplace_back(&VPXPanorama::_launch_cube, this);
+ 	} else {
+ 		running.store(1);
+@@ -1066,12 +1191,20 @@
+ }
+ 
+ void VPXPanorama::cancel() {
+-	cancelled.store(true);
++	{
++		std::lock_guard<std::mutex> lock(cube_barrier_mutex);
++		cancelled.store(true);
++	}
++	cube_barrier_cv.notify_all();
+ 	_join();
+ }
+ 
+ void VPXPanorama::abort() {
+-	cancelled.store(true);
++	{
++		std::lock_guard<std::mutex> lock(cube_barrier_mutex);
++		cancelled.store(true);
++	}
++	cube_barrier_cv.notify_all();
+ }
+ 
+ void VPXPanorama::_join() {
+@@ -1083,11 +1216,23 @@
+ }
+ 
+ void VPXPanorama::_decode_tiled() {
+-	if (_decode_file(paths[0], 0) && image_path && !cancelled.load()) {
+-		for (int t = 0; t < tiles; t++) {
+-			_build_images(t);
++	if (_decode_file(source_paths[0], 0) && !cancelled.load()) {
++		if (image_path) {
++			for (int t = 0; t < tiles; t++) {
++				_build_images(t);
++			}
++		} else {
++			_mark_decoded_now();
++			if (can_async_submit && owned_state.load() == OWNED_ALLOCATED && get_error().is_empty()) {
++				if (_submit_transfer(true)) {
++					worker_transfer_submitted.store(true, std::memory_order_release);
++				} else {
++					_free_transfer(false);
++				}
++			}
+ 		}
+ 	}
++	_mark_decoded_now();
+ 	_finish_worker();
+ }
+ 
+@@ -1096,14 +1241,15 @@
+ 		LayerStore &store = stores[p][p_slot];
+ 		const int height = (int)(store.size / std::max(store.width * sample_bytes, 1));
+ 		Ref<Image> image = Image::create_from_data(store.width, height, false, sample_bytes > 1 ? Image::FORMAT_RH : Image::FORMAT_R8, store.bytes);
+-		_release_store(store);
+ 		if (image.is_null()) {
++			_release_layer_stores(p_slot);
+ 			_fail("cannot build panorama image");
+ 			return;
+ 		}
+ 		image->generate_mipmaps();
+ 		images[p][p_slot] = image;
+ 	}
++	_release_layer_stores(p_slot);
+ }
+ 
+ bool VPXPanorama::_create_image_textures() {
+@@ -1128,43 +1274,68 @@
+ 	return true;
+ }
+ 
+-void VPXPanorama::_launch_cube() {
+-	int target = 0;
+-	for (int face = 0; face < CUBE_FACES && !cancelled.load(); face++) {
+-		const Dictionary header = probe(paths[face]);
+-		target = std::max(target, std::max((int)header.get("width", 0), (int)header.get("height", 0)));
+-	}
+-	const bool hdr_cube = paths.size() > 0 && vpx_is_hdr_path(paths[0]);
+-	const int cap = (max_extent > 0 && !hdr_cube) ? std::min(max_size, max_extent) : max_size;
+-	cube_target = std::min(target, cap);
+-	if (max_extent > 0 && !hdr_cube && target > cap) {
+-		const String ext = paths[0].get_extension().to_lower();
+-		if (ext == "jpg" || ext == "jpeg") {
++bool VPXPanorama::_sync_cube_target(int p_width, int p_height, bool p_is_jpeg) {
++	std::unique_lock<std::mutex> lock(cube_barrier_mutex);
++	cube_barrier_max_dim = std::max(cube_barrier_max_dim, std::max(p_width, p_height));
++	if (p_is_jpeg) {
++		cube_barrier_is_jpeg = true;
++	}
++	cube_barrier_arrived++;
++	if (cube_barrier_arrived >= CUBE_FACES) {
++		const int cap = (max_extent > 0 && !source_is_hdr) ? std::min(max_size, max_extent) : max_size;
++		cube_target = std::min(cube_barrier_max_dim, cap);
++		if (max_extent > 0 && !source_is_hdr && cube_barrier_is_jpeg && cube_barrier_max_dim > cap) {
+ 			int d = 1;
+-			while (d < 8 && (target + d - 1) / d > cap) {
++			while (d < 8 && (cube_barrier_max_dim + d - 1) / d > cap) {
+ 				d *= 2;
+ 			}
+-			cube_target = std::min((target + d - 1) / d, cap);
++			cube_target = std::min((cube_barrier_max_dim + d - 1) / d, cap);
+ 		}
++		cube_barrier_ready = true;
++		cube_barrier_cv.notify_all();
++	} else {
++		cube_barrier_cv.wait(lock, [&]() { return cube_barrier_ready || cancelled.load(); });
+ 	}
++	return cube_barrier_ready && !cancelled.load();
++}
++
++void VPXPanorama::_launch_cube() {
+ 	std::vector<std::thread> faces;
++	faces.reserve(CUBE_FACES);
+ 	for (int face = 0; face < CUBE_FACES; face++) {
+ 		faces.emplace_back(&VPXPanorama::_decode_face, this, face);
+ 	}
+ 	for (std::thread &face : faces) {
+ 		face.join();
+ 	}
++	_mark_decoded_now();
++	if (!cancelled.load() && get_error().is_empty() && !image_path) {
++		bool valid = face_sizes[0].x > 0 && face_sizes[0].x == face_sizes[0].y;
++		for (int face = 1; face < CUBE_FACES && valid; face++) {
++			if (face_sizes[face] != face_sizes[0]) {
++				valid = false;
++			}
++		}
++		if (valid && can_async_submit && owned_state.load() == OWNED_ALLOCATED) {
++			if (_submit_transfer(true)) {
++				worker_transfer_submitted.store(true, std::memory_order_release);
++			} else {
++				_free_transfer(false);
++			}
++		}
++	}
++	_finish_worker();
+ }
+ 
+ void VPXPanorama::_decode_face(int p_face) {
+-	if (_decode_file(paths[p_face], p_face) && !cancelled.load()) {
++	if (_decode_file(source_paths[p_face], p_face) && !cancelled.load()) {
+ 		for (int p = 0; p < PLANE_COUNT; p++) {
+ 			FaceTemp &temp = face_temps[p_face][p];
+ 			if (temp.pixels.empty()) {
+ 				continue;
+ 			}
+ 			LayerStore &store = stores[p][p_face];
+-			const int height = (int)(store.size / std::max(store.width * sample_bytes, 1));
++			const int height = geometry[p].height;
+ 			if (sample_bytes > 1) {
+ 				resample_plane(reinterpret_cast<const uint16_t *>(temp.pixels.data()), temp.width, temp.height, reinterpret_cast<uint16_t *>(store.data), store.width, height);
+ 			} else {
+@@ -1174,42 +1345,80 @@
+ 		}
+ 		if (image_path) {
+ 			_build_images(p_face);
++		} else if (can_async_submit && !cancelled.load() && get_error().is_empty()) {
++			_submit_face_dma(p_face);
+ 		}
+ 	}
++	_mark_decoded_now();
+ 	_finish_worker();
+ }
+ 
+-void VPXPanorama::_finish_worker() {
++void VPXPanorama::_mark_decoded_now() {
+ 	const int64_t now = panorama_usec();
+ 	int64_t previous = decoded_at_usec.load();
+ 	while (now > previous && !decoded_at_usec.compare_exchange_weak(previous, now)) {
+ 	}
++}
++
++void VPXPanorama::_finish_worker() {
+ 	running.fetch_sub(1);
+ }
+ 
+-void VPXPanorama::_allocate_store(LayerStore &r_store, int p_width, int p_height) {
++static inline int64_t align_up_256(int64_t p_n) {
++	return (p_n + 255ll) & ~255ll;
++}
++
++void VPXPanorama::_allocate_layer_stores(int p_slot, const int p_widths[PLANE_COUNT], const int p_heights[PLANE_COUNT], const int p_strides[PLANE_COUNT], const int p_alloc_heights[PLANE_COUNT]) {
+ 	const int64_t begin = panorama_usec();
+-	r_store.width = p_width;
+-	r_store.size = (int64_t)p_width * p_height * sample_bytes;
+-	if (pool) {
+-		r_store.pinned = pool->acquire((VkDeviceSize)r_store.size);
++	int64_t offsets[PLANE_COUNT] = {};
++	int64_t sizes[PLANE_COUNT] = {};
++	int64_t total = 0;
++	for (int p = 0; p < PLANE_COUNT; p++) {
++		offsets[p] = total;
++		sizes[p] = (int64_t)p_strides[p] * p_alloc_heights[p] * sample_bytes;
++		total = align_up_256(total + sizes[p]);
++	}
++	VpxPinnedBuffer *buf = nullptr;
++	if (pool && !image_path) {
++		buf = pool->acquire((VkDeviceSize)total);
+ 	}
+-	if (r_store.pinned != nullptr) {
+-		r_store.data = r_store.pinned->mapped;
++	layer_buffers[p_slot] = buf;
++	if (buf != nullptr) {
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			LayerStore &s = stores[p][p_slot];
++			s.width = p_widths[p];
++			s.stride = p_strides[p];
++			s.buffer_offset = (VkDeviceSize)offsets[p];
++			s.size = sizes[p];
++			s.data = buf->mapped + offsets[p];
++		}
+ 	} else {
+-		r_store.bytes.resize(r_store.size);
+-		r_store.data = r_store.bytes.ptrw();
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			LayerStore &s = stores[p][p_slot];
++			s.width = p_widths[p];
++			s.stride = p_widths[p];
++			s.buffer_offset = 0;
++			s.size = (int64_t)p_widths[p] * p_heights[p] * sample_bytes;
++			s.bytes.resize(s.size);
++			s.data = s.bytes.ptrw();
++		}
+ 	}
+ 	alloc_usec.fetch_add(panorama_usec() - begin);
+ }
+ 
+-void VPXPanorama::_release_store(LayerStore &r_store) {
+-	if (r_store.pinned != nullptr) {
+-		pool->release(r_store.pinned);
+-		r_store.pinned = nullptr;
++void VPXPanorama::_release_layer_stores(int p_slot) {
++	if (p_slot >= 0 && p_slot < (int)layer_buffers.size() && layer_buffers[p_slot] != nullptr) {
++		pool->release(layer_buffers[p_slot]);
++		layer_buffers[p_slot] = nullptr;
++	}
++	for (int p = 0; p < PLANE_COUNT; p++) {
++		if (p_slot >= 0 && p_slot < (int)stores[p].size()) {
++			LayerStore &s = stores[p][p_slot];
++			s.bytes = PackedByteArray();
++			s.data = nullptr;
++			s.buffer_offset = 0;
++		}
+ 	}
+-	r_store.bytes = PackedByteArray();
+-	r_store.data = nullptr;
+ }
+ 
+ void VPXPanorama::_prepare_tiles(int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT]) {
+@@ -1226,6 +1435,8 @@
+ 	}
+ 	tiles = count;
+ 	layers = count;
++	int widths[PLANE_COUNT];
++	int heights[PLANE_COUNT];
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		PlaneGeometry &g = geometry[p];
+ 		g.width = (p_width + p_ratio_x[p] - 1) / p_ratio_x[p];
+@@ -1233,19 +1444,22 @@
+ 		g.core = core / p_ratio_x[p];
+ 		g.gutter = GUTTER / p_ratio_x[p];
+ 		g.tile_width = g.core + 2 * g.gutter;
++		widths[p] = g.tile_width;
++		heights[p] = g.height;
+ 	}
+ 	_allocate_owned_images();
+ 	geometry_ready.store(true);
++	layer_buffers.assign(count, nullptr);
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		stores[p].assign(count, LayerStore());
+ 		images[p].assign(count, Ref<Image>());
+-		for (int t = 0; t < count; t++) {
+-			_allocate_store(stores[p][t], geometry[p].tile_width, geometry[p].height);
+-		}
++	}
++	for (int t = 0; t < count; t++) {
++		_allocate_layer_stores(t, widths, heights, widths, heights);
+ 	}
+ }
+ 
+-void VPXPanorama::_prepare_face(int p_slot, int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT]) {
++void VPXPanorama::_prepare_face(int p_slot, int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT], const int p_pad_stride[PLANE_COUNT], const int p_pad_height[PLANE_COUNT]) {
+ 	const int raw_width = p_width;
+ 	const int raw_height = p_height;
+ 	if (cube_target > 0 && (p_width != cube_target || p_height != cube_target)) {
+@@ -1279,19 +1493,31 @@
+ 	}
+ 	if (allocate) {
+ 		_allocate_owned_images();
+-		geometry_ready.store(true);
++		{
++			std::lock_guard<std::mutex> lock(cube_barrier_mutex);
++			geometry_ready.store(true);
++		}
++		cube_barrier_cv.notify_all();
+ 	}
++	bool any_resample = false;
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		const int src_w = (raw_width + p_ratio_x[p] - 1) / p_ratio_x[p];
+ 		const int src_h = (raw_height + p_ratio_y[p] - 1) / p_ratio_y[p];
+ 		if (src_w != target_w[p] || src_h != target_h[p]) {
++			any_resample = true;
+ 			FaceTemp &temp = face_temps[p_slot][p];
+ 			temp.width = src_w;
+ 			temp.height = src_h;
+ 			temp.pixels.resize((size_t)temp.width * temp.height * sample_bytes);
+ 		}
+-		_allocate_store(stores[p][p_slot], target_w[p], target_h[p]);
+ 	}
++	int strides[PLANE_COUNT];
++	int alloc_h[PLANE_COUNT];
++	for (int p = 0; p < PLANE_COUNT; p++) {
++		strides[p] = (!any_resample && p_pad_stride != nullptr && p_pad_stride[p] >= target_w[p]) ? p_pad_stride[p] : target_w[p];
++		alloc_h[p] = (!any_resample && p_pad_height != nullptr && p_pad_height[p] >= target_h[p]) ? p_pad_height[p] : target_h[p];
++	}
++	_allocate_layer_stores(p_slot, target_w, target_h, strides, alloc_h);
+ }
+ 
+ void VPXPanorama::_fill_neutral_chroma(int p_slot) {
+@@ -1316,7 +1542,7 @@
+ 			return;
+ 		}
+ 		LayerStore &store = stores[p_plane][p_slot];
+-		memcpy(store.data + (int64_t)p_row * store.width * sample_bytes, p_src, store.width * bytes);
++		memcpy(store.data + (int64_t)p_row * store.stride * sample_bytes, p_src, store.width * bytes);
+ 		return;
+ 	}
+ 	const PlaneGeometry &g = geometry[p_plane];
+@@ -1385,6 +1611,9 @@
+ 
+ String VPXPanorama::_begin_hdr(int p_slot, int p_width, int p_height) {
+ 	const bool cube = layout == LAYOUT_CUBE;
++	if (cube && !_sync_cube_target(p_width, p_height, false)) {
++		return "cancelled";
++	}
+ 	if (p_height > max_size || (cube && p_width > max_size)) {
+ 		return vformat("%dx%d exceeds the GPU texture limit %d", p_width, p_height, max_size);
+ 	}
+@@ -1470,6 +1699,9 @@
+ 		image->convert(Image::FORMAT_RGB8);
+ 		const int orig_w = image->get_width();
+ 		const int orig_h = image->get_height();
++		if (cube && !_sync_cube_target(orig_w, orig_h, false)) {
++			return false;
++		}
+ 		int w = orig_w;
+ 		int h = orig_h;
+ 		const int cap = max_extent > 0 ? std::min(max_size, max_extent) : max_size;
+@@ -1542,6 +1774,10 @@
+ 	}
+ 	jpeg_mem_src(&info, bytes.data(), bytes.size());
+ 	jpeg_read_header(&info, TRUE);
++	if (cube && !_sync_cube_target((int)info.image_width, (int)info.image_height, true)) {
++		jpeg_destroy_decompress(&info);
++		return false;
++	}
+ 	info.dct_method = max_extent > 0 ? JDCT_IFAST : JDCT_ISLOW;
+ 
+ 	const int cap = max_extent > 0 ? std::min(max_size, max_extent) : max_size;
+@@ -1561,10 +1797,11 @@
+ 		if (max_extent > 0 && denom > 1) {
+ 			preview_mode = true;
+ 		}
++		scale_denom = std::max(scale_denom, denom);
+ 	}
+ 
+ 	const bool gray = info.jpeg_color_space == JCS_GRAYSCALE && info.num_components == 1;
+-	bool raw = denom == 1 && (gray || (info.jpeg_color_space == JCS_YCbCr && info.num_components == 3));
++	bool raw = gray || (info.jpeg_color_space == JCS_YCbCr && info.num_components == 3);
+ 	if (raw && !gray) {
+ 		const jpeg_component_info *c = info.comp_info;
+ 		raw = c[1].h_samp_factor == 1 && c[1].v_samp_factor == 1 && c[2].h_samp_factor == 1 && c[2].v_samp_factor == 1 && c[0].h_samp_factor <= 2 && c[0].v_samp_factor <= 2;
+@@ -1573,44 +1810,76 @@
+ 	int ratio_x[PLANE_COUNT] = { 1, 1, 1 };
+ 	int ratio_y[PLANE_COUNT] = { 1, 1, 1 };
+ 	if (raw) {
++		info.scale_num = 1;
++		info.scale_denom = denom;
+ 		info.raw_data_out = TRUE;
+ 		info.do_fancy_upsampling = FALSE;
+ 		jpeg_start_decompress(&info);
+-		const int max_h = info.max_h_samp_factor;
+-		const int max_v = info.max_v_samp_factor;
++		const int width = (int)info.output_width;
++		const int height = (int)info.output_height;
++		const int components = info.num_components;
++		int pad_stride[PLANE_COUNT] = {};
++		int pad_height[PLANE_COUNT] = {};
++		int comp_rows[PLANE_COUNT] = {};
++		int comp_stride[PLANE_COUNT] = {};
++		int comp_height[PLANE_COUNT] = {};
+ 		for (int p = 0; p < PLANE_COUNT; p++) {
+ 			if (gray) {
+ 				ratio_x[p] = p == 0 ? 1 : 2;
+ 				ratio_y[p] = p == 0 ? 1 : 2;
+ 			} else {
+-				ratio_x[p] = max_h / info.comp_info[p].h_samp_factor;
+-				ratio_y[p] = max_v / info.comp_info[p].v_samp_factor;
++				const jpeg_component_info &comp = info.comp_info[p];
++				ratio_x[p] = ((int)comp.downsampled_width == width) ? 1 : 2;
++				ratio_y[p] = ((int)comp.downsampled_height == height) ? 1 : 2;
+ 			}
+ 		}
+-		const int width = info.output_width;
+-		const int height = info.output_height;
++		for (int c = 0; c < components; c++) {
++			const jpeg_component_info &comp = info.comp_info[c];
++#if JPEG_LIB_VERSION >= 70
++			const int dct_v = comp.DCT_v_scaled_size;
++			const int dct_h = comp.DCT_h_scaled_size;
++#else
++			const int dct_v = comp.DCT_scaled_size;
++			const int dct_h = comp.DCT_scaled_size;
++#endif
++			comp_rows[c] = comp.v_samp_factor * dct_v;
++			comp_stride[c] = (int)comp.width_in_blocks * dct_h;
++			comp_height[c] = (int)comp.downsampled_height;
++			pad_stride[c] = comp_stride[c];
++			pad_height[c] = ((comp_height[c] + comp_rows[c] - 1) / std::max(comp_rows[c], 1)) * comp_rows[c];
++		}
++		if (gray) {
++			pad_stride[1] = pad_stride[2] = (width + 1) / 2;
++			pad_height[1] = pad_height[2] = (height + 1) / 2;
++		}
+ 		if (cube) {
+-			_prepare_face(p_slot, width, height, ratio_x, ratio_y);
++			_prepare_face(p_slot, width, height, ratio_x, ratio_y, pad_stride, pad_height);
+ 		} else {
+ 			_prepare_tiles(width, height, ratio_x, ratio_y);
+ 		}
+ 		if (gray) {
+ 			_fill_neutral_chroma(p_slot);
+ 		}
+-		const int components = info.num_components;
+-		const int rows_per_call = max_v * DCTSIZE;
++#if JPEG_LIB_VERSION >= 70
++		const int min_dct_v = info.min_DCT_v_scaled_size;
++#else
++		const int min_dct_v = info.min_DCT_scaled_size;
++#endif
++		const int rows_per_call = info.max_v_samp_factor * min_dct_v;
++		bool direct_cube = cube && layer_buffers[p_slot] != nullptr;
++		for (int c = 0; c < components && direct_cube; c++) {
++			if (!face_temps[p_slot][c].pixels.empty() || stores[c][p_slot].stride < comp_stride[c] || stores[c][p_slot].size < (int64_t)stores[c][p_slot].stride * pad_height[c]) {
++				direct_cube = false;
++			}
++		}
+ 		JSAMPARRAY planes[PLANE_COUNT] = {};
+-		int comp_rows[PLANE_COUNT] = {};
+-		int comp_height[PLANE_COUNT] = {};
+ 		for (int c = 0; c < components; c++) {
+-			const jpeg_component_info &comp = info.comp_info[c];
+-			comp_rows[c] = comp.v_samp_factor * DCTSIZE;
+-			const int stride = comp.width_in_blocks * DCTSIZE;
+-			comp_height[c] = comp.downsampled_height;
+-			buffers[c].resize((size_t)stride * comp_rows[c]);
+ 			row_pointers[c].resize(comp_rows[c]);
+-			for (int r = 0; r < comp_rows[c]; r++) {
+-				row_pointers[c][r] = buffers[c].data() + (size_t)r * stride;
++			if (!direct_cube) {
++				buffers[c].resize((size_t)comp_stride[c] * comp_rows[c]);
++				for (int r = 0; r < comp_rows[c]; r++) {
++					row_pointers[c][r] = buffers[c].data() + (size_t)r * comp_stride[c];
++				}
+ 			}
+ 			planes[c] = row_pointers[c].data();
+ 		}
+@@ -1620,13 +1889,24 @@
+ 				jpeg_destroy_decompress(&info);
+ 				return false;
+ 			}
+-			const int base = info.output_scanline;
+-			jpeg_read_raw_data(&info, planes, rows_per_call);
+-			for (int c = 0; c < components; c++) {
+-				const int first = base / rows_per_call * comp_rows[c];
+-				for (int r = 0; r < comp_rows[c]; r++) {
+-					if (first + r < comp_height[c]) {
+-						_scatter_row(c, p_slot, first + r, row_pointers[c][r]);
++			const int base = (int)info.output_scanline;
++			if (direct_cube) {
++				for (int c = 0; c < components; c++) {
++					const int first = (base / rows_per_call) * comp_rows[c];
++					uint8_t *dst_base = stores[c][p_slot].data + (int64_t)first * stores[c][p_slot].stride;
++					for (int r = 0; r < comp_rows[c]; r++) {
++						row_pointers[c][r] = dst_base + (int64_t)r * stores[c][p_slot].stride;
++					}
++				}
++				jpeg_read_raw_data(&info, planes, rows_per_call);
++			} else {
++				jpeg_read_raw_data(&info, planes, rows_per_call);
++				for (int c = 0; c < components; c++) {
++					const int first = (base / rows_per_call) * comp_rows[c];
++					for (int r = 0; r < comp_rows[c]; r++) {
++						if (first + r < comp_height[c]) {
++							_scatter_row(c, p_slot, first + r, row_pointers[c][r]);
++						}
+ 					}
+ 				}
+ 			}
+@@ -1643,10 +1923,6 @@
+ 		}
+ 		const int width = info.output_width;
+ 		const int height = info.output_height;
+-		{
+-			std::lock_guard<std::mutex> lock(mutex);
+-			scale_denom = std::max(scale_denom, denom);
+-		}
+ 		if (cube) {
+ 			_prepare_face(p_slot, width, height, ratio_x, ratio_y);
+ 		} else {
+@@ -1724,7 +2000,7 @@
+ 			stage = STAGE_FAILED;
+ 			return STATUS_FAILED;
+ 		}
+-		if (!image_path && !gpu_prepared && geometry_ready.load() && owned_state.load() != OWNED_PENDING && !_prepare_gpu()) {
++		if (!image_path && !can_async_submit && !gpu_prepared && geometry_ready.load() && owned_state.load() != OWNED_PENDING && !_prepare_gpu()) {
+ 			stage = STAGE_FAILED;
+ 			return STATUS_FAILED;
+ 		}
+@@ -1762,31 +2038,37 @@
+ 			stage = STAGE_READY;
+ 			return STATUS_READY;
+ 		}
+-		if (!gpu_prepared && !_prepare_gpu()) {
+-			stage = STAGE_FAILED;
+-			return STATUS_FAILED;
+-		}
+-		if (owned_images[0] != VK_NULL_HANDLE) {
+-			if ((uint64_t)Engine::get_singleton()->get_frames_drawn() < prime_frame + PRIME_FRAMES) {
+-				return STATUS_LOADING;
++		if (worker_transfer_submitted.load(std::memory_order_acquire)) {
++			transfer_in_flight = true;
++			stage = STAGE_TRANSFER;
++		} else {
++			if (!gpu_prepared && !_prepare_gpu()) {
++				stage = STAGE_FAILED;
++				return STATUS_FAILED;
+ 			}
+-			if (!_submit_transfer()) {
+-				_free_transfer(false);
++			if (owned_images[0] != VK_NULL_HANDLE) {
++				if ((uint64_t)Engine::get_singleton()->get_frames_drawn() < prime_frame + PRIME_FRAMES) {
++					return STATUS_LOADING;
++				}
++				if (!_submit_transfer(false)) {
++					_free_transfer(false);
++					if (!_upload_staged()) {
++						stage = STAGE_FAILED;
++						return STATUS_FAILED;
++					}
++					_queue_mips();
++				} else {
++					transfer_in_flight = true;
++					stage = STAGE_TRANSFER;
++					return STATUS_LOADING;
++				}
++			} else {
+ 				if (!_upload_staged()) {
+ 					stage = STAGE_FAILED;
+ 					return STATUS_FAILED;
+ 				}
+ 				_queue_mips();
+-			} else {
+-				stage = STAGE_TRANSFER;
+-				return STATUS_LOADING;
+ 			}
+-		} else {
+-			if (!_upload_staged()) {
+-				stage = STAGE_FAILED;
+-				return STATUS_FAILED;
+-			}
+-			_queue_mips();
+ 		}
+ 	}
+ 	if (stage == STAGE_TRANSFER) {
+@@ -1794,9 +2076,19 @@
+ 			return STATUS_LOADING;
+ 		}
+ 		transfer_in_flight = false;
++		worker_transfer_submitted.store(false, std::memory_order_relaxed);
+ 		transfer_done_usec = panorama_usec();
+ 		_finish_transfer();
+ 		if (async_mips) {
++			if (!gpu_prepared) {
++				_free_scratch();
++				if (!_import_owned_images(true)) {
++					_fail("cannot import panorama GPU images");
++					stage = STAGE_FAILED;
++					return STATUS_FAILED;
++				}
++				gpu_prepared = true;
++			}
+ 			mip_start_usec = transfer_submit_usec;
+ 			_finish();
+ 			return STATUS_READY;
+@@ -1823,7 +2115,7 @@
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		mips[p] = mip_count(geometry[p].tile_width, geometry[p].height);
+ 	}
+-	const bool owned = owned_state.load() == OWNED_ALLOCATED && _import_owned_images();
++	const bool owned = owned_state.load() == OWNED_ALLOCATED && _import_owned_images(false);
+ 	if (!owned) {
+ 		_free_owned_images();
+ 		_free_scratch();
+@@ -1993,11 +2285,13 @@
+ 	}
+ }
+ 
+-bool VPXPanorama::_import_owned_images() {
++bool VPXPanorama::_import_owned_images(bool p_direct_only) {
+ 	RD *rd = RenderingServer::get_singleton()->get_rendering_device();
++	const int64_t usage = p_direct_only
++			? (RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT)
++			: (RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		const PlaneGeometry &g = geometry[p];
+-		const int64_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+ 		const Variant imported = rd->call("texture_create_from_extension", layout == LAYOUT_CUBE ? RD::TEXTURE_TYPE_CUBE : RD::TEXTURE_TYPE_2D_ARRAY,
+ 				_plane_rd_format(), RD::TEXTURE_SAMPLES_1, usage, (int64_t)(uint64_t)owned_images[p], g.tile_width, g.height, 1, layers, mips[p]);
+ 		rids[p] = imported;
+@@ -2005,6 +2299,9 @@
+ 			return false;
+ 		}
+ 	}
++	if (p_direct_only) {
++		return true;
++	}
+ 	const Vector2i size = _scratch_size();
+ 	scratch = rd->texture_create_from_extension(RD::TEXTURE_TYPE_2D, _plane_rd_format(), RD::TEXTURE_SAMPLES_1,
+ 			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, (uint64_t)scratch_image, size.x, size.y, 1, 1);
+@@ -2028,12 +2325,125 @@
+ 	}
+ }
+ 
+-bool VPXPanorama::_submit_transfer() {
++bool VPXPanorama::_submit_face_dma(int p_face) {
++	if (!can_async_submit || p_face < 0 || p_face >= CUBE_FACES) {
++		return false;
++	}
++	if (owned_state.load(std::memory_order_acquire) == OWNED_PENDING) {
++		std::unique_lock<std::mutex> lock(cube_barrier_mutex);
++		cube_barrier_cv.wait(lock, [&]() { return owned_state.load(std::memory_order_acquire) != OWNED_PENDING || cancelled.load(); });
++	}
++	if (owned_state.load(std::memory_order_acquire) != OWNED_ALLOCATED || cancelled.load()) {
++		return false;
++	}
++	if (p_face >= (int)layer_buffers.size() || layer_buffers[p_face] == nullptr) {
++		return false;
++	}
++	for (int p = 0; p < PLANE_COUNT; p++) {
++		const PlaneGeometry &g = geometry[p];
++		const LayerStore &store = stores[p][p_face];
++		const size_t need_bytes = (size_t)store.stride * g.height * (size_t)sample_bytes;
++		if (store.stride < g.tile_width || store.size < (int64_t)need_bytes) {
++			return false;
++		}
++	}
++	layer_buffers[p_face]->flush();
++	std::lock_guard<std::mutex> lock(transfer_mutex);
++	if (cancelled.load()) {
++		return false;
++	}
++	VkCommandPoolCreateInfo pool_info = {};
++	pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++	pool_info.queueFamilyIndex = vk->copy_queue_family;
++	VkCommandPool cp = VK_NULL_HANDLE;
++	if (vk->vkCreateCommandPool(vk->device, &pool_info, nullptr, &cp) != VK_SUCCESS) {
++		return false;
++	}
++	VkCommandBufferAllocateInfo alloc_info = {};
++	alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++	alloc_info.commandPool = cp;
++	alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++	alloc_info.commandBufferCount = 1;
++	VkCommandBuffer cb = VK_NULL_HANDLE;
++	if (vk->vkAllocateCommandBuffers(vk->device, &alloc_info, &cb) != VK_SUCCESS) {
++		vk->vkDestroyCommandPool(vk->device, cp, nullptr);
++		return false;
++	}
++	VkCommandBufferBeginInfo begin_info = {};
++	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++	if (vk->vkBeginCommandBuffer(cb, &begin_info) != VK_SUCCESS) {
++		vk->vkDestroyCommandPool(vk->device, cp, nullptr);
++		return false;
++	}
++	if (!dst_layout_ready) {
++		VkImageMemoryBarrier to_dst[PLANE_COUNT];
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			VkImageMemoryBarrier &a = to_dst[p];
++			a = {};
++			a.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++			a.srcAccessMask = 0;
++			a.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++			a.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++			a.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++			a.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			a.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			a.image = owned_images[p];
++			a.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)mips[p], 0, (uint32_t)layers };
++		}
++		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, PLANE_COUNT, to_dst);
++		dst_layout_ready = true;
++	}
++	for (int p = 0; p < PLANE_COUNT; p++) {
++		const PlaneGeometry &g = geometry[p];
++		const LayerStore &store = stores[p][p_face];
++		VkBufferImageCopy region = {};
++		region.bufferOffset = store.buffer_offset;
++		region.bufferRowLength = (uint32_t)store.stride;
++		region.bufferImageHeight = 0;
++		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)p_face, 1 };
++		region.imageOffset = { 0, 0, 0 };
++		region.imageExtent = { (uint32_t)g.tile_width, (uint32_t)g.height, 1 };
++		vk->vkCmdCopyBufferToImage(cb, layer_buffers[p_face]->buffer, owned_images[p], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++	}
++	if (vk->vkEndCommandBuffer(cb) != VK_SUCCESS) {
++		vk->vkDestroyCommandPool(vk->device, cp, nullptr);
++		return false;
++	}
++	VkSubmitInfo submit = {};
++	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++	submit.commandBufferCount = 1;
++	submit.pCommandBuffers = &cb;
++	VkResult submit_res = VK_SUCCESS;
++	{
++		std::lock_guard<std::mutex> queue_lock(vk->copy_queue_mutex);
++		submit_res = vk->vkQueueSubmit(vk->copy_queue, 1, &submit, VK_NULL_HANDLE);
++	}
++	if (submit_res != VK_SUCCESS) {
++		vk->vkDestroyCommandPool(vk->device, cp, nullptr);
++		return false;
++	}
++	face_cmd_pools[p_face] = cp;
++	face_dma_submitted[p_face] = true;
++	any_face_dma = true;
++	return true;
++}
++
++bool VPXPanorama::_submit_transfer(bool p_direct_shader_read) {
++	if ((int)layer_buffers.size() < layers) {
++		return false;
++	}
++	for (int layer = 0; layer < layers; layer++) {
++		if (layer_buffers[layer] == nullptr) {
++			return false;
++		}
++	}
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		const PlaneGeometry &g = geometry[p];
+-		const size_t need_bytes = (size_t)g.tile_width * g.height * (size_t)sample_bytes;
+-		for (const LayerStore &store : stores[p]) {
+-			if (store.pinned == nullptr || store.width != g.tile_width || store.size < (int64_t)need_bytes) {
++		for (int layer = 0; layer < layers; layer++) {
++			const LayerStore &store = stores[p][layer];
++			const size_t need_bytes = (size_t)store.stride * g.height * (size_t)sample_bytes;
++			if (store.stride < g.tile_width || store.size < (int64_t)need_bytes) {
+ 				return false;
+ 			}
+ 		}
+@@ -2082,24 +2492,38 @@
+ 		b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+ 		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+ 	}
+-	vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, PLANE_COUNT, to_dst);
++	if (!dst_layout_ready) {
++		vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, PLANE_COUNT, to_dst);
++		dst_layout_ready = true;
++	}
++	for (int layer = 0; layer < layers; layer++) {
++		if (layout == LAYOUT_CUBE && layer < CUBE_FACES && face_dma_submitted[layer]) {
++			continue;
++		}
++		layer_buffers[layer]->flush();
++	}
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+ 		const PlaneGeometry &g = geometry[p];
+ 		for (int layer = 0; layer < layers; layer++) {
++			if (layout == LAYOUT_CUBE && layer < CUBE_FACES && face_dma_submitted[layer]) {
++				continue;
++			}
+ 			const LayerStore &store = stores[p][layer];
+-			store.pinned->flush();
+ 			VkBufferImageCopy region = {};
+-			region.bufferOffset = 0;
+-			region.bufferRowLength = (uint32_t)store.width;
++			region.bufferOffset = store.buffer_offset;
++			region.bufferRowLength = (uint32_t)store.stride;
+ 			region.bufferImageHeight = 0;
+ 			region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)layer, 1 };
+ 			region.imageOffset = { 0, 0, 0 };
+ 			region.imageExtent = { (uint32_t)g.tile_width, (uint32_t)g.height, 1 };
+-			vk->vkCmdCopyBufferToImage(command_buffer, store.pinned->buffer, owned_images[p], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++			vk->vkCmdCopyBufferToImage(command_buffer, layer_buffers[layer]->buffer, owned_images[p], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+ 		}
+ 	}
+-	async_mips = _record_async_mips();
++	async_mips = _record_async_mips(p_direct_shader_read);
+ 	if (!async_mips) {
++		if (p_direct_shader_read) {
++			return false;
++		}
+ 		vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, PLANE_COUNT, to_src);
+ 	}
+ 	if (vk->vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
+@@ -2117,40 +2541,44 @@
+ 	if (submit_res != VK_SUCCESS) {
+ 		return false;
+ 	}
+-	transfer_in_flight = true;
+ 	used_dma = true;
+ 	transfer_submit_usec = panorama_usec();
+ 	return true;
+ }
+ 
+-bool VPXPanorama::_record_async_mips() {
+-	PanoramaAsyncMips *async = ensure_async_mips(RenderingServer::get_singleton()->get_rendering_device(), vk);
++bool VPXPanorama::_record_async_mips(bool p_direct_shader_read) {
++	PanoramaAsyncMips *async = panorama_async;
++	if (async == nullptr || async->vk != vk) {
++		if (p_direct_shader_read) {
++			return false;
++		}
++		async = ensure_async_mips(RenderingServer::get_singleton()->get_rendering_device(), vk);
++	}
+ 	if (async == nullptr || scratch_image == VK_NULL_HANDLE) {
+ 		return false;
+ 	}
+-	std::vector<std::vector<VkImageView>> chains(PLANE_COUNT * layers);
++	std::vector<VkImageView> plane_views[PLANE_COUNT];
+ 	for (int p = 0; p < PLANE_COUNT; p++) {
+-		for (int layer = 0; layer < layers; layer++) {
+-			for (int level = 0; level < mips[p]; level++) {
+-				VkImageViewCreateInfo view_info = {};
+-				view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+-				view_info.image = owned_images[p];
+-				view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-				view_info.format = _plane_vk_format();
+-				view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, 1, (uint32_t)layer, 1 };
+-				VkImageView view = VK_NULL_HANDLE;
+-				if (async->vkCreateImageView(vk->device, &view_info, nullptr, &view) != VK_SUCCESS) {
+-					return false;
+-				}
+-				async_views.push_back(view);
+-				chains[p * layers + layer].push_back(view);
++		plane_views[p].reserve(mips[p]);
++		for (int level = 0; level < mips[p]; level++) {
++			VkImageViewCreateInfo view_info = {};
++			view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++			view_info.image = owned_images[p];
++			view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++			view_info.format = _plane_vk_format();
++			view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, 1, 0, (uint32_t)layers };
++			VkImageView view = VK_NULL_HANDLE;
++			if (async->vkCreateImageView(vk->device, &view_info, nullptr, &view) != VK_SUCCESS) {
++				return false;
+ 			}
++			async_views.push_back(view);
++			plane_views[p].push_back(view);
+ 		}
+ 	}
+ 	VkImageViewCreateInfo scratch_view_info = {};
+ 	scratch_view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+ 	scratch_view_info.image = scratch_image;
+-	scratch_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
++	scratch_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+ 	scratch_view_info.format = _plane_vk_format();
+ 	scratch_view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+ 	VkImageView scratch_view = VK_NULL_HANDLE;
+@@ -2158,27 +2586,101 @@
+ 		return false;
+ 	}
+ 	async_views.push_back(scratch_view);
+-	uint32_t passes = 0;
+-	for (int p = 0; p < PLANE_COUNT; p++) {
+-		passes += (uint32_t)(mips[p] - 1) * layers * 2;
++
++	struct MipDispatch {
++		int plane = 0;
++		int level = 0;
++		int base_layer = 0;
++		int count = 0;
++		int atlas_cols = 1;
++		int atlas_y = 0;
++		Vector2i src;
++		Vector2i half;
++		Vector2i dst;
++	};
++	struct MipWave {
++		std::vector<MipDispatch> dispatches;
++	};
++	const Vector2i sc = _scratch_size();
++	std::vector<MipWave> waves;
++	uint32_t total_sets = 0;
++	const int max_mips = *std::max_element(mips, mips + PLANE_COUNT);
++	for (int level = 1; level < max_mips; level++) {
++		int combined_h = 0;
++		bool can_pack_all = true;
++		int plane_cols[PLANE_COUNT] = {};
++		int plane_y[PLANE_COUNT] = {};
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			if (level >= mips[p]) {
++				continue;
++			}
++			const PlaneGeometry &g = geometry[p];
++			const int half_w = level_extent(g.tile_width, level);
++			const int half_h = level_extent(g.height, level - 1);
++			const int cols = sc.x / std::max(half_w, 1);
++			if (cols <= 0) {
++				can_pack_all = false;
++				break;
++			}
++			const int rows = (layers + cols - 1) / cols;
++			plane_cols[p] = cols;
++			plane_y[p] = combined_h;
++			combined_h += rows * half_h;
++		}
++		if (can_pack_all && combined_h <= sc.y) {
++			MipWave wave;
++			for (int p = 0; p < PLANE_COUNT; p++) {
++				if (level >= mips[p]) {
++					continue;
++				}
++				const PlaneGeometry &g = geometry[p];
++				const Vector2i src(level_extent(g.tile_width, level - 1), level_extent(g.height, level - 1));
++				const Vector2i dst(level_extent(g.tile_width, level), level_extent(g.height, level));
++				wave.dispatches.push_back({ p, level, 0, layers, plane_cols[p], plane_y[p], src, Vector2i(dst.x, src.y), dst });
++				total_sets += 2;
++			}
++			if (!wave.dispatches.empty()) {
++				waves.push_back(std::move(wave));
++			}
++		} else {
++			for (int p = 0; p < PLANE_COUNT; p++) {
++				if (level >= mips[p]) {
++					continue;
++				}
++				const PlaneGeometry &g = geometry[p];
++				const Vector2i src(level_extent(g.tile_width, level - 1), level_extent(g.height, level - 1));
++				const Vector2i dst(level_extent(g.tile_width, level), level_extent(g.height, level));
++				const Vector2i half(dst.x, src.y);
++				const int cols = std::max(1, sc.x / std::max(half.x, 1));
++				const int rows = std::max(1, sc.y / std::max(half.y, 1));
++				const int cap = std::max(1, cols * rows);
++				for (int base = 0; base < layers; base += cap) {
++					MipWave wave;
++					wave.dispatches.push_back({ p, level, base, std::min(cap, layers - base), cols, 0, src, half, dst });
++					total_sets += 2;
++					waves.push_back(std::move(wave));
++				}
++			}
++		}
+ 	}
+-	VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(passes, 1u) * 2 };
++
++	VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(total_sets, 1u) * 2 };
+ 	VkDescriptorPoolCreateInfo pool_info = {};
+ 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-	pool_info.maxSets = std::max(passes, 1u);
++	pool_info.maxSets = std::max(total_sets, 1u);
+ 	pool_info.poolSizeCount = 1;
+ 	pool_info.pPoolSizes = &pool_size;
+ 	if (async->vkCreateDescriptorPool(vk->device, &pool_info, nullptr, &async_pool) != VK_SUCCESS) {
+ 		async_pool = VK_NULL_HANDLE;
+ 		return false;
+ 	}
+-	std::vector<VkDescriptorSetLayout> set_layouts(passes, async->set_layout);
+-	std::vector<VkDescriptorSet> sets(passes);
+-	if (passes > 0) {
++	std::vector<VkDescriptorSetLayout> set_layouts(total_sets, async->set_layout);
++	std::vector<VkDescriptorSet> sets(total_sets);
++	if (total_sets > 0) {
+ 		VkDescriptorSetAllocateInfo set_info = {};
+ 		set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+ 		set_info.descriptorPool = async_pool;
+-		set_info.descriptorSetCount = passes;
++		set_info.descriptorSetCount = total_sets;
+ 		set_info.pSetLayouts = set_layouts.data();
+ 		if (async->vkAllocateDescriptorSets(vk->device, &set_info, sets.data()) != VK_SUCCESS) {
+ 			return false;
+@@ -2213,57 +2715,56 @@
+ 	between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+ 	between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+ 	uint32_t next_set = 0;
+-	const int max_mips = *std::max_element(mips, mips + PLANE_COUNT);
+-	for (int level = 1; level < max_mips; level++) {
+-		for (int p = 0; p < PLANE_COUNT; p++) {
+-			if (level >= mips[p]) {
+-				continue;
+-			}
+-			const PlaneGeometry &g = geometry[p];
+-			const Vector2i src(level_extent(g.tile_width, level - 1), level_extent(g.height, level - 1));
+-			const Vector2i dst(level_extent(g.tile_width, level), level_extent(g.height, level));
+-			const Vector2i half(dst.x, src.y);
+-			for (int layer = 0; layer < layers; layer++) {
+-				const std::vector<VkImageView> &chain = chains[p * layers + layer];
+-				for (int pass = 0; pass < 2; pass++) {
+-					const VkDescriptorSet set = sets[next_set++];
+-					VkDescriptorImageInfo images[2] = {};
+-					images[0].imageView = pass == 0 ? chain[level - 1] : scratch_view;
+-					images[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-					images[1].imageView = pass == 0 ? scratch_view : chain[level];
+-					images[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-					VkWriteDescriptorSet writes[2] = {};
+-					for (int i = 0; i < 2; i++) {
+-						writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-						writes[i].dstSet = set;
+-						writes[i].dstBinding = i;
+-						writes[i].descriptorCount = 1;
+-						writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+-						writes[i].pImageInfo = &images[i];
+-					}
+-					async->vkUpdateDescriptorSets(vk->device, 2, writes, 0, nullptr);
+-					const Vector2i from = pass == 0 ? src : half;
+-					const Vector2i to = pass == 0 ? half : dst;
+-					const int32_t constants[8] = { from.x, from.y, to.x, to.y, pass, 0, 0, 0 };
+-					async->vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, async->pipeline_layout, 0, 1, &set, 0, nullptr);
+-					async->vkCmdPushConstants(command_buffer, async->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
+-					async->vkCmdDispatch(command_buffer, (to.x + 7) / 8, (to.y + 7) / 8, 1);
+-					vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, nullptr, 0, nullptr);
++	for (size_t wi = 0; wi < waves.size(); wi++) {
++		const MipWave &wave = waves[wi];
++		for (int pass = 0; pass < 2; pass++) {
++			for (const MipDispatch &d : wave.dispatches) {
++				const VkDescriptorSet set = sets[next_set++];
++				VkDescriptorImageInfo imgs[2] = {};
++				imgs[0].imageView = pass == 0 ? plane_views[d.plane][d.level - 1] : scratch_view;
++				imgs[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++				imgs[1].imageView = pass == 0 ? scratch_view : plane_views[d.plane][d.level];
++				imgs[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++				VkWriteDescriptorSet writes[2] = {};
++				for (int i = 0; i < 2; i++) {
++					writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++					writes[i].dstSet = set;
++					writes[i].dstBinding = i;
++					writes[i].descriptorCount = 1;
++					writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++					writes[i].pImageInfo = &imgs[i];
+ 				}
++				async->vkUpdateDescriptorSets(vk->device, 2, writes, 0, nullptr);
++				const Vector2i from = pass == 0 ? d.src : d.half;
++				const Vector2i to = pass == 0 ? d.half : d.dst;
++				const int mode = sample_bytes > 1 ? 2 : ((rgb_planes || d.plane == 0) ? 0 : 1);
++				const int32_t flags = pass | (mode << 1) | (d.atlas_cols << 3);
++				const int32_t constants[8] = { from.x, from.y, to.x, to.y, flags, 0, d.base_layer, d.atlas_y };
++				async->vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, async->pipeline_layout, 0, 1, &set, 0, nullptr);
++				async->vkCmdPushConstants(command_buffer, async->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
++				async->vkCmdDispatch(command_buffer, (to.x + 15) / 16, (to.y + 7) / 8, (uint32_t)d.count);
++			}
++			if (pass == 0 || wi + 1 < waves.size()) {
++				vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, nullptr, 0, nullptr);
+ 			}
+ 		}
+ 	}
+ 
++	const int barrier_count = p_direct_shader_read ? PLANE_COUNT : (PLANE_COUNT + 1);
+ 	VkImageMemoryBarrier to_tracked[PLANE_COUNT + 1];
+-	for (int p = 0; p < PLANE_COUNT + 1; p++) {
++	for (int p = 0; p < barrier_count; p++) {
+ 		VkImageMemoryBarrier &b = to_tracked[p];
+ 		b = to_general[p];
+ 		b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+ 		b.dstAccessMask = 0;
+ 		b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+-		b.newLayout = p < PLANE_COUNT ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++		if (p_direct_shader_read) {
++			b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++		} else {
++			b.newLayout = p < PLANE_COUNT ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++		}
+ 	}
+-	vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, PLANE_COUNT + 1, to_tracked);
++	vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, barrier_count, to_tracked);
+ 	return true;
+ }
+ 
+@@ -2284,10 +2785,8 @@
+ }
+ 
+ void VPXPanorama::_finish_transfer() {
+-	for (int p = 0; p < PLANE_COUNT; p++) {
+-		for (LayerStore &store : stores[p]) {
+-			_release_store(store);
+-		}
++	for (int layer = 0; layer < layers; layer++) {
++		_release_layer_stores(layer);
+ 	}
+ 	_free_transfer(true);
+ }
+@@ -2298,36 +2797,46 @@
+ 	Ref<RDTextureView> view;
+ 	view.instantiate();
+ 	std::vector<RID> transient;
+-	for (int p = 0; p < PLANE_COUNT; p++) {
+-		const PlaneGeometry &g = geometry[p];
+-		Ref<RDTextureFormat> staging;
+-		staging.instantiate();
+-		staging->set_format(_plane_rd_format());
+-		staging->set_texture_type(RD::TEXTURE_TYPE_2D);
+-		staging->set_width(g.tile_width);
+-		staging->set_height(g.height);
+-		staging->set_depth(1);
+-		staging->set_array_layers(1);
+-		staging->set_mipmaps(1);
+-		staging->set_usage_bits(RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+-		for (int layer = 0; layer < layers; layer++) {
++	for (int layer = 0; layer < layers; layer++) {
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			const PlaneGeometry &g = geometry[p];
++			Ref<RDTextureFormat> staging;
++			staging.instantiate();
++			staging->set_format(_plane_rd_format());
++			staging->set_texture_type(RD::TEXTURE_TYPE_2D);
++			staging->set_width(g.tile_width);
++			staging->set_height(g.height);
++			staging->set_depth(1);
++			staging->set_array_layers(1);
++			staging->set_mipmaps(1);
++			staging->set_usage_bits(RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+ 			LayerStore &store = stores[p][layer];
+ 			PackedByteArray bytes = store.bytes;
+-			if (store.pinned != nullptr) {
+-				bytes.resize(store.size);
+-				memcpy(bytes.ptrw(), store.data, store.size);
++			if (layer < (int)layer_buffers.size() && layer_buffers[layer] != nullptr) {
++				const size_t row_bytes = (size_t)g.tile_width * (size_t)sample_bytes;
++				bytes.resize((int64_t)row_bytes * g.height);
++				if (store.stride == g.tile_width) {
++					memcpy(bytes.ptrw(), store.data, row_bytes * (size_t)g.height);
++				} else {
++					const size_t src_stride = (size_t)store.stride * (size_t)sample_bytes;
++					uint8_t *dst = bytes.ptrw();
++					for (int y = 0; y < g.height; y++) {
++						memcpy(dst + (size_t)y * row_bytes, store.data + (size_t)y * src_stride, row_bytes);
++					}
++				}
+ 			}
+ 			TypedArray<PackedByteArray> initial;
+ 			initial.push_back(bytes);
+ 			const RID upload_rid = rd->texture_create(staging, view, initial);
+-			_release_store(store);
+ 			if (!upload_rid.is_valid()) {
++				_release_layer_stores(layer);
+ 				_fail("cannot upload panorama layer");
+ 				return false;
+ 			}
+ 			rd->texture_copy(upload_rid, rids[p], Vector3(), Vector3(), Vector3(g.tile_width, g.height, 1), 0, 0, 0, layer);
+ 			transient.push_back(upload_rid);
+ 		}
++		_release_layer_stores(layer);
+ 	}
+ 	for (const RID &upload_rid : transient) {
+ 		rd->free_rid(upload_rid);
+@@ -2419,11 +2928,13 @@
+ 		const Vector2i dst(level_extent(g.tile_width, job.level), level_extent(g.height, job.level));
+ 		const Vector2i half(dst.x, src.y);
+ 		const bool horizontal = job.pass == 0;
++		const int mode = sample_bytes > 1 ? 2 : ((rgb_planes || job.plane == 0) ? 0 : 1);
++		const int32_t flags = job.pass | (mode << 1);
+ 		const RID set = horizontal ? mip_uniform_set(rd, mip->shader, chain[job.level - 1], scratch) : mip_uniform_set(rd, mip->shader, scratch, chain[job.level]);
+ 		sets.push_back(set);
+ 		rd->compute_list_bind_uniform_set(list, set, 0);
+-		rd->compute_list_set_push_constant(list, horizontal ? mip_push_constant(src, half, 0, job.row) : mip_push_constant(half, dst, 1, job.row), 32);
+-		rd->compute_list_dispatch(list, (half.x + 7) / 8, (job.rows + 7) / 8, 1);
++		rd->compute_list_set_push_constant(list, horizontal ? mip_push_constant(src, half, flags, job.row) : mip_push_constant(half, dst, flags, job.row), 32);
++		rd->compute_list_dispatch(list, (half.x + 15) / 16, (job.rows + 7) / 8, 1);
+ 		rd->compute_list_add_barrier(list);
+ 		spent += (int64_t)half.x * job.rows * MIP_TAPS;
+ 	}
+@@ -2449,25 +2960,54 @@
+ 		}
+ 		stores[p].clear();
+ 	}
++	layer_buffers.clear();
+ 	_free_mip_resources();
+ 	ready_usec = panorama_usec();
+ 	stage = STAGE_READY;
+ }
+ 
+ void VPXPanorama::_free_transfer(bool p_release_stores) {
+-	if (vk && transfer_in_flight && fence != VK_NULL_HANDLE) {
++	if (vk && (transfer_in_flight || worker_transfer_submitted.load(std::memory_order_acquire)) && fence != VK_NULL_HANDLE) {
+ 		VkResult wait_res = VK_TIMEOUT;
+ 		while (wait_res == VK_TIMEOUT) {
+ 			wait_res = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 2000000000ull);
+ 		}
+ 		transfer_in_flight = false;
++		worker_transfer_submitted.store(false, std::memory_order_relaxed);
++		any_face_dma = false;
++	} else if (vk && any_face_dma) {
++		VkFence drain_fence = VK_NULL_HANDLE;
++		VkFenceCreateInfo fence_info = {};
++		fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++		if (vk->vkCreateFence(vk->device, &fence_info, nullptr, &drain_fence) == VK_SUCCESS) {
++			VkResult submit_res = VK_SUCCESS;
++			{
++				std::lock_guard<std::mutex> queue_lock(vk->copy_queue_mutex);
++				submit_res = vk->vkQueueSubmit(vk->copy_queue, 0, nullptr, drain_fence);
++			}
++			if (submit_res == VK_SUCCESS) {
++				VkResult wait_res = VK_TIMEOUT;
++				while (wait_res == VK_TIMEOUT) {
++					wait_res = vk->vkWaitForFences(vk->device, 1, &drain_fence, VK_TRUE, 2000000000ull);
++				}
++			}
++			vk->vkDestroyFence(vk->device, drain_fence, nullptr);
++		}
++		any_face_dma = false;
+ 	}
+ 	if (vk) {
++		for (int f = 0; f < CUBE_FACES; f++) {
++			if (face_cmd_pools[f] != VK_NULL_HANDLE) {
++				vk->vkDestroyCommandPool(vk->device, face_cmd_pools[f], nullptr);
++				face_cmd_pools[f] = VK_NULL_HANDLE;
++			}
++			face_dma_submitted[f] = false;
++		}
+ 		_free_async_mips();
+ 	}
+-	for (int p = 0; p < PLANE_COUNT && p_release_stores; p++) {
+-		for (LayerStore &store : stores[p]) {
+-			_release_store(store);
++	if (p_release_stores) {
++		for (int layer = 0; layer < (int)layer_buffers.size(); layer++) {
++			_release_layer_stores(layer);
+ 		}
+ 	}
+ 	if (vk && fence != VK_NULL_HANDLE) {
+--- a/vpx_media_tools.cpp
++++ b/vpx_media_tools.cpp
+@@ -929,7 +929,171 @@
+ 	return result;
+ }
+ 
++struct JpegDecodeFast {
++	jpeg_decompress_struct info = {};
++	JpegEncodeError jerr = {};
++	bool created = false;
++	FILE *fp = nullptr;
++	std::vector<uint8_t> rgb;
++	int orig_w = 0;
++	int orig_h = 0;
++	int out_w = 0;
++	int out_h = 0;
++	int denom = 1;
++	~JpegDecodeFast() {
++		if (created) {
++			jpeg_destroy_decompress(&info);
++		}
++		if (fp != nullptr) {
++			fclose(fp);
++		}
++	}
++};
++
++static bool decode_jpeg_scaled_rgb(JpegDecodeFast &r_dec, const String &p_path, const Rect2i &p_crop, const Vector2i &p_dst) {
++#ifdef _WIN32
++	Char16String wide = p_path.utf16();
++	r_dec.fp = _wfopen((const wchar_t *)wide.get_data(), L"rb");
++#else
++	CharString utf8 = p_path.utf8();
++	r_dec.fp = fopen(utf8.get_data(), "rb");
++#endif
++	if (r_dec.fp == nullptr) {
++		return false;
++	}
++	uint8_t magic[3] = {};
++	if (fread(magic, 1, 3, r_dec.fp) != 3 || magic[0] != 0xFF || magic[1] != 0xD8 || magic[2] != 0xFF) {
++		return false;
++	}
++	fseek(r_dec.fp, 0, SEEK_SET);
++	r_dec.info.err = jpeg_std_error(&r_dec.jerr.pub);
++	r_dec.jerr.pub.error_exit = media_jpeg_error_exit;
++	if (setjmp(r_dec.jerr.jump)) {
++		return false;
++	}
++	jpeg_create_decompress(&r_dec.info);
++	r_dec.created = true;
++	jpeg_stdio_src(&r_dec.info, r_dec.fp);
++	jpeg_read_header(&r_dec.info, TRUE);
++	r_dec.orig_w = (int)r_dec.info.image_width;
++	r_dec.orig_h = (int)r_dec.info.image_height;
++	if (r_dec.orig_w <= 0 || r_dec.orig_h <= 0) {
++		return false;
++	}
++	const int cw = (p_crop.size.x > 0 && p_crop.size.y > 0) ? std::min(p_crop.size.x, r_dec.orig_w) : r_dec.orig_w;
++	const int ch = (p_crop.size.x > 0 && p_crop.size.y > 0) ? std::min(p_crop.size.y, r_dec.orig_h) : r_dec.orig_h;
++	const int tw = std::max(p_dst.x, 1);
++	const int th = std::max(p_dst.y, 1);
++	int denom = 1;
++	for (int d : { 8, 4, 2 }) {
++		if (cw / d >= tw && ch / d >= th) {
++			denom = d;
++			break;
++		}
++	}
++	r_dec.denom = denom;
++	r_dec.info.scale_num = 1;
++	r_dec.info.scale_denom = denom;
++	r_dec.info.out_color_space = JCS_RGB;
++	r_dec.info.dct_method = JDCT_IFAST;
++	r_dec.info.do_fancy_upsampling = FALSE;
++	jpeg_start_decompress(&r_dec.info);
++	r_dec.out_w = (int)r_dec.info.output_width;
++	r_dec.out_h = (int)r_dec.info.output_height;
++	if (r_dec.out_w <= 0 || r_dec.out_h <= 0 || r_dec.info.output_components != 3) {
++		return false;
++	}
++	const size_t stride = (size_t)r_dec.out_w * 3;
++	r_dec.rgb.resize(stride * (size_t)r_dec.out_h);
++	JSAMPROW rows[16];
++	while (r_dec.info.output_scanline < r_dec.info.output_height) {
++		const JDIMENSION batch = std::min<JDIMENSION>(16, r_dec.info.output_height - r_dec.info.output_scanline);
++		for (JDIMENSION i = 0; i < batch; i++) {
++			rows[i] = r_dec.rgb.data() + (size_t)(r_dec.info.output_scanline + i) * stride;
++		}
++		jpeg_read_scanlines(&r_dec.info, rows, batch);
++	}
++	jpeg_finish_decompress(&r_dec.info);
++	return true;
++}
++
++static Ref<Image> extract_jpeg_fast(const String &p_path, const String &p_output, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, float p_quality) {
++	if (!is_native_fs_path(p_path)) {
++		return Ref<Image>();
++	}
++	const String ext = p_path.get_extension().to_lower();
++	if (ext != "jpg" && ext != "jpeg") {
++		return Ref<Image>();
++	}
++	JpegDecodeFast dec;
++	if (!decode_jpeg_scaled_rgb(dec, p_path, p_crop, p_dst)) {
++		return Ref<Image>();
++	}
++	int cx = 0, cy = 0, cw = dec.out_w, ch = dec.out_h;
++	if (p_crop.size.x > 0 && p_crop.size.y > 0) {
++		const double sx = (double)dec.out_w / (double)dec.orig_w;
++		const double sy = (double)dec.out_h / (double)dec.orig_h;
++		cx = std::clamp((int)std::lround(p_crop.position.x * sx), 0, std::max(0, dec.out_w - 1));
++		cy = std::clamp((int)std::lround(p_crop.position.y * sy), 0, std::max(0, dec.out_h - 1));
++		cw = std::clamp((int)std::lround(p_crop.size.x * sx), 1, dec.out_w - cx);
++		ch = std::clamp((int)std::lround(p_crop.size.y * sy), 1, dec.out_h - cy);
++	}
++	int max_w = p_dst.x > 0 ? p_dst.x : cw;
++	int max_h = p_dst.y > 0 ? p_dst.y : ch;
++	int scaled_w = max_w;
++	int scaled_h = max_h;
++	if (p_preserve_aspect) {
++		const double ratio = std::min((double)max_w / (double)cw, (double)max_h / (double)ch);
++		scaled_w = std::max(1, (int)std::lround((double)cw * ratio));
++		scaled_h = std::max(1, (int)std::lround((double)ch * ratio));
++	}
++	PackedByteArray scaled_bytes;
++	scaled_bytes.resize((int64_t)scaled_w * scaled_h * 3);
++	const int flags = (cw > scaled_w * 2 || ch > scaled_h * 2) ? SWS_AREA : SWS_BICUBIC;
++	SwsContext *sws = sws_getContext(cw, ch, AV_PIX_FMT_RGB24, scaled_w, scaled_h, AV_PIX_FMT_RGB24, flags, nullptr, nullptr, nullptr);
++	if (sws == nullptr) {
++		return Ref<Image>();
++	}
++	const uint8_t *src_data[4] = { dec.rgb.data() + ((size_t)cy * dec.out_w + cx) * 3, nullptr, nullptr, nullptr };
++	int src_ls[4] = { dec.out_w * 3, 0, 0, 0 };
++	uint8_t *dst_data[4] = { scaled_bytes.ptrw(), nullptr, nullptr, nullptr };
++	int dst_ls[4] = { scaled_w * 3, 0, 0, 0 };
++	sws_scale(sws, src_data, src_ls, 0, ch, dst_data, dst_ls);
++	sws_freeContext(sws);
++	PackedByteArray out_bytes = scaled_bytes;
++	int out_w = scaled_w;
++	int out_h = scaled_h;
++	if (p_pad_black && (scaled_w != max_w || scaled_h != max_h)) {
++		out_bytes = PackedByteArray();
++		out_bytes.resize((int64_t)max_w * max_h * 3);
++		memset(out_bytes.ptrw(), 0, (size_t)out_bytes.size());
++		const int ox = (max_w - scaled_w) / 2;
++		const int oy = (max_h - scaled_h) / 2;
++		const uint8_t *s = scaled_bytes.ptr();
++		uint8_t *d = out_bytes.ptrw();
++		for (int y = 0; y < scaled_h; y++) {
++			memcpy(d + ((size_t)(oy + y) * max_w + ox) * 3, s + (size_t)y * scaled_w * 3, (size_t)scaled_w * 3);
++		}
++		out_w = max_w;
++		out_h = max_h;
++	}
++	Ref<Image> image = Image::create_from_data(out_w, out_h, false, Image::FORMAT_RGB8, out_bytes);
++	if (image.is_valid() && !p_output.is_empty()) {
++		if (!save_rgb_jpeg(out_bytes.ptr(), out_w, out_h, p_output, p_quality, true, nullptr)) {
++			const float q = p_quality > 1.0f ? std::clamp(p_quality / 100.0f, 0.1f, 1.0f) : std::clamp(p_quality, 0.1f, 1.0f);
++			image->save_jpg(p_output, q);
++		}
++	}
++	return image;
++}
++
+ Ref<Image> VPXMediaTools::extract_frame(const String &p_path, const String &p_output, double p_seek_sec, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, bool p_audio_cover, bool p_exact, float p_quality) {
++	if (!p_audio_cover && p_seek_sec <= 0.0) {
++		Ref<Image> fast_img = extract_jpeg_fast(p_path, p_output, p_crop, p_dst, p_preserve_aspect, p_pad_black, p_quality);
++		if (fast_img.is_valid() && !fast_img->is_empty()) {
++			return fast_img;
++		}
++	}
+ 	CharString utf8 = p_path.utf8();
+ 	std::string path_str(utf8.get_data());
+ 	int64_t mtime = 0, fsize = 0;
+@@ -1656,11 +1820,13 @@
+ 	}
+ 	bool has_subdir = false;
+ 	bool has_image = false;
++	bool overflow = false;
+ 	int64_t count = 0;
+ 	std::string first_utf8;
+ 	bool first_ascii = true;
+ 	String first_str;
+ 	bool tied = false;
++	std::vector<std::string> media_names;
+ 	auto is_ascii_str = [](const char *p) {
+ 		for (; *p != '\0'; p++) {
+ 			if ((unsigned char)*p >= 0x80) {
+@@ -1683,8 +1849,18 @@
+ 		}
+ 		count++;
+ 		if (is_img) {
++			if (!has_image && !first_utf8.empty()) {
++				media_names.push_back(first_utf8);
++			}
+ 			has_image = true;
+-			return true;
++		}
++		if (has_image) {
++			if (media_names.size() >= 256) {
++				overflow = true;
++				return true;
++			}
++			media_names.emplace_back(cname);
++			return false;
+ 		}
+ 		const bool cur_ascii = is_ascii_str(cname);
+ 		if (count == 1) {
+@@ -1764,6 +1940,16 @@
+ 	}
+ 	if (has_image || tied) {
+ 		out["fallback"] = true;
++		if (has_image && !overflow && count == (int64_t)media_names.size()) {
++			PackedStringArray files;
++			files.resize((int64_t)media_names.size());
++			String *fp = files.ptrw();
++			for (size_t i = 0; i < media_names.size(); i++) {
++				fp[i] = String::utf8(media_names[i].c_str(), (int)media_names[i].size());
++			}
++			out["files"] = files;
++			out["has_subdir"] = has_subdir;
++		}
+ 		return out;
+ 	}
+ 	out["cover"] = p_path.path_join(first_str.is_empty() ? String::utf8(first_utf8.c_str()) : first_str);

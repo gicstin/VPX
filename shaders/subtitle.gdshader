@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode unshaded, cull_disabled, depth_test_disabled, depth_draw_never, shadows_disabled;
+render_mode unshaded, cull_disabled, depth_test_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 
 uniform sampler2D subtitle_texture : source_color, filter_linear;
 uniform float flat_curve = 0.0;
@@ -17,14 +17,28 @@ void vertex()
 
 void fragment()
 {
-	vec2 dx = dFdx(UV) * 0.25;
-	vec2 dy = dFdy(UV) * 0.25;
-	vec4 c = (
-		texture(subtitle_texture, UV + dx + dy) +
-		texture(subtitle_texture, UV + dx - dy) +
-		texture(subtitle_texture, UV - dx + dy) +
-		texture(subtitle_texture, UV - dx - dy)
-	) * 0.25;
+	vec2 dx = dFdx(UV);
+	vec2 dy = dFdy(UV);
+	vec2 tex_sz = vec2(textureSize(subtitle_texture, 0));
+	float footprint = max(length(dx * tex_sz), length(dy * tex_sz));
+	vec4 c;
+	if (footprint > 1.35)
+	{
+		vec2 sx = dx * 0.25;
+		vec2 sy = dy * 0.25;
+		c = (
+			texture(subtitle_texture, UV + sx + sy) +
+			texture(subtitle_texture, UV + sx - sy) +
+			texture(subtitle_texture, UV - sx + sy) +
+			texture(subtitle_texture, UV - sx - sy)
+		) * 0.25;
+	}
+	else
+	{
+		c = texture(subtitle_texture, UV);
+	}
+	if (c.a <= 0.001)
+		discard;
 	ALBEDO = c.rgb;
 	ALPHA = c.a;
 }

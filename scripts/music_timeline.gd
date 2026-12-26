@@ -39,6 +39,9 @@ var _beats_before := -1
 var _bars_before := -1
 var _drops_before := -1
 var _live_release := 0.0
+var _live_beats := 0
+var _last_live_kick_at := -10.0
+var map_confidence := 0.7
 
 
 func set_map(value: MusicMap) -> void:
@@ -48,6 +51,7 @@ func set_map(value: MusicMap) -> void:
 	_drops_before = -1
 	time = -1.0
 	active = false
+	map_confidence = 0.7
 
 
 func reset() -> void:
@@ -64,6 +68,9 @@ func reset() -> void:
 	_beats_before = -1
 	_bars_before = -1
 	_drops_before = -1
+	_live_beats = 0
+	_last_live_kick_at = -10.0
+	map_confidence = 0.7
 	time = -1.0
 
 
@@ -78,8 +85,10 @@ func request_flash(strength: float) -> bool:
 
 func update(now: float, delta: float, playing: bool, live: Dictionary) -> void:
 	flash_clock += delta
-	beat_pulse *= exp(-delta * 9.0)
-	bar_pulse *= exp(-delta * 4.0)
+	var beat_decay := clampf(4.5 / maxf(period, 0.25), 3.0, 18.0)
+	var bar_decay := clampf(2.0 / maxf(period, 0.25), 1.5, 8.0)
+	beat_pulse *= exp(-delta * beat_decay)
+	bar_pulse *= exp(-delta * bar_decay)
 	drop_pulse *= exp(-delta * 1.2)
 	section_change *= exp(-delta * 2.0)
 	flash *= exp(-delta * FLASH_DECAY)
@@ -101,16 +110,38 @@ func _update_mapped(now: float, delta: float, live: Dictionary) -> void:
 	var bars := map.downbeats.bsearch(now, false)
 	var drops := map.drops.bsearch(now, false)
 	var index := map.section_index(now)
+	period = map.beat_period(now)
+	beat_phase = map.beat_phase(now)
+	bar_phase = map.bar_phase(now)
+	var live_kick := clampf(float(live.get("kick_confidence", 0.0)), 0.0, 1.0)
+	var live_audio := bool(live.get("has_live_audio", false))
+	var live_beats_now := int(live.get("beat_count", _live_beats))
+	if live_kick > 0.0:
+		_last_live_kick_at = now
+		var phase_err := minf(beat_phase, 1.0 - beat_phase) * period
+		if phase_err <= 0.045:
+			map_confidence = lerpf(map_confidence, 1.0, 0.35)
+		else:
+			map_confidence = lerpf(map_confidence, 0.25, 0.22)
+		if live_kick >= 0.55 and not jumped:
+			beat_pulse = maxf(beat_pulse, live_kick)
+			beat_age = 0.0
 	if jumped or _beats_before < 0:
 		if _beats_before >= 0 and beats != _beats_before:
 			beat_count += 1
 	else:
 		if beats > _beats_before:
 			beat_count += beats - _beats_before
-			beat_pulse = 1.0
+			var agreed := (now - _last_live_kick_at) <= 0.12
+			var strength := 1.0 if (agreed or not live_audio) else lerpf(0.35, 0.85, map_confidence)
+			beat_pulse = maxf(beat_pulse, strength)
+			if agreed:
+				map_confidence = lerpf(map_confidence, 1.0, 0.2)
+			elif live_audio:
+				map_confidence = lerpf(map_confidence, 0.4, 0.06)
 			beat_age = now - map.beats[beats - 1]
 		if bars > _bars_before:
-			bar_pulse = 1.0
+			bar_pulse = maxf(bar_pulse, lerpf(0.45, 1.0, map_confidence))
 		if drops > _drops_before:
 			drop_pulse = 1.0
 			request_flash(1.0)
@@ -118,13 +149,11 @@ func _update_mapped(now: float, delta: float, live: Dictionary) -> void:
 			section_change = 1.0
 			if map.energy_of(index) > map.energy_of(section) + 0.2 and drops == _drops_before:
 				request_flash(0.5)
+	_live_beats = live_beats_now
 	_beats_before = beats
 	_bars_before = bars
 	_drops_before = drops
 	section = index
-	beat_phase = map.beat_phase(now)
-	bar_phase = map.bar_phase(now)
-	period = map.beat_period(now)
 	percussive = maxf(map.sample("percussive", now), percussive * exp(-delta * 10.0))
 	harmonic = lerpf(harmonic, map.sample("harmonic", now), 1.0 - exp(-delta * 6.0))
 	intensity = lerpf(intensity, map.sample("intensity", now), 1.0 - exp(-delta * 4.0))
@@ -137,7 +166,7 @@ func _update_mapped(now: float, delta: float, live: Dictionary) -> void:
 	next_energy = map.energy_of(index + 1) if index + 1 < map.sections.size() else map.energy_of(index)
 	palette_group = float(map.group_of(index))
 	var remaining := map.next_section_in(now)
-	var window := ANTICIPATION_BEATS * period
+	var window := maxf(ANTICIPATION_BEATS * period, 0.001)
 	anticipation = clampf(1.0 - remaining / window, 0.0, 1.0) if remaining < window and next_energy > map.energy_of(index) + 0.15 else 0.0
 
 
@@ -150,6 +179,18 @@ func _update_live(delta: float, live: Dictionary) -> void:
 	beat_phase = float(live.get("beat_phase", 0.0))
 	bar_phase = float(live.get("bar_phase", 0.0))
 	period = float(live.get("period", 0.5))
+	var live_kick := clampf(float(live.get("kick_confidence", 0.0)), 0.0, 1.0)
+	var live_beats_now := int(live.get("beat_count", _live_beats))
+	if live_beats_now != _live_beats or live_kick > 0.0:
+		var hit_strength := maxf(live_kick, 0.85 if live_beats_now > _live_beats else 0.0)
+		if hit_strength > 0.0:
+			beat_pulse = maxf(beat_pulse, hit_strength)
+			beat_age = 0.0
+			if live_beats_now > _live_beats and posmod(live_beats_now, 4) == 0:
+				bar_pulse = maxf(bar_pulse, clampf(hit_strength, 0.65, 1.0))
+		if live_beats_now > _live_beats:
+			beat_count += live_beats_now - _live_beats
+		_live_beats = live_beats_now
 	build = clampf(float(live.get("tension", 0.0)), 0.0, 1.0)
 	var release := float(live.get("release", 0.0))
 	if release > 0.95 and _live_release <= 0.95:
@@ -164,28 +205,44 @@ func _update_live(delta: float, live: Dictionary) -> void:
 	anticipation = 0.0
 
 
+func apply_affect_overrides(material: ShaderMaterial) -> void:
+	if not active:
+		return
+	if map_confidence >= 0.5:
+		material.set_shader_parameter(&"beat_phase", beat_phase)
+		material.set_shader_parameter(&"bar_phase", bar_phase)
+		material.set_shader_parameter(&"groove", 1.0)
+	if not map.drops.is_empty():
+		material.set_shader_parameter(&"tension", build)
+		material.set_shader_parameter(&"release", drop_pulse)
+
+
 func apply(material: ShaderMaterial) -> void:
-	material.set_shader_parameter("music_map", 1.0 if active else 0.0)
-	material.set_shader_parameter("beat_pulse", beat_pulse)
-	material.set_shader_parameter("bar_pulse", bar_pulse)
-	material.set_shader_parameter("percussive", percussive)
-	material.set_shader_parameter("harmonic", harmonic)
-	material.set_shader_parameter("map_intensity", intensity)
-	material.set_shader_parameter("brightness", brightness)
-	material.set_shader_parameter("build", build)
-	material.set_shader_parameter("drop_pulse", drop_pulse)
-	material.set_shader_parameter("drop_age", minf(drop_age, 1000.0))
-	material.set_shader_parameter("section_energy", section_energy)
-	material.set_shader_parameter("next_energy", next_energy)
-	material.set_shader_parameter("section_progress", section_progress)
-	material.set_shader_parameter("section_change", section_change)
-	material.set_shader_parameter("palette_group", palette_group)
-	material.set_shader_parameter("anticipation", anticipation)
-	material.set_shader_parameter("flash", flash)
-	if active:
-		material.set_shader_parameter("beat_phase", beat_phase)
-		material.set_shader_parameter("bar_phase", bar_phase)
-		material.set_shader_parameter("groove", 1.0)
-		if not map.drops.is_empty():
-			material.set_shader_parameter("tension", build)
-			material.set_shader_parameter("release", drop_pulse)
+	material.set_shader_parameter(&"music_map", 1.0 if active else 0.0)
+	material.set_shader_parameter(&"beat_pulse", beat_pulse)
+	material.set_shader_parameter(&"bar_pulse", bar_pulse)
+	material.set_shader_parameter(&"percussive", percussive)
+	material.set_shader_parameter(&"harmonic", harmonic)
+	material.set_shader_parameter(&"map_intensity", intensity)
+	material.set_shader_parameter(&"brightness", brightness)
+	material.set_shader_parameter(&"build", build)
+	material.set_shader_parameter(&"drop_pulse", drop_pulse)
+	material.set_shader_parameter(&"drop_age", minf(drop_age, 1000.0))
+	material.set_shader_parameter(&"section_energy", section_energy)
+	material.set_shader_parameter(&"next_energy", next_energy)
+	material.set_shader_parameter(&"section_progress", section_progress)
+	material.set_shader_parameter(&"section_change", section_change)
+	material.set_shader_parameter(&"palette_group", palette_group)
+	material.set_shader_parameter(&"anticipation", anticipation)
+	material.set_shader_parameter(&"flash", flash)
+	apply_affect_overrides(material)
+
+
+func apply_pulse_uniforms(material: ShaderMaterial) -> void:
+	material.set_shader_parameter(&"beat_pulse", beat_pulse)
+	material.set_shader_parameter(&"bar_pulse", bar_pulse)
+	material.set_shader_parameter(&"drop_pulse", drop_pulse)
+	material.set_shader_parameter(&"beat_period", period)
+	if active and map_confidence >= 0.5:
+		material.set_shader_parameter(&"beat_phase", beat_phase)
+		material.set_shader_parameter(&"bar_phase", bar_phase)

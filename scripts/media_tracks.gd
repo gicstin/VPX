@@ -132,7 +132,7 @@ func _add_tool_archive(archive_path: String) -> Dictionary:
 		return {"ok": false, "message": "This archive needs 7-Zip or unrar installed. ZIP works without them."}
 	var listing: Array = []
 	var is_unrar := tool == "unrar"
-	if OS.execute(tool, ["lb", archive_path] if is_unrar else ["l", "-slt", archive_path], listing, true) != 0 or listing.is_empty():
+	if OS.execute(tool, ["lb", "--", archive_path] if is_unrar else ["l", "-slt", "--", archive_path], listing, true) != 0 or listing.is_empty():
 		return {"ok": false, "message": "Cannot list archive contents"}
 	var members := PackedStringArray()
 	var text := str(listing[0])
@@ -142,24 +142,23 @@ func _add_tool_archive(archive_path: String) -> Dictionary:
 			if not member.begins_with("Path = "):
 				continue
 			member = member.trim_prefix("Path = ").strip_edges()
-		if member == archive_path or member.ends_with("/") or member.get_extension().to_lower() not in SUBTITLE_EXTENSIONS:
+		if member == archive_path or member.ends_with("/") or member.begins_with("-") or member.begins_with("@") or member.get_extension().to_lower() not in SUBTITLE_EXTENSIONS:
 			continue
 		members.append(member)
 	if members.is_empty():
 		return {"ok": false, "message": "No supported subtitle files found in archive"}
 	var destination := ProjectSettings.globalize_path("user://cache/subtitles/%s" % archive_path.md5_text())
 	DirAccess.make_dir_recursive_absolute(destination)
-	var args := PackedStringArray(["e", "-o+", archive_path]) if is_unrar else PackedStringArray(["e", "-y", "-o" + destination, archive_path])
-	args.append_array(members)
-	if is_unrar:
-		args.append(destination.path_join(""))
-	var output: Array = []
-	if OS.execute(tool, args, output, true) != 0:
-		return {"ok": false, "message": "Could not extract subtitle files from archive"}
 	var added := 0
 	var first_added := ""
 	for member in members:
-		var extracted := destination.path_join(member.get_file())
+		var member_dir := destination.path_join(member.md5_text())
+		DirAccess.make_dir_recursive_absolute(member_dir)
+		var args := PackedStringArray(["e", "-o+", "--", archive_path, member, member_dir.path_join("")]) if is_unrar else PackedStringArray(["e", "-y", "-o" + member_dir, "--", archive_path, member])
+		var output: Array = []
+		if OS.execute(tool, args, output, true) != 0:
+			continue
+		var extracted := member_dir.path_join(member.get_file())
 		if FileAccess.file_exists(extracted) and add_external_file(extracted, false):
 			added += 1
 			if first_added.is_empty():

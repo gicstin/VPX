@@ -7,6 +7,9 @@ var settings: Node
 var fixture := ""
 
 func _initialize() -> void:
+	if not preload("res://packaging/checks/isolated_data.gd").verify():
+		quit(2)
+		return
 	run.call_deferred()
 
 func check(ok: bool, label: String) -> void:

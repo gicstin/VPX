@@ -410,6 +410,13 @@ git -C "$EXT" apply "$ROOT/addons/ffmpeg/spatial-presets.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/stereo-spatial.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-quality.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/live-audio-hygiene.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/engine-hardening.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/media-tools.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/fast-seek.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/pipeline-opt.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-fast-browse.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-opt.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
 mkdir -p "$BUILD/site_scons"
 cat >"$BUILD/site_scons/site_init.py" <<'PYEOF'
 import os

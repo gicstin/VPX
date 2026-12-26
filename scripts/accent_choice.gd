@@ -38,17 +38,17 @@ func _swatch(tip: String) -> Button:
 	button.focus_mode = FOCUS_NONE
 	button.toggle_mode = true
 	button.button_group = group
-	button.tooltip_text = tip
+	Tooltips.set_text(button, tip)
 	button.custom_minimum_size = Vector2(SWATCH_SIZE, SWATCH_SIZE)
 	return button
 
 
 func _paint(button: Button, color: Color) -> void:
 	for state in ["normal", "disabled"]:
-		button.add_theme_stylebox_override(state, VpxTheme.outlined(color, VpxTheme.BORDER, 2, SWATCH_SIZE / 2, 0, 0))
-	button.add_theme_stylebox_override("hover", VpxTheme.outlined(color, VpxTheme.TEXT, 3, SWATCH_SIZE / 2, 0, 0))
-	button.add_theme_stylebox_override("pressed", VpxTheme.outlined(color, VpxTheme.TEXT, 5, SWATCH_SIZE / 2, 0, 0))
-	button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(color, VpxTheme.FOCUS, 5, SWATCH_SIZE / 2, 0, 0))
+		button.add_theme_stylebox_override(state, VpxTheme.outlined(color, VpxTheme.RIM_BORDER, 1, SWATCH_SIZE / 2, 0, 0))
+	button.add_theme_stylebox_override("hover", VpxTheme.outlined(color, VpxTheme.BORDER_STRONG, 2, SWATCH_SIZE / 2, 0, 0))
+	button.add_theme_stylebox_override("pressed", VpxTheme.outlined(color, VpxTheme.TEXT, 3, SWATCH_SIZE / 2, 0, 0))
+	button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(color, VpxTheme.FOCUS, 3, SWATCH_SIZE / 2, 0, 0))
 	for role in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color"]:
 		button.add_theme_color_override(role, color.darkened(0.84))
 

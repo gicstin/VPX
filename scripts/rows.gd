@@ -122,8 +122,64 @@ static func view_adjust(parent: Control) -> VBoxContainer:
 
 static func playback(parent: Control) -> VBoxContainer:
 	var rows := section(parent, "Playback")
-	dropdown(rows, "Audio speed quality", &"audio_stretch_quality", PackedStringArray(["High quality", "Fast"]))
 	stepper(rows, "Speed", &"playback_speed", 0.5, 2.0, 0.25, {"decimals": 2, "suffix": "×", "resettable": true})
-	rows.add_child(preload("res://scripts/stretch_warning.gd").new())
+	rows.add_child(load("res://scripts/stretch_warning.gd").new())
 	choice(rows, "Sleep timer", &"sleep_timer", PackedStringArray(["Off", "15 m", "30 m", "45 m", "60 m", "90 m", "End"]))
 	return rows
+
+
+static func lazy_ui(method_name: StringName, ui: Node = null) -> Callable:
+	return func(node: Node) -> void:
+		var script: Variant = load("res://scripts/ui_lazy.gd")
+		if ui != null:
+			script.call(method_name, node, ui)
+		else:
+			script.call(method_name, node)
+
+
+static func lazy_collapsible(parent: Control, title: String, builder: Callable, anchor: Control = null) -> VBoxContainer:
+	var rows := collapsible_section(parent, title, false)
+	if anchor != null:
+		var wrapper := rows.get_meta("accordion_group").get_parent() as Control
+		parent.move_child(wrapper, anchor.get_index() + 1)
+	rows.set_meta("_lazy_builder", builder)
+	var header: Button = rows.get_meta("accordion_header")
+	header.toggled.connect(func(on: bool) -> void:
+		if on:
+			flush_node(rows))
+	return rows
+
+
+static func lazy_page(page: Control, builder: Callable) -> void:
+	page.set_meta("_lazy_page_builder", builder)
+
+
+static func flush_page(page: Node) -> void:
+	if page == null or not page.has_meta("_lazy_page_builder"):
+		return
+	var builder: Variant = page.get_meta("_lazy_page_builder")
+	page.remove_meta("_lazy_page_builder")
+	if builder is Callable and (builder as Callable).is_valid():
+		(builder as Callable).call(page)
+
+
+static func flush_pages(node: Node) -> void:
+	if node == null:
+		return
+	if node.has_meta("_lazy_page_builder"):
+		flush_page(node)
+	for child in node.get_children():
+		flush_pages(child)
+
+
+static func flush_node(node: Node) -> void:
+	if node == null:
+		return
+	if node.has_meta("_lazy_page_builder"):
+		flush_page(node)
+	if not node.has_meta("_lazy_builder"):
+		return
+	var builder: Variant = node.get_meta("_lazy_builder")
+	node.remove_meta("_lazy_builder")
+	if builder is Callable and (builder as Callable).is_valid():
+		(builder as Callable).call(node)

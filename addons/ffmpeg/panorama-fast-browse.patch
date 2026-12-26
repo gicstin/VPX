@@ -1,0 +1,175 @@
+--- a/vpx_panorama.h
++++ b/vpx_panorama.h
+@@ -100,6 +100,7 @@
+ 	Stage stage = STAGE_DECODING;
+ 	bool wrap = true;
+ 	int max_size = 16384;
++	int max_extent = 0;
+ 	int64_t mip_budget = 0;
+ 	PackedStringArray paths;
+ 
+@@ -116,7 +117,10 @@
+ 	int face_size = 0;
+ 	int image_width = 0;
+ 	int image_height = 0;
++	int source_width = 0;
++	int source_height = 0;
+ 	int scale_denom = 1;
++	bool preview_mode = false;
+ 	bool rgb_planes = false;
+ 	int hdr_state = -1;
+ 	int sample_bytes = 1;
+@@ -214,7 +218,7 @@
+ 	static Dictionary probe(const String &p_path);
+ 	static String write_hdr_preview(const String &p_path, const String &p_output, int p_width, float p_exposure);
+ 
+-	Error start(const PackedStringArray &p_paths, int p_layout, bool p_wrap);
++	Error start(const PackedStringArray &p_paths, int p_layout, bool p_wrap, int p_max_extent = 0);
+ 	int poll();
+ 	bool is_decoded() const;
+ 	String get_error();
+--- a/vpx_panorama.cpp
++++ b/vpx_panorama.cpp
+@@ -1014,13 +1014,17 @@
+ 	return error;
+ }
+ 
+-Error VPXPanorama::start(const PackedStringArray &p_paths, int p_layout, bool p_wrap) {
++Error VPXPanorama::start(const PackedStringArray &p_paths, int p_layout, bool p_wrap, int p_max_extent) {
+ 	ERR_FAIL_COND_V_MSG(!workers.empty(), ERR_ALREADY_IN_USE, "VPXPanorama already started");
+ 	layout = p_layout == LAYOUT_CUBE ? LAYOUT_CUBE : LAYOUT_TILED;
+ 	ERR_FAIL_COND_V_MSG(layout == LAYOUT_CUBE && p_paths.size() != CUBE_FACES, ERR_INVALID_PARAMETER, "cube needs 6 faces");
+ 	ERR_FAIL_COND_V_MSG(layout == LAYOUT_TILED && p_paths.size() != 1, ERR_INVALID_PARAMETER, "tiled layout needs 1 image");
+ 	paths = p_paths;
+ 	wrap = p_wrap;
++	max_extent = p_max_extent > 0 ? p_max_extent : 0;
++	preview_mode = false;
++	source_width = 0;
++	source_height = 0;
+ 	const String budget = OS::get_singleton()->get_environment("VPX_PANO_MIP_BUDGET");
+ 	mip_budget = budget.is_empty() ? DEFAULT_MIP_BUDGET : budget.to_int();
+ 
+@@ -1130,7 +1134,19 @@
+ 		const Dictionary header = probe(paths[face]);
+ 		target = std::max(target, std::max((int)header.get("width", 0), (int)header.get("height", 0)));
+ 	}
+-	cube_target = std::min(target, max_size);
++	const bool hdr_cube = paths.size() > 0 && vpx_is_hdr_path(paths[0]);
++	const int cap = (max_extent > 0 && !hdr_cube) ? std::min(max_size, max_extent) : max_size;
++	cube_target = std::min(target, cap);
++	if (max_extent > 0 && !hdr_cube && target > cap) {
++		const String ext = paths[0].get_extension().to_lower();
++		if (ext == "jpg" || ext == "jpeg") {
++			int d = 1;
++			while (d < 8 && (target + d - 1) / d > cap) {
++				d *= 2;
++			}
++			cube_target = std::min((target + d - 1) / d, cap);
++		}
++	}
+ 	std::vector<std::thread> faces;
+ 	for (int face = 0; face < CUBE_FACES; face++) {
+ 		faces.emplace_back(&VPXPanorama::_decode_face, this, face);
+@@ -1452,23 +1468,39 @@
+ 			return false;
+ 		}
+ 		image->convert(Image::FORMAT_RGB8);
+-		int w = image->get_width();
+-		int h = image->get_height();
+-		const int limit_h = max_size;
+-		const int limit_w = cube ? max_size : INT32_MAX;
++		const int orig_w = image->get_width();
++		const int orig_h = image->get_height();
++		int w = orig_w;
++		int h = orig_h;
++		const int cap = max_extent > 0 ? std::min(max_size, max_extent) : max_size;
++		const int limit_h = cap;
++		const int limit_w = (cube || max_extent > 0) ? cap : INT32_MAX;
++		const Image::Interpolation interp = max_extent > 0 ? Image::INTERPOLATE_BILINEAR : Image::INTERPOLATE_LANCZOS;
++		bool downscaled = false;
+ 		if (cube && cube_target > 0 && (w != cube_target || h != cube_target)) {
+ 			w = cube_target;
+ 			h = cube_target;
+-			image->resize(w, h, Image::INTERPOLATE_LANCZOS);
++			image->resize(w, h, interp);
++			downscaled = max_extent > 0 && (orig_w > cap || orig_h > cap);
+ 		} else if (h > limit_h || w > limit_w) {
+ 			const double scale = std::min((double)limit_h / h, (double)limit_w / w);
+ 			w = std::max(1, (int)(w * scale));
+ 			h = std::max(1, (int)(h * scale));
+-			image->resize(w, h, Image::INTERPOLATE_LANCZOS);
++			image->resize(w, h, interp);
++			downscaled = max_extent > 0;
+ 		}
+ 		{
+ 			std::lock_guard<std::mutex> lock(mutex);
+ 			rgb_planes = true;
++			if (orig_w > source_width) {
++				source_width = orig_w;
++			}
++			if (orig_h > source_height) {
++				source_height = orig_h;
++			}
++			if (downscaled) {
++				preview_mode = true;
++			}
+ 		}
+ 		const int ones[PLANE_COUNT] = { 1, 1, 1 };
+ 		if (cube) {
+@@ -1510,12 +1542,26 @@
+ 	}
+ 	jpeg_mem_src(&info, bytes.data(), bytes.size());
+ 	jpeg_read_header(&info, TRUE);
+-	info.dct_method = JDCT_ISLOW;
++	info.dct_method = max_extent > 0 ? JDCT_IFAST : JDCT_ISLOW;
+ 
++	const int cap = max_extent > 0 ? std::min(max_size, max_extent) : max_size;
++	const int lim_w = (cube || max_extent > 0) ? cap : INT32_MAX;
+ 	int denom = 1;
+-	while (denom < 8 && (((int)info.image_height + denom - 1) / denom > max_size || (cube && ((int)info.image_width + denom - 1) / denom > max_size))) {
++	while (denom < 8 && (((int)info.image_height + denom - 1) / denom > cap || ((int)info.image_width + denom - 1) / denom > lim_w)) {
+ 		denom *= 2;
+ 	}
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if ((int)info.image_width > source_width) {
++			source_width = (int)info.image_width;
++		}
++		if ((int)info.image_height > source_height) {
++			source_height = (int)info.image_height;
++		}
++		if (max_extent > 0 && denom > 1) {
++			preview_mode = true;
++		}
++	}
+ 
+ 	const bool gray = info.jpeg_color_space == JCS_GRAYSCALE && info.num_components == 1;
+ 	bool raw = denom == 1 && (gray || (info.jpeg_color_space == JCS_YCbCr && info.num_components == 3));
+@@ -1589,7 +1635,7 @@
+ 		info.out_color_space = gray ? JCS_GRAYSCALE : JCS_YCbCr;
+ 		info.scale_num = 1;
+ 		info.scale_denom = denom;
+-		info.do_fancy_upsampling = TRUE;
++		info.do_fancy_upsampling = max_extent > 0 ? FALSE : TRUE;
+ 		jpeg_start_decompress(&info);
+ 		if (gray) {
+ 			ratio_x[1] = ratio_x[2] = 2;
+@@ -2491,6 +2537,9 @@
+ 	info["rgb"] = rgb_planes;
+ 	info["hdr"] = sample_bytes > 1;
+ 	info["scale_denom"] = scale_denom;
++	info["preview"] = preview_mode;
++	info["source_width"] = source_width > 0 ? source_width : image_width;
++	info["source_height"] = source_height > 0 ? source_height : image_height;
+ 	info["ready"] = stage == STAGE_READY;
+ 	info["stage"] = (int)stage;
+ 	info["dma"] = used_dma;
+@@ -2530,7 +2579,7 @@
+ void VPXPanorama::_bind_methods() {
+ 	ClassDB::bind_static_method("VPXPanorama", D_METHOD("probe", "path"), &VPXPanorama::probe);
+ 	ClassDB::bind_static_method("VPXPanorama", D_METHOD("write_hdr_preview", "path", "output", "width", "exposure"), &VPXPanorama::write_hdr_preview);
+-	ClassDB::bind_method(D_METHOD("start", "paths", "layout", "wrap"), &VPXPanorama::start);
++	ClassDB::bind_method(D_METHOD("start", "paths", "layout", "wrap", "max_extent"), &VPXPanorama::start, DEFVAL(0));
+ 	ClassDB::bind_method(D_METHOD("poll"), &VPXPanorama::poll);
+ 	ClassDB::bind_method(D_METHOD("is_decoded"), &VPXPanorama::is_decoded);
+ 	ClassDB::bind_method(D_METHOD("get_error"), &VPXPanorama::get_error);

@@ -12,6 +12,7 @@ const WIVRN_TAIL_BYTES := 1048576
 const HMD_FIELDS := ["FPS", "Stale", "Tear", "Early", "CPU&GPU", "GPU%"]
 
 var file: FileAccess
+var file_mutex := Mutex.new()
 var stats_timer := 0.0
 var frames_since_report := 0
 var worst_frame_ms := 0.0
@@ -42,7 +43,9 @@ var video_drops := 0
 var cadence := [0, 0, 0, 0]
 var xr_interface: XRInterface
 var hmd_pid := -1
+var hmd_task := -1
 var hmd_offset := 0
+var _exiting := false
 var picture_stalled := false
 
 
@@ -67,7 +70,8 @@ func _ready() -> void:
 	info("log file: %s" % ProjectSettings.globalize_path(LOG_PATH))
 	if OS.get_name() == "Linux":
 		_log_wivrn_stream()
-		_start_hmd_capture()
+		if not OS.has_environment("VPX_CHECK_DATA_ROOT") and DisplayServer.get_name() != "headless":
+			hmd_task = WorkerThreadPool.add_task(_start_hmd_capture_async)
 
 
 func version_label() -> String:
@@ -235,9 +239,11 @@ func _process(delta: float) -> void:
 func info(message: String) -> void:
 	var line := "[%s +%.3f] %s" % [Time.get_time_string_from_system(), Time.get_ticks_msec() / 1000.0, message]
 	print(line)
+	file_mutex.lock()
 	if file != null:
 		file.store_line(line)
 		file.flush()
+	file_mutex.unlock()
 
 
 func warn(message: String) -> void:
@@ -303,7 +309,12 @@ func _flush_setting() -> void:
 	pending_setting_wait = 0.0
 
 
-func _start_hmd_capture() -> void:
+func _start_hmd_capture_async() -> void:
+	file_mutex.lock()
+	var stopping := _exiting
+	file_mutex.unlock()
+	if stopping:
+		return
 	var output := []
 	if OS.execute("adb", ["devices"], output) != 0 or output.is_empty():
 		return
@@ -314,8 +325,21 @@ func _start_hmd_capture() -> void:
 			serial = columns[0]
 	if serial.is_empty():
 		return
+	file_mutex.lock()
+	stopping = _exiting
+	file_mutex.unlock()
+	if stopping:
+		return
 	var path := ProjectSettings.globalize_path(HMD_LOG_PATH)
-	hmd_pid = OS.create_process("sh", ["-c", "exec adb -s '%s' logcat -T 1 -v time VrApi:I WiVRn:V *:S > '%s'" % [serial, path]])
+	var pid := OS.create_process("sh", ["-c", "exec adb -s '%s' logcat -T 1 -v time VrApi:I WiVRn:V *:S </dev/null > '%s' 2>/dev/null" % [serial, path]])
+	file_mutex.lock()
+	if _exiting:
+		file_mutex.unlock()
+		if pid > 0:
+			OS.kill(pid)
+		return
+	hmd_pid = pid
+	file_mutex.unlock()
 	info("hmd capture: %s -> %s" % [serial, path])
 
 
@@ -346,8 +370,18 @@ func _hmd_summary() -> String:
 
 
 func _exit_tree() -> void:
-	if hmd_pid > 0:
-		OS.kill(hmd_pid)
+	file_mutex.lock()
+	_exiting = true
+	file_mutex.unlock()
+	if hmd_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(hmd_task)
+		hmd_task = -1
+	file_mutex.lock()
+	var pid := hmd_pid
+	hmd_pid = -1
+	file_mutex.unlock()
+	if pid > 0:
+		OS.kill(pid)
 	_flush_seek()
 	_flush_setting()
 	info("VPX exit")

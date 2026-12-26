@@ -1,6 +1,7 @@
 extends Node
 
 signal install_finished(ok: bool, message: String)
+signal probed
 
 const TOOL_DIR := "user://tools"
 const TOOL_NAME := "yt-dlp"
@@ -22,16 +23,77 @@ var download: HTTPRequest
 var install_message := ""
 var link_probe: HTTPRequest
 var probe_serial := 0
+var _runtime_probe_task := -1
+var _tool_probe_result := ""
+var _runtime_probe_result := ""
+var _probe_done := false
 
 
 func _ready() -> void:
-	tool_path = find_tool()
-	runtime_path = find_runtime()
-	if not tool_path.is_empty():
-		Log.info("web video: %s" % tool_path)
+	set_process(false)
+	_runtime_probe_task = WorkerThreadPool.add_task(func() -> void:
+		_tool_probe_result = find_tool()
+		_runtime_probe_result = find_runtime()
+		_finish_probe.call_deferred())
+
+
+func _finish_probe() -> void:
+	if _probe_done:
+		return
+	if _runtime_probe_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_runtime_probe_task)
+		_runtime_probe_task = -1
+	if tool_path.is_empty():
+		tool_path = _tool_probe_result
+		if not tool_path.is_empty():
+			Log.info("web video: %s" % tool_path)
+	if runtime_path.is_empty():
+		runtime_path = _runtime_probe_result
+	_probe_done = true
+	probed.emit()
+
+
+func _ensure_runtime_probed() -> void:
+	if _runtime_probe_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_runtime_probe_task)
+		_runtime_probe_task = -1
+		if tool_path.is_empty():
+			tool_path = _tool_probe_result
+			if not tool_path.is_empty():
+				Log.info("web video: %s" % tool_path)
+		if runtime_path.is_empty():
+			runtime_path = _runtime_probe_result
+		_probe_done = true
+
+
+func is_probed() -> bool:
+	return _probe_done
+
+
+func status_summary() -> String:
+	var has_tool := _probe_done and not tool_path.is_empty()
+	var state := ("found" if has_tool else ("downloading…" if is_busy() else "not installed")) if _probe_done else "checking…"
+	var text := "Web video links (YouTube, Vimeo …): yt-dlp %s%s" % [state, "\n" + install_message if not install_message.is_empty() else ""]
+	if has_tool and runtime_path.is_empty():
+		text += "\nYouTube also needs a JavaScript runtime. Install / update web tools to add it."
+	return text
+
+
+static func _which(program: String) -> String:
+	var sep := ";" if Shell.is_windows() else ":"
+	var names := PackedStringArray([program])
+	if Shell.is_windows() and not program.to_lower().ends_with(".exe"):
+		names = PackedStringArray([program + ".exe", program])
+	for folder: String in OS.get_environment("PATH").split(sep, false):
+		for candidate_name: String in names:
+			var full := folder.path_join(candidate_name)
+			if FileAccess.file_exists(full):
+				return full
+	return ""
 
 
 func available() -> bool:
+	_ensure_runtime_probed()
 	return not tool_path.is_empty()
 
 
@@ -41,10 +103,7 @@ func find_tool() -> String:
 	for candidate: String in candidates:
 		if FileAccess.file_exists(candidate):
 			return candidate
-	var output := []
-	if Shell.run("command -v yt-dlp", [], output) == 0 and not output.is_empty() and not str(output[0]).strip_edges().is_empty():
-		return str(output[0]).strip_edges()
-	return ""
+	return _which(_tool_name())
 
 
 static func needs_resolve(url: String) -> bool:
@@ -81,6 +140,11 @@ static func canonical_url(url: String) -> String:
 func probe_stream(url: String) -> Dictionary:
 	if is_youtube(url):
 		return {}
+	probe_serial += 1
+	if is_instance_valid(link_probe):
+		link_probe.cancel_request()
+		link_probe.queue_free()
+		link_probe = null
 	var serial := probe_serial
 	for method in [HTTPClient.METHOD_HEAD, HTTPClient.METHOD_GET]:
 		var request := HTTPRequest.new()
@@ -137,19 +201,23 @@ func resolve(url: String, done: Callable) -> void:
 		done.call({"ok": false, "error": "Open a video from the playlist, then paste its video link"})
 		return
 	url = canonical_url(url)
+	_ensure_runtime_probed()
 	if tool_path.is_empty():
 		done.call({"ok": false, "error": "yt-dlp is not installed"})
 		return
-	if is_youtube(url) and runtime_path.is_empty():
-		done.call({"ok": false, "error": "YouTube needs a JavaScript runtime. Install / update web tools in System → Apps & web."})
-		return
+	if is_youtube(url):
+		if runtime_path.is_empty():
+			done.call({"ok": false, "error": "YouTube needs a JavaScript runtime. Install / update web tools in System → Apps & web."})
+			return
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("user://cache"))
-	var base := ProjectSettings.globalize_path("user://cache/web_%s" % url.md5_text())
+	probe_serial += 1
+	var base := ProjectSettings.globalize_path("user://cache/web_%s_%d" % [url.md5_text(), probe_serial])
 	var pid := Shell.spawn(RESOLVE_SCRIPT, [tool_path, FORMAT, url, base + ".json", base + ".err", runtime_path])
 	if pid <= 0:
 		done.call({"ok": false, "error": "cannot start yt-dlp"})
 		return
 	jobs[pid] = {"url": url, "base": base, "done": done, "started": Time.get_ticks_msec()}
+	set_process(true)
 	Log.info("web video: resolving %s" % url)
 
 
@@ -164,6 +232,8 @@ func _process(_delta: float) -> void:
 			if Time.get_ticks_msec() - int(job["started"]) > JOB_TIMEOUT_MSEC:
 				OS.kill(pid)
 				jobs.erase(pid)
+				DirAccess.remove_absolute(job["base"] + ".json")
+				DirAccess.remove_absolute(job["base"] + ".err")
 				job["done"].call({"ok": false, "error": "yt-dlp timed out"})
 			continue
 		jobs.erase(pid)
@@ -179,6 +249,8 @@ func _process(_delta: float) -> void:
 		else:
 			Log.info("web video: %s (%s)" % [result["title"], "separate audio" if not str(result["audio"]).is_empty() else "single stream"])
 		job["done"].call(result)
+	if jobs.is_empty():
+		set_process(false)
 
 
 static func parse(text: String) -> Dictionary:
@@ -287,6 +359,7 @@ static func is_youtube(url: String) -> bool:
 
 
 func youtube_ready() -> bool:
+	_ensure_runtime_probed()
 	return available() and not runtime_path.is_empty()
 
 
@@ -295,11 +368,9 @@ func find_runtime() -> String:
 	if FileAccess.file_exists(local) and _supported_runtime("deno", local):
 		return "deno:" + local
 	for runtime: String in ["deno", "node"]:
-		var output := []
-		if Shell.run("command -v " + runtime, [], output) == 0 and not output.is_empty():
-			var path := str(output[0]).strip_edges()
-			if not path.is_empty() and _supported_runtime(runtime, path):
-				return runtime + ":" + path
+		var path := _which(runtime)
+		if not path.is_empty() and _supported_runtime(runtime, path):
+			return runtime + ":" + path
 	return ""
 
 
@@ -335,8 +406,11 @@ func _finish_runtime_download(result: int, code: int) -> void:
 	zip.close()
 	DirAccess.remove_absolute(part)
 	var target := ProjectSettings.globalize_path(TOOL_DIR.path_join(filename))
+	if bytes.is_empty():
+		_finish_install(false, "Could not save JavaScript runtime")
+		return
 	var file := FileAccess.open(target + ".part", FileAccess.WRITE)
-	if file == null or bytes.is_empty():
+	if file == null:
 		_finish_install(false, "Could not save JavaScript runtime")
 		return
 	file.store_buffer(bytes)
@@ -371,6 +445,10 @@ func cancel() -> void:
 		link_probe.cancel_request()
 		link_probe.queue_free()
 		link_probe = null
+	if is_instance_valid(download):
+		download.cancel_request()
+		download.queue_free()
+		download = null
 	for pid: int in jobs:
 		if OS.is_process_running(pid):
 			OS.kill(pid)
@@ -380,4 +458,5 @@ func cancel() -> void:
 
 
 func _exit_tree() -> void:
+	_ensure_runtime_probed()
 	cancel()

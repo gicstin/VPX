@@ -15,11 +15,13 @@ var content: Control
 var text_scale := 0.0
 var bounds := Vector2.ZERO
 var pointer_position := Vector2(-1, -1)
+var _tooltips: Node
 
 
 func _ready() -> void:
 	layer = 100
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	_tooltips = get_node_or_null("/root/Tooltips")
 	panel = PanelContainer.new()
 	panel.theme = VpxTheme.build()
 	panel.theme_type_variation = &"TooltipSurface"
@@ -46,23 +48,36 @@ func _input(event: InputEvent) -> void:
 
 func _process(delta: float) -> void:
 	var viewport := get_viewport()
+	if viewport is SubViewport and (viewport as SubViewport).render_target_update_mode == SubViewport.UPDATE_DISABLED:
+		pointer_position = Vector2(-1, -1)
+		if panel.visible or source != null:
+			_clear()
+		return
 	if viewport is Window and (not viewport.visible or not viewport.has_focus()):
-		_clear()
+		if panel.visible or source != null:
+			_clear()
+		return
+	var cursor := pointer_position
+	if cursor.x < 0.0 or cursor.y < 0.0:
+		if panel.visible or source != null:
+			_clear()
 		return
 	for window in viewport.get_embedded_subwindows():
 		if window.visible:
 			_clear()
 			return
+	var area := viewport.get_visible_rect().size
+	if cursor.x > area.x or cursor.y > area.y:
+		if panel.visible or source != null:
+			_clear()
+		return
 	var hovered := viewport.gui_get_hovered_control()
 	var next_source: Control
 	var next_text := ""
-	var cursor := pointer_position
-	var area := viewport.get_visible_rect().size
-	if not Rect2(Vector2.ZERO, area).has_point(cursor):
-		_clear()
-		return
+	var tips := _tooltips if is_instance_valid(_tooltips) else get_node_or_null("/root/Tooltips")
 	while is_instance_valid(hovered) and hovered.is_visible_in_tree():
-		next_text = get_node("/root/Tooltips").get_text(hovered, hovered.get_global_transform_with_canvas().affine_inverse() * cursor).strip_edges()
+		if tips != null:
+			next_text = tips.get_text(hovered, hovered.get_global_transform_with_canvas().affine_inverse() * cursor).strip_edges()
 		if not next_text.is_empty():
 			next_source = hovered
 			break

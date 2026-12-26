@@ -233,6 +233,13 @@ else
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/stereo-spatial.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-quality.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/live-audio-hygiene.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/engine-hardening.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/media-tools.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/fast-seek.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/pipeline-opt.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-fast-browse.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-opt.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_release \
 		ffmpeg_path="$FFMPEG_PREFIX" dsd_path="$DSD_PREFIX" debug_symbols=no)
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_debug \

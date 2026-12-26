@@ -10,6 +10,26 @@ static func program() -> String:
 	return "sh"
 
 
+static func _win_escape(value: String) -> String:
+	var out := ""
+	var slashes := 0
+	for i in value.length():
+		var ch := value[i]
+		if ch == "\\":
+			slashes += 1
+		elif ch == "\"":
+			out += "\\".repeat(slashes * 2 + 1) + "\""
+			slashes = 0
+		else:
+			if slashes > 0:
+				out += "\\".repeat(slashes)
+				slashes = 0
+			out += ch
+	if slashes > 0:
+		out += "\\".repeat(slashes * 2)
+	return out
+
+
 static func arguments(script: String, positional: Array = []) -> PackedStringArray:
 	var args := PackedStringArray()
 	if is_windows():
@@ -22,7 +42,7 @@ static func arguments(script: String, positional: Array = []) -> PackedStringArr
 			for value: Variant in positional:
 				values.append("'" + str(value).replace("'", "'\\''") + "'")
 			setup += "set -- %s; " % " ".join(values)
-		script = (setup + script).replace("\"", "\\\"")
+		script = _win_escape(setup + script)
 	args.append_array(["-c", script, "sh"])
 	if not is_windows():
 		for value: Variant in positional:
@@ -39,4 +59,4 @@ static func run(script: String, positional: Array = [], output: Array = [], read
 
 
 static func has_command(command: String) -> bool:
-	return run("command -v %s" % command) == 0
+	return run("command -v -- \"$1\"", [command]) == 0

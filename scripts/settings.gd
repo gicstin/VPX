@@ -13,7 +13,6 @@ enum Background { CHROMA_KEY, PASSTHROUGH, BLACK, CINEMA, PANORAMA }
 enum DecodeMode { AUTO, HARDWARE, SOFTWARE }
 enum EndAction { STOP, REPEAT, NEXT_FILE }
 enum PlaybackPriority { SMOOTH, SHARP }
-enum PanoramaSource { SINGLE, CUBE }
 enum StickAction { SCREEN_SIZE, BRIGHTNESS, GAMMA, SATURATION, SHARPNESS, VOLUME, FORMAT_2D, FORMAT_3D, FORMAT_ALL, SUBTITLE_TRACK, AUDIO_TRACK, SCREEN_CURVE, STEREO_DEPTH, PICTURE_ZOOM, PLAYBACK_SPEED, CHAPTER }
 enum LibraryView { GRID, LIST }
 enum SubtitleAuto { OFF, FOREIGN, ALWAYS }
@@ -205,7 +204,6 @@ var crop_right := 0.0
 var crop_bottom := 0.0
 var auto_crop := true
 var deband := Deband.OFF
-var dither := true
 var compositor_layer := false
 var music_visualizer := true
 var music_visualizer_mode := 0
@@ -247,7 +245,6 @@ var spatial_audio := false
 var spatial_audio_explicit := false
 var spatial_preset := SpatialPresets.CURRENT
 var spatial_overrides := {}
-var spatial_advanced := false
 var spatial_yaw_offset := 0.0
 var stereo_mode := StereoMode.OFF
 var stereo_angle := 30.0
@@ -265,7 +262,6 @@ var upmix_ambience := 0.5
 var audio_mono := false
 var dialogue_boost := false
 var audio_filter := AudioFilter.OFF
-var audio_stretch_quality := 0
 var remote_control := false
 var sleep_timer := SleepTimer.OFF
 var playback_speed := 1.0
@@ -299,19 +295,18 @@ var muted := false
 var volume := 100
 var decode_mode := DecodeMode.AUTO
 var playback_priority := PlaybackPriority.SMOOTH
-var panorama_source := PanoramaSource.CUBE
-var photo_supersampling := true
 var shuffle := false
 var auto_detect := true
 var hide_menu_on_play := true
 var end_action := EndAction.STOP
 var resume_playback := true
-var seek_previews := true
+var seek_previews := true:
+	get: return true
+	set(_v): seek_previews = true
 var scene_marks := false
 var drag_speed := 1.0
 var menu_translucent := false
 var lock_horizon := false
-var show_level := true
 var laser_menu_only := false
 var follow_posture := false
 var look_gain := 1.0
@@ -325,8 +320,6 @@ var menu_follow := true
 var video_follow := false
 var pause_when_removed := true
 var hover_haptics := true
-var show_clock := true
-var auto_swap_eyes := true
 var face_on_open := false
 var audio_language := 0
 var subtitle_auto := SubtitleAuto.FOREIGN
@@ -338,7 +331,6 @@ var subtitle_color := 0
 var subtitle_box := false
 var subtitle_distance := 2.5
 var subtitle_depth := 0.0
-var subtitle_depth_auto := false
 var audio_delay := 0.0
 var subtitle_delay := 0.0
 var format_path := ""
@@ -385,8 +377,9 @@ func _ready() -> void:
 	changed.connect(_sync_subtitle_size)
 	_sync_subtitle_size()
 	get_tree().node_added.connect(func(node: Node) -> void:
-		if node is Control:
+		if not is_equal_approx(text_size, 1.0) and node is Control:
 			VpxTheme.scale_control.call_deferred(node))
+	set_process(save_pending)
 
 
 func _sync_subtitle_size() -> void:
@@ -415,15 +408,22 @@ func set_media_accent(color: Color) -> void:
 
 func _process(delta: float) -> void:
 	if not save_pending:
+		set_process(false)
 		return
 	save_timer += delta
 	if save_timer >= SAVE_DELAY:
-		flush()
+		save_pending = false
+		set_process(false)
+		var snap := {}
+		for property in _persisted():
+			snap[property] = get(property)
+		PerfHelpers.start_config_save(window_session, snap, SCREEN_PLACEMENT_VERSION, SUBTITLE_DEPTH_VERSION, CONFIG_PATH)
 
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_EXIT_TREE:
 		flush()
+		PerfHelpers.wait_config_save()
 
 
 func visualizer_advance_limit() -> float:
@@ -928,7 +928,6 @@ func load_config() -> void:
 	if int(config.get_value("player", "subtitle_depth_version", 0)) < SUBTITLE_DEPTH_VERSION:
 		if is_equal_approx(subtitle_depth, 0.25):
 			subtitle_depth = 0.0
-		subtitle_depth_auto = false
 		save_config()
 	if not config.has_section_key("player", "screen_size") and config.has_section_key("player", "screen_width"):
 		var legacy_width := float(config.get_value("player", "screen_width"))
@@ -946,20 +945,17 @@ func load_config() -> void:
 func save_config() -> void:
 	save_pending = true
 	save_timer = 0.0
+	set_process(true)
 
 
 func flush() -> Error:
+	PerfHelpers.wait_config_save()
 	if not save_pending:
 		return OK
-	var config := ConfigFile.new()
-	config.set_value("window", "session", window_session)
+	var snap := {}
 	for property in _persisted():
-		config.set_value("player", property, get(property))
-	config.set_value("player", "screen_placement_version", SCREEN_PLACEMENT_VERSION)
-	config.set_value("player", "subtitle_depth_version", SUBTITLE_DEPTH_VERSION)
-	var error := config.save(CONFIG_PATH + ".tmp")
-	if error == OK:
-		error = DirAccess.rename_absolute(ProjectSettings.globalize_path(CONFIG_PATH + ".tmp"), ProjectSettings.globalize_path(CONFIG_PATH))
+		snap[property] = get(property)
+	var error := PerfHelpers.save_config_snapshot(window_session, snap, SCREEN_PLACEMENT_VERSION, SUBTITLE_DEPTH_VERSION, CONFIG_PATH)
 	if error != OK:
 		save_timer = 0.0
 		Log.warn("settings: cannot save: " + error_string(error))
@@ -976,14 +972,14 @@ func _persisted() -> PackedStringArray:
 		"cut_feather", "mask_threshold", "mask_trim", "mask_darken", "edge_fade", "screen_size", "screen_curve", "brightness", "hdr_exposure",
 		"sharpness_level", "gamma", "saturation", "angle_yaw", "angle_pitch", "angle_roll",
 		"match_refresh_rate", "prefer_desktop",
-		"muted", "volume", "decode_mode", "playback_priority", "panorama_source", "photo_supersampling", "shuffle", "auto_detect", "hide_menu_on_play",
-		"end_action", "resume_playback", "seek_previews", "scene_marks", "drag_speed", "menu_translucent", "lock_horizon", "follow_posture", "look_gain", "grip_action", "trigger_action", "chord_action",
-		"show_level", "laser_menu_only", "dim_behind_menu", "menu_follow", "video_follow", "pause_when_removed", "hover_haptics", "show_clock", "face_on_open", "auto_swap_eyes",
-		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth", "subtitle_depth_auto",
+		"muted", "volume", "decode_mode", "playback_priority", "shuffle", "auto_detect", "hide_menu_on_play",
+		"end_action", "resume_playback", "scene_marks", "drag_speed", "menu_translucent", "lock_horizon", "follow_posture", "look_gain", "grip_action", "trigger_action", "chord_action",
+		"laser_menu_only", "dim_behind_menu", "menu_follow", "video_follow", "pause_when_removed", "hover_haptics", "face_on_open",
+		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth",
 		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
-		"auto_crop", "deband", "dither", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_advanced", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
-		"remote_control", "flat_video_pan", "music_visualizer", "audio_stretch_quality", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
+		"auto_crop", "deband", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
+		"remote_control", "flat_video_pan", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])
 

@@ -46,7 +46,7 @@ class Reference extends RefCounted:
 		var scope_blend := 1.0 - exp(-TAU * 1600.0 / rate)
 		var trigger_blend := 1.0 - exp(-TAU * 300.0 / rate)
 		var display_blend := 1.0 - exp(-TAU * 3000.0 / rate)
-		var power_blend := 1.0 - exp(-1.0 / 256.0)
+		var power_blend := 1.0 - exp(-48000.0 / (256.0 * maxf(rate, 1.0)))
 		for frame in frames:
 			audio_power = audio_power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
 			wave_phase += WAVE_RATE / rate

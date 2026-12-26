@@ -60,7 +60,13 @@ func request(path: String) -> MusicMap:
 
 
 func poll() -> MusicMap:
-	retiring = retiring.filter(func(old: Object) -> bool: return old.is_running())
+	if not retiring.is_empty():
+		var keep := 0
+		for i in retiring.size():
+			if retiring[i].is_running():
+				retiring[keep] = retiring[i]
+				keep += 1
+		retiring.resize(keep)
 	if analysis == null or not analysis.is_done():
 		return null
 	var result: Dictionary = analysis.get_result()

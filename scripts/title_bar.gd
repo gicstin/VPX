@@ -45,6 +45,17 @@ var drag_origin := Vector2.ZERO
 var fallback_dragging := false
 var fallback_drag_offset := Vector2i.ZERO
 var cached_title := "VPX"
+var _control_buttons: Array[Button] = []
+var _resize_list: Array[Control] = []
+var _last_bar_w := -1.0
+var _last_bar_h := -1.0
+var _last_bar_filter := -1
+var _last_btn_filter := -1
+var _last_handles_size := Vector2(-1.0, -1.0)
+var _last_handles_scale := -1.0
+var _last_handles_active := false
+var _handles_initialized := false
+var _scale_poll_msec := -1000
 
 
 func _ready() -> void:
@@ -127,8 +138,10 @@ func _ready() -> void:
 	minimize_button = _make_window_button("window_minimize", "Minimize", _on_minimize, false)
 	maximize_button = _make_window_button("window_maximize", "Maximize", _on_maximize, false)
 	close_button = _make_window_button("window_close", "Close", _on_close, true)
+	_control_buttons = [minimize_button, maximize_button, close_button]
 
 	_build_resize_handles()
+	_resize_list.assign(resize_handles.values())
 
 	var win := get_window()
 	window_focused = win.has_focus() if DisplayServer.get_name() != "headless" else true
@@ -204,7 +217,7 @@ func is_enabled() -> bool:
 		return false
 	if main == null or not main.desktop_mode:
 		return false
-	if desktop != null and desktop.mini_player != null and (desktop.mini_player.active or desktop.mini_player.busy):
+	if desktop != null and desktop.is_mini_active():
 		return false
 	if window_session != null and window_session.is_fullscreen():
 		return false
@@ -235,6 +248,28 @@ func _input(event: InputEvent) -> void:
 		var size := get_viewport().get_visible_rect().size
 		pointer_position = mouse.position
 		pointer_inside = Rect2(Vector2.ZERO, size).has_point(mouse.position)
+		if is_enabled():
+			_apply_drag_passthrough(_is_content_dragging())
+
+
+func _is_content_dragging() -> bool:
+	return desktop != null and (desktop.menu_pressed or desktop.video_pressed or desktop.seeking)
+
+
+func _apply_drag_passthrough(dragging: bool) -> void:
+	var bar_filter := Control.MOUSE_FILTER_IGNORE if (not bar.visible or dragging) else Control.MOUSE_FILTER_STOP
+	if bar_filter != _last_bar_filter:
+		_last_bar_filter = bar_filter
+		bar.mouse_filter = bar_filter
+	var btn_filter := Control.MOUSE_FILTER_IGNORE if dragging else Control.MOUSE_FILTER_STOP
+	if btn_filter != _last_btn_filter:
+		_last_btn_filter = btn_filter
+		for button in _control_buttons:
+			button.mouse_filter = btn_filter
+	if dragging and _last_handles_active:
+		_last_handles_active = false
+		for handle in _resize_list:
+			handle.visible = false
 
 
 func is_pointer_over_bar() -> bool:
@@ -268,6 +303,11 @@ func _display_scale() -> float:
 
 
 func _update_scale(force := false) -> void:
+	if not force:
+		var now := Time.get_ticks_msec()
+		if now - _scale_poll_msec < 500:
+			return
+		_scale_poll_msec = now
 	var next_scale := _display_scale()
 	if not force and is_equal_approx(next_scale, dpi_scale):
 		return
@@ -359,7 +399,7 @@ func _process(delta: float) -> void:
 
 	var docked := is_docked()
 	_refresh_bar_style(docked)
-	var content_dragging: bool = desktop != null and (desktop.menu_pressed or desktop.video_pressed or desktop.seeking)
+	var content_dragging := _is_content_dragging()
 	var over_bar := not content_dragging and _over_bar_zone()
 	if (over_bar or drag_pending) and desktop != null:
 		desktop.idle = 0.0
@@ -374,25 +414,38 @@ func _process(delta: float) -> void:
 		if absf(bar_alpha - target_alpha) < 0.01:
 			bar_alpha = target_alpha
 
-	bar.position = Vector2.ZERO
-	bar.size = Vector2(window_size.x, bar_height)
-	bar.modulate.a = bar_alpha
-	bar.visible = bar_alpha > 0.02
-	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE if (not bar.visible or content_dragging) else Control.MOUSE_FILTER_STOP
-	for button in [minimize_button, maximize_button, close_button]:
-		button.mouse_filter = Control.MOUSE_FILTER_IGNORE if content_dragging else Control.MOUSE_FILTER_STOP
+	if window_size.x != _last_bar_w or bar_height != _last_bar_h:
+		_last_bar_w = window_size.x
+		_last_bar_h = bar_height
+		bar.position = Vector2.ZERO
+		bar.size = Vector2(window_size.x, bar_height)
+	if not is_equal_approx(bar.modulate.a, bar_alpha):
+		bar.modulate.a = bar_alpha
+	var bar_vis := bar_alpha > 0.02
+	if bar.visible != bar_vis:
+		bar.visible = bar_vis
+	_apply_drag_passthrough(content_dragging)
 
 	var maximized: bool = window_session != null and window_session.is_maximized()
 	var show_frame := not maximized
-	frame.visible = show_frame
-	_layout_resize_handles(window_size, show_frame and not content_dragging)
+	if frame.visible != show_frame:
+		frame.visible = show_frame
+	var can_resize := DisplayServer.get_name() != "headless" and window_size.x >= 120.0 and window_size.y >= 120.0
+	_layout_resize_handles(window_size, show_frame and can_resize and not content_dragging)
 
 
 func _layout_resize_handles(window_size: Vector2, active: bool) -> void:
-	for handle: Control in resize_handles.values():
-		handle.visible = active
+	if _handles_initialized and active == _last_handles_active and (not active or (window_size == _last_handles_size and is_equal_approx(dpi_scale, _last_handles_scale))):
+		return
+	_handles_initialized = true
+	_last_handles_active = active
+	for handle in _resize_list:
+		if handle.visible != active:
+			handle.visible = active
 	if not active:
 		return
+	_last_handles_size = window_size
+	_last_handles_scale = dpi_scale
 	var w := window_size.x
 	var h := window_size.y
 	var edge := roundf(RESIZE_EDGE * dpi_scale)

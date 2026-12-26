@@ -72,9 +72,11 @@ func update(delta: float, beat_count: int, bass: float, motion: float) -> void:
 	if beat_count != last_beat:
 		var interval := since_beat
 		if beat_count == last_beat + 1 and interval >= MIN_PERIOD and interval <= MAX_PERIOD:
-			var regular := 1.0 - clampf(absf(interval - period) / period * 4.0, 0.0, 1.0)
-			groove = lerpf(groove, regular, 0.3)
-			period = lerpf(period, interval, 0.35 if groove < 0.5 else 0.15)
+			var ratio := interval / period
+			var effective := interval * 0.5 if groove > 0.35 and ratio > 1.75 and ratio < 2.25 else interval
+			var regular := 1.0 - clampf(absf(effective - period) / period * 4.0, 0.0, 1.0)
+			groove = lerpf(groove, regular * (0.75 if effective != interval else 1.0), 0.3)
+			period = lerpf(period, effective, 0.35 if groove < 0.5 else 0.15)
 		last_beat = beat_count
 		since_beat = 0.0
 	if since_beat > MAX_PERIOD * 2.0:
@@ -83,7 +85,7 @@ func update(delta: float, beat_count: int, bass: float, motion: float) -> void:
 	bar_phase = fmod((float(posmod(beat_count, 4)) + beat_phase) / 4.0, 1.0)
 	var tempo := clampf((1.0 / period - 1.0) / 2.0, 0.0, 1.0) * groove
 	arousal = lerpf(arousal, clampf(fast * 0.75 + tempo * 0.35, 0.0, 1.0), 1.0 - exp(-delta * 2.4))
-	var rising := clampf((fast - valley) * 3.0 - bass_slow * 1.5, 0.0, 1.0)
+	var rising := clampf((fast - valley) * 3.0 - bass_slow * 1.5 - maxf(0.0, bass_fast - bass_slow) * 1.5, 0.0, 1.0)
 	tension = lerpf(tension, rising, 1.0 - exp(-delta * (1.2 if rising > tension else 3.0)))
 	quiet_bass_time = quiet_bass_time + delta if bass_fast < 0.08 else 0.0
 	drop_ready = maxf(drop_ready * exp(-delta * 0.4), clampf(tension * 1.5, 0.0, 1.0) if quiet_bass_time > 0.6 else 0.0)
@@ -98,12 +100,12 @@ func update(delta: float, beat_count: int, bass: float, motion: float) -> void:
 
 
 func apply(material: ShaderMaterial) -> void:
-	material.set_shader_parameter("arousal", arousal)
-	material.set_shader_parameter("tension", tension)
-	material.set_shader_parameter("release", release)
-	material.set_shader_parameter("centroid", centroid)
-	material.set_shader_parameter("warmth", warmth)
-	material.set_shader_parameter("groove", groove)
-	material.set_shader_parameter("beat_phase", beat_phase)
-	material.set_shader_parameter("bar_phase", bar_phase)
-	material.set_shader_parameter("breath", breath)
+	material.set_shader_parameter(&"arousal", arousal)
+	material.set_shader_parameter(&"tension", tension)
+	material.set_shader_parameter(&"release", release)
+	material.set_shader_parameter(&"centroid", centroid)
+	material.set_shader_parameter(&"warmth", warmth)
+	material.set_shader_parameter(&"groove", groove)
+	material.set_shader_parameter(&"beat_phase", beat_phase)
+	material.set_shader_parameter(&"bar_phase", bar_phase)
+	material.set_shader_parameter(&"breath", breath)

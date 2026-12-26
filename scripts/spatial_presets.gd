@@ -30,6 +30,7 @@ const BUILTIN := {
 
 static var _user: Dictionary = {}
 static var _user_stamp := -1
+static var _user_checked_msec := -1000
 
 
 static func spec(key: String) -> Dictionary:
@@ -189,11 +190,16 @@ static func _commit(config: ConfigFile) -> Error:
 	if error == OK:
 		error = DirAccess.rename_absolute(ProjectSettings.globalize_path(PATH + ".tmp"), ProjectSettings.globalize_path(PATH))
 	_user_stamp = -1
+	_user_checked_msec = -1000
 	_load_user(true)
 	return error
 
 
 static func _load_user(force := false) -> void:
+	var now := Time.get_ticks_msec()
+	if not force and _user_stamp >= 0 and now - _user_checked_msec < 500:
+		return
+	_user_checked_msec = now
 	var stamp := FileAccess.get_modified_time(PATH) if FileAccess.file_exists(PATH) else 0
 	if not force and stamp == _user_stamp:
 		return

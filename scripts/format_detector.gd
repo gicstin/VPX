@@ -16,12 +16,16 @@ const FILENAME_EXAMPLES := [
 	["clip_FLAT_SBS.mp4", "Flat side-by-side 3D"],
 	["clip_EAC_MONO.mp4", "360° equi-angular cubemap"],
 ]
-const MEDIA_EXTENSIONS := ["mp4", "mkv", "mov", "webm", "avi", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts", "ogv", "wmv", "flv", "jpg", "jpeg", "png", "webp", "exr", "hdr"]
+const MEDIA_EXTENSIONS := {"mp4": true, "mkv": true, "mov": true, "webm": true, "avi": true, "m4v": true, "mpg": true, "mpeg": true, "ts": true, "m2ts": true, "mts": true, "ogv": true, "wmv": true, "flv": true, "jpg": true, "jpeg": true, "png": true, "webp": true, "exr": true, "hdr": true}
+const MEDIA_EXTENSIONS_UPPER := {"MP4": true, "MKV": true, "MOV": true, "WEBM": true, "AVI": true, "M4V": true, "MPG": true, "MPEG": true, "TS": true, "M2TS": true, "MTS": true, "OGV": true, "WMV": true, "FLV": true, "JPG": true, "JPEG": true, "PNG": true, "WEBP": true, "EXR": true, "HDR": true}
+
+const COMPOUND_SUFFIXES := {"": true, "LR": true, "RL": true, "SBS": true, "HSBS": true, "FSBS": true, "TB": true, "BT": true, "OU": true, "HOU": true, "HTB": true, "MONO": true, "3D": true, "3DH": true, "3DV": true}
+const UNTAGGED := {"projection": -1, "stereo": -1, "fov": 0.0, "alpha": false, "swap": false, "half": false, "wants_3d": false, "projection_conflict": false, "stereo_conflict": false}
 
 static var token_regex := RegEx.create_from_string("[\\p{L}\\p{N}]+")
-static var compound_regex := RegEx.create_from_string("^(?:VR)?(180|360)(LR|RL|SBS|HSBS|FSBS|TB|BT|OU|HOU|HTB|MONO|3D|3DH|3DV)?$")
-static var lens_regex := RegEx.create_from_string("^FISHEYE([0-9]{3})$")
 static var phrase_regex := RegEx.create_from_string("(?<![A-Z0-9])(?:SIDE[ _.-]+BY[ _.-]+SIDE|OVER[ _.-]+UNDER|TOP[ _.-]+(?:AND[ _.-]+)?BOTTOM|HALF[ _.-]+SBS|FULL[ _.-]+SBS|HALF[ _.-]+(?:OU|TB)|FULL[ _.-]+(?:OU|TB))(?![A-Z0-9])")
+static var _name_cache := {}
+static var _cache_mutex := Mutex.new()
 
 
 static func _number(value: Variant, fallback := 0.0) -> float:
@@ -61,71 +65,179 @@ static func _unique(values: Array, fallback: Variant) -> Variant:
 	return values[0]
 
 
+static func _ascii_tokens(text: String) -> PackedStringArray:
+	var tokens := PackedStringArray()
+	var n := text.length()
+	var start := -1
+	for i in n:
+		var c := text.unicode_at(i)
+		if c >= 128:
+			return PackedStringArray()
+		var alnum := (c >= 65 and c <= 90) or (c >= 48 and c <= 57)
+		if alnum:
+			if start < 0:
+				start = i
+		elif start >= 0:
+			tokens.append(text.substr(start, i - start))
+			start = -1
+	if start >= 0:
+		tokens.append(text.substr(start, n - start))
+	return tokens
+
+
 static func tags_from_name(path: String) -> Dictionary:
-	var clean := path.replace("\\", "/")
-	if clean.contains("://"):
+	var has_scheme := path.contains("://")
+	var cache_key := path if has_scheme else path.get_file()
+	_cache_mutex.lock()
+	var cached: Variant = _name_cache.get(cache_key)
+	_cache_mutex.unlock()
+	if cached != null:
+		return cached
+	var clean := path.replace("\\", "/") if "\\" in path else path
+	if has_scheme:
 		clean = clean.get_slice("?", 0).get_slice("#", 0)
-	var name := clean.get_file().uri_decode().to_upper()
-	if name.get_extension().to_lower() in MEDIA_EXTENSIONS:
-		name = name.get_basename()
-	for found in phrase_regex.search_all(name):
-		var phrase := found.get_string()
-		var token := "OVERUNDER"
-		if phrase.begins_with("SIDE"):
-			token = "SIDEBYSIDE"
-		elif phrase.ends_with("SBS"):
-			token = "HSBS" if phrase.begins_with("HALF") else "FSBS"
-		elif phrase.begins_with("HALF"):
-			token = "HOU"
-		name = name.replace(phrase, token)
-	var projections: Array = []
-	var spherical: Array = []
-	var stereos: Array = []
-	var orders: Array = []
-	var fovs: Array = []
+	var file_name := clean.get_file()
+	if "%" in file_name:
+		file_name = file_name.uri_decode()
+	var name := file_name.to_upper()
+	var dot := name.rfind(".")
+	if dot > 0 and MEDIA_EXTENSIONS_UPPER.has(name.substr(dot + 1)):
+		name = name.substr(0, dot)
+	if name.contains("SIDE") or name.contains("OVER") or name.contains("TOP") or name.contains("HALF") or name.contains("FULL"):
+		for found in phrase_regex.search_all(name):
+			var phrase := found.get_string()
+			var token := "OVERUNDER"
+			if phrase.begins_with("SIDE"):
+				token = "SIDEBYSIDE"
+			elif phrase.ends_with("SBS"):
+				token = "HSBS" if phrase.begins_with("HALF") else "FSBS"
+			elif phrase.begins_with("HALF"):
+				token = "HOU"
+			name = name.replace(phrase, token)
+	var tokens := _ascii_tokens(name)
+	if tokens.is_empty() and not name.is_empty():
+		var matches := token_regex.search_all(name)
+		tokens.resize(matches.size())
+		for i in matches.size():
+			tokens[i] = matches[i].get_string()
+	var proj_n := 0
+	var proj_val := -1
+	var sph_n := 0
+	var sph_val := -1
+	var st_n := 0
+	var st_val := -1
+	var ord_n := 0
+	var ord_val := false
+	var ord_same := true
+	var fov_n := 0
+	var fov_val := 0.0
+	var fov_same := true
 	var alpha := false
 	var half := false
 	var wants_3d := false
 	var equirect := false
-	for found in token_regex.search_all(name):
-		var token := found.get_string()
-		var compound := compound_regex.search(token)
-		if compound != null:
-			spherical.append(1 if compound.get_string(1) == "360" else 2)
-			if not compound.get_string(2).is_empty():
-				token = compound.get_string(2)
+	for raw_token: String in tokens:
+		var token := raw_token
+		var tlen := token.length()
+		if tlen >= 3:
+			var body := token.substr(2) if token.begins_with("VR") else token
+			if body.begins_with("180") or body.begins_with("360"):
+				var suf := body.substr(3)
+				if COMPOUND_SUFFIXES.has(suf):
+					var sv := 1 if body.begins_with("360") else 2
+					if sph_n == 0:
+						sph_val = sv
+					elif sph_val != sv:
+						sph_val = -1
+					sph_n += 1
+					if not suf.is_empty():
+						token = suf
+						tlen = token.length()
 		if STEREO_TAGS.has(token):
-			stereos.append(STEREO_TAGS[token])
-			if STEREO_TAGS[token] != 0:
-				orders.append(token in ["RL", "BT"])
-			half = half or token in ["HSBS", "HOU", "HTB"]
-		if token == "3D":
+			var st_v: int = STEREO_TAGS[token]
+			if st_n == 0:
+				st_val = st_v
+			elif st_val != st_v:
+				st_val = -1
+			st_n += 1
+			if st_v != 0:
+				var ov := token == "RL" or token == "BT"
+				if ord_n == 0:
+					ord_val = ov
+				elif ord_val != ov:
+					ord_same = false
+				ord_n += 1
+			half = half or token == "HSBS" or token == "HOU" or token == "HTB"
+		elif token == "3D":
 			wants_3d = true
-		if CUBE_TAGS.has(token):
-			projections.append(CUBE_TAGS[token])
-		if token in ["FLAT", "RECTILINEAR"]:
-			projections.append(0)
-		if token in ["EQUIRECT", "EQUIRECTANGULAR"]:
+		elif CUBE_TAGS.has(token):
+			var cv: int = CUBE_TAGS[token]
+			if proj_n == 0:
+				proj_val = cv
+			elif proj_val != cv:
+				proj_val = -1
+			proj_n += 1
+		elif token == "FLAT" or token == "RECTILINEAR":
+			if proj_n == 0:
+				proj_val = 0
+			elif proj_val != 0:
+				proj_val = -1
+			proj_n += 1
+		elif token == "EQUIRECT" or token == "EQUIRECTANGULAR":
 			equirect = true
-		var lens := lens_regex.search(token)
-		if LENS_TAGS.has(token) or lens != null:
-			var fov := float(lens.get_string(1)) if lens != null else float(LENS_TAGS[token])
-			if fov >= 90.0 and fov <= 270.0:
-				projections.append(3)
-				fovs.append(fov)
-		if token == "ALPHA":
+		elif LENS_TAGS.has(token):
+			var fv := float(LENS_TAGS[token])
+			if fv >= 90.0 and fv <= 270.0:
+				if proj_n == 0:
+					proj_val = 3
+				elif proj_val != 3:
+					proj_val = -1
+				proj_n += 1
+				if fov_n == 0:
+					fov_val = fv
+				elif fov_val != fv:
+					fov_same = false
+				fov_n += 1
+		elif tlen == 10 and token.begins_with("FISHEYE"):
+			var c7 := token.unicode_at(7)
+			var c8 := token.unicode_at(8)
+			var c9 := token.unicode_at(9)
+			if c7 >= 48 and c7 <= 57 and c8 >= 48 and c8 <= 57 and c9 >= 48 and c9 <= 57:
+				var fv := float((c7 - 48) * 100 + (c8 - 48) * 10 + (c9 - 48))
+				if fv >= 90.0 and fv <= 270.0:
+					if proj_n == 0:
+						proj_val = 3
+					elif proj_val != 3:
+						proj_val = -1
+					proj_n += 1
+					if fov_n == 0:
+						fov_val = fv
+					elif fov_val != fv:
+						fov_same = false
+					fov_n += 1
+		elif token == "ALPHA":
 			alpha = true
-	var projection := int(_unique(projections, -1)) if not projections.is_empty() else int(_unique(spherical, -1))
-	var projection_conflict := (not projections.is_empty() and projection < 0) or (projections.is_empty() and not spherical.is_empty() and projection < 0)
-	var stereo := int(_unique(stereos, -1))
-	var stereo_conflict := not stereos.is_empty() and stereo < 0
-	if projection < 0 and not projection_conflict and equirect:
-		projection = 1
-	if alpha and projection < 0 and not projection_conflict:
-		projection = 3
-		if stereo < 0 and not stereo_conflict:
-			stereo = 1
-	return {"projection": projection, "stereo": stereo, "fov": float(_unique(fovs, 180.0)) if not fovs.is_empty() else 0.0, "alpha": alpha, "swap": bool(_unique(orders, false)), "half": half, "wants_3d": wants_3d, "projection_conflict": projection_conflict, "stereo_conflict": stereo_conflict}
+	var result: Dictionary
+	if proj_n == 0 and sph_n == 0 and st_n == 0 and fov_n == 0 and not alpha and not half and not wants_3d and not equirect:
+		result = UNTAGGED
+	else:
+		var projection := proj_val if proj_n > 0 else sph_val
+		var projection_conflict := (proj_n > 0 and projection < 0) or (proj_n == 0 and sph_n > 0 and projection < 0)
+		var stereo := st_val
+		var stereo_conflict := st_n > 0 and stereo < 0
+		if projection < 0 and not projection_conflict and equirect:
+			projection = 1
+		if alpha and projection < 0 and not projection_conflict:
+			projection = 3
+			if stereo < 0 and not stereo_conflict:
+				stereo = 1
+		result = {"projection": projection, "stereo": stereo, "fov": (fov_val if fov_same else 180.0) if fov_n > 0 else 0.0, "alpha": alpha, "swap": (ord_val if ord_same else false) if ord_n > 0 else false, "half": half, "wants_3d": wants_3d, "projection_conflict": projection_conflict, "stereo_conflict": stereo_conflict}
+	_cache_mutex.lock()
+	if _name_cache.size() >= 4096:
+		_name_cache.clear()
+	_name_cache[cache_key] = result
+	_cache_mutex.unlock()
+	return result
 
 
 static func format_from_metadata(metadata: Dictionary) -> Dictionary:
@@ -229,6 +341,7 @@ static func guess_stereo(projection: int, aspect: float) -> int:
 static func guess_format(path: String, aspect: float, metadata := {}, title := "") -> Dictionary:
 	var tags := tags_from_name(path)
 	if not title.is_empty():
+		tags = tags.duplicate()
 		var title_tags := tags_from_name(title)
 		for field in ["projection", "stereo"]:
 			if title_tags[field] >= 0:
@@ -241,7 +354,7 @@ static func guess_format(path: String, aspect: float, metadata := {}, title := "
 			tags["half"] = title_tags["half"]
 		tags["alpha"] = tags["alpha"] or title_tags["alpha"]
 		tags["wants_3d"] = tags["wants_3d"] or title_tags["wants_3d"]
-	var result := format_from_metadata(metadata)
+	var result := {"projection": -1, "stereo": -1, "fov": 0.0, "equirect_fov": 0.0, "swap": false, "swap_eyes": false, "unsupported_stereo": false} if metadata.is_empty() else format_from_metadata(metadata)
 	var projection: int = result["projection"]
 	var stereo: int = result["stereo"]
 	var tagged: bool = projection >= 0 or stereo >= 0 or tags["projection"] >= 0 or tags["stereo"] >= 0

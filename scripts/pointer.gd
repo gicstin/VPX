@@ -1,7 +1,5 @@
 extends XRController3D
 
-const VRSeekBar := preload("res://scripts/vr_seek_bar.gd")
-const RadialMenu := preload("res://scripts/vr_radial_menu.gd")
 
 signal menu_toggled
 signal radial_opened
@@ -68,7 +66,7 @@ const LASER_FREE_LENGTH := 3.0
 
 var zooming := false
 var visualizer_zooming := false
-var visualizer: ResonanceField
+var visualizer: Node3D
 var sizing := false
 var stick_armed := true
 var stick_axis := Vector2.ZERO
@@ -103,8 +101,11 @@ var aim_frame := -1
 var click_lock := Quaternion.IDENTITY
 var click_locked := false
 var laser_rest := Quaternion.IDENTITY
-var seek_bar: VRSeekBar
-var radial_menu: RadialMenu
+var seek_bar: FloatPanel
+var _radial_menu: Node3D
+var radial_menu: Node3D:
+	get: return _radial_menu if _radial_menu != null else (get_parent().get_parent().radial_menu if get_parent() != null and get_parent().get_parent() != null and get_parent().get_parent().has_method("_build_radial_menu") else null)
+	set(v): _radial_menu = v
 var extra_panels: Array[FloatPanel] = []
 var hit_panel: Node3D
 var target_viewport: SubViewport
@@ -124,6 +125,7 @@ func _ready() -> void:
 	button_pressed.connect(_on_button_pressed)
 	button_released.connect(_on_button_released)
 	laser_rest = laser.quaternion
+	laser.visible = false
 	target_viewport = viewport
 	_apply_laser_color()
 	Settings.changed.connect(_apply_laser_color)
@@ -187,43 +189,55 @@ func _lock_click() -> void:
 	click_locked = true
 
 
+func _clear_pointer_hover() -> void:
+	if last_uv != Vector2(-1, -1) and active:
+		_push_motion(Vector2(-1, -1))
+	if resize_handle_corner != 0:
+		resize_handle_corner = 0
+		if active and panel != null and panel.has_method("set_handle_hover"):
+			panel.set_handle_hover(0)
+	last_uv = Vector2(-1, -1)
+	hit_panel = null
+	hovered = null
+
+
 func _process(delta: float) -> void:
 	var panel_open: bool = panel != null and panel.is_open()
-	if is_instance_valid(pressed_viewport) and (not active or not get_is_active() or (is_instance_valid(pressed_panel) and (not pressed_panel.visible or (pressed_panel == panel and not panel_open)))):
+	if (is_instance_valid(pressed_viewport) or resizing_panel) and (not active or not get_is_active() or (is_instance_valid(pressed_panel) and (not pressed_panel.visible or (pressed_panel == panel and not panel_open)))):
 		_cancel_click()
 	if not get_is_active():
-		if last_uv != Vector2(-1, -1) and active:
-			_push_motion(Vector2(-1, -1))
-		if active and panel != null and panel.has_method("set_pointer_uv"):
-			panel.set_pointer_uv(Vector2(-1.0, -1.0))
-		if resize_handle_corner != 0:
-			resize_handle_corner = 0
-			if active and panel != null and panel.has_method("set_handle_hover"):
-				panel.set_handle_hover(0)
-		last_uv = Vector2(-1, -1)
-		hit_panel = null
-		hovered = null
+		if grip_held:
+			grip_held = false
+			grab_ended.emit()
+		if trigger_held or ax_clicking:
+			if seek_bar != null and seek_bar.active:
+				seek_bar.close_bar()
+			_cancel_click()
+		if by_radial_active and _radial_menu != null and _radial_menu.active and not _radial_menu.pinned:
+			radial_cancelled.emit()
+		clear_radial_hold()
+		if stick_clicked and stick_click_time >= RECENTER_SHOW_AFTER:
+			recenter_progress.emit(-1.0)
+		stick_clicked = false
+		stick_tap_allowed = false
+		if zooming:
+			_commit_stick_zoom()
+		if sizing:
+			sizing = false
+			Settings.commit()
+		_release_image_stick_hold()
+		_clear_pointer_hover()
 		laser.visible = false
 		return
 	_update_aim()
 	_update_radial_hold(delta)
-	var wheel_open := radial_menu != null and radial_menu.active
+	var wheel_open: bool = _radial_menu != null and _radial_menu.active
 	if wheel_open:
-		if last_uv != Vector2(-1, -1) and active:
-			_push_motion(Vector2(-1, -1))
-		if active and panel != null and panel.has_method("set_pointer_uv"):
-			panel.set_pointer_uv(Vector2(-1.0, -1.0))
-		if resize_handle_corner != 0:
-			resize_handle_corner = 0
-			if active and panel != null and panel.has_method("set_handle_hover"):
-				panel.set_handle_hover(0)
-		last_uv = Vector2(-1, -1)
-		hit_panel = null
-		hovered = null
+		_clear_pointer_hover()
 		var owns := _owns_radial()
 		laser.visible = owns
 		if owns:
-			var wheel_hit := radial_menu.hit_from_ray(global_position, aim_direction())
+			var wheel_hit: Dictionary = _radial_menu.hit_from_ray(global_position, aim_direction())
 			var hit_wheel := bool(wheel_hit.get("ok", false))
 			_scale_laser(float(wheel_hit.distance) if hit_wheel else LASER_FREE_LENGTH)
 		return
@@ -247,8 +261,6 @@ func _process(delta: float) -> void:
 				panel.set_handle_hover(corner)
 			if last_uv != Vector2(-1, -1) and active:
 				_push_motion(Vector2(-1, -1))
-			if active and panel.has_method("set_pointer_uv"):
-				panel.set_pointer_uv(Vector2(-1.0, -1.0))
 			last_uv = Vector2(-1, -1)
 			hit_panel = panel
 			hovered = null
@@ -262,7 +274,7 @@ func _process(delta: float) -> void:
 	var hit := _panel_hit()
 	_retarget(hit)
 	if picking or grip_held:
-		laser.visible = get_is_active() and _laser_allowed()
+		laser.visible = get_is_active() and (picking or _laser_allowed())
 		if screen and get_is_active():
 			var screen_hit: Dictionary = screen.hit_from_ray(global_position, aim_direction())
 			if screen_hit.get("ok", false):
@@ -270,27 +282,25 @@ func _process(delta: float) -> void:
 				return
 		_scale_laser(LASER_FREE_LENGTH)
 		return
-	if trigger_held and seek_bar != null and seek_bar.active and get_is_active():
+	if seek_bar != null and seek_bar.active and (trigger_held or seek_bar.pinned) and get_is_active():
 		var seek_hit: Dictionary = seek_bar.hit_from_ray(global_position, aim_direction())
-		laser.visible = _laser_allowed()
+		laser.visible = active
 		_scale_laser(global_position.distance_to(seek_hit.point) if seek_hit.get("ok", false) else LASER_FREE_LENGTH)
 		return
 	laser.visible = (panel_open or hit_panel != null) and get_is_active() and active
 	if hit.uv == Vector2(-1, -1):
 		if last_uv != hit.uv and active:
 			_push_motion(hit.uv)
-		if active and panel != null and panel.has_method("set_pointer_uv"):
-			panel.set_pointer_uv(Vector2(-1.0, -1.0))
 		last_uv = hit.uv
 		_scale_laser(LASER_FREE_LENGTH)
 		return
 	_scale_laser(global_position.distance_to(hit.point))
 	var effective_uv: Vector2 = _filter_drag_uv(hit.uv)
+	var moved := not effective_uv.is_equal_approx(last_uv)
 	last_uv = effective_uv
 	if active:
-		if panel != null and panel.has_method("set_pointer_uv"):
-			panel.set_pointer_uv(effective_uv if hit_panel == panel else Vector2(-1.0, -1.0))
-		_push_motion(last_uv)
+		if moved:
+			_push_motion(last_uv)
 		_hover_feedback()
 
 
@@ -431,8 +441,10 @@ func _hovered_slider(dest: SubViewport) -> HSlider:
 	return null
 
 
+const MISS_HIT := {"uv": Vector2(-1, -1), "point": Vector3.ZERO, "panel": null, "viewport": null, "distance": INF}
+
 func _miss() -> Dictionary:
-	return {"uv": Vector2(-1, -1), "point": Vector3.ZERO, "panel": null, "viewport": null, "distance": INF}
+	return MISS_HIT
 
 
 func _set_viewport_hover(vp: SubViewport) -> void:
@@ -597,9 +609,9 @@ func _scroll_continuous(stick_y: float, delta: float) -> void:
 
 
 func _owns_radial() -> bool:
-	if radial_menu == null or not radial_menu.active:
+	if _radial_menu == null or not _radial_menu.active:
 		return false
-	var owner: XRController3D = radial_menu.owner_controller
+	var owner: XRController3D = _radial_menu.owner_controller
 	if owner != null and is_instance_valid(owner):
 		return owner == self
 	return active or by_radial_active
@@ -621,7 +633,7 @@ func _update_radial_hold(delta: float) -> void:
 		pulse(PULSE_LIGHT)
 	if by_radial_active and _owns_radial():
 		var stick := get_vector2("primary")
-		if stick.length() >= RadialMenu.DEADZONE:
+		if stick.length() >= 0.28:
 			radial_aimed.emit(stick)
 
 
@@ -644,23 +656,25 @@ func pulse(strength: float) -> void:
 
 
 func _on_button_pressed(name: String) -> void:
-	var wheel_open := radial_menu != null and radial_menu.active
+	var wheel_open: bool = _radial_menu != null and _radial_menu.active
 	var owns := _owns_radial()
-	var owner_holding: bool = wheel_open and radial_menu.owner_controller != null and is_instance_valid(radial_menu.owner_controller) and bool(radial_menu.owner_controller.get("by_radial_active"))
+	var owner_holding: bool = wheel_open and _radial_menu.owner_controller != null and is_instance_valid(_radial_menu.owner_controller) and bool(_radial_menu.owner_controller.get("by_radial_active"))
 	match name:
 		"trigger_click":
+			if resizing_panel:
+				return
 			if wheel_open:
 				if not owns:
 					if owner_holding:
 						return
-					if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
-						radial_menu.owner_controller = self
+					if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+						_radial_menu.owner_controller = self
 						_claim()
 						owns = true
 					else:
 						return
-				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
-					radial_menu.aim_from_ray(global_position, aim_direction())
+				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					_radial_menu.aim_from_ray(global_position, aim_direction())
 				radial_triggered.emit()
 				pulse(PULSE_LIGHT)
 				return
@@ -684,11 +698,13 @@ func _on_button_pressed(name: String) -> void:
 			_push_button(last_uv, true)
 			trigger_held_changed.emit(true)
 		"grip_click":
+			if resizing_panel:
+				return
 			if wheel_open:
 				if not owns:
 					return
-				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
-					radial_menu.aim_from_ray(global_position, aim_direction())
+				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					_radial_menu.aim_from_ray(global_position, aim_direction())
 				radial_gripped.emit()
 				pulse(PULSE_LIGHT)
 				return
@@ -736,9 +752,9 @@ func _on_button_pressed(name: String) -> void:
 			if wheel_open:
 				if not owns:
 					return
-				if radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
-					radial_menu.aim_from_ray(global_position, aim_direction())
-				if radial_menu.can_go_back() and (radial_menu.hub_hovered or radial_menu.selected < 0):
+				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+					_radial_menu.aim_from_ray(global_position, aim_direction())
+				if _radial_menu.can_go_back() and (_radial_menu.hub_hovered or _radial_menu.selected < 0):
 					radial_back_requested.emit()
 				else:
 					radial_triggered.emit()
@@ -807,7 +823,7 @@ func _on_button_released(name: String) -> void:
 			if by_radial_active:
 				by_radial_active = false
 				by_held = false
-				if radial_menu != null and radial_menu.active and radial_menu.pinned:
+				if _radial_menu != null and _radial_menu.active and _radial_menu.pinned:
 					return
 				radial_confirmed.emit()
 			elif by_held:
@@ -828,7 +844,7 @@ func _update_stick(delta: float) -> void:
 
 func _handle_stick(stick: Vector2, delta: float) -> void:
 	var action := _continuous_stick_action()
-	var visualizing := visualizer != null and visualizer.active
+	var visualizing: bool = visualizer != null and bool(visualizer.active)
 	if zooming and (action != Settings.StickAction.PICTURE_ZOOM or visualizing != visualizer_zooming):
 		_commit_stick_zoom()
 	if sizing and action != Settings.StickAction.SCREEN_SIZE:
@@ -853,20 +869,29 @@ func _handle_stick(stick: Vector2, delta: float) -> void:
 		sizing = false
 		Settings.commit()
 	if _stick_scrolls(stick):
+		_release_image_stick_hold()
 		_scroll_continuous(stick.y, delta)
 		stick_armed = true
 		return
 	if stick.length() < STICK_THRESHOLD:
+		_release_image_stick_hold()
 		stick_armed = true
 		hold_time = 0.0
 		return
 	var axis := Vector2(signf(stick.x), 0.0) if absf(stick.x) > absf(stick.y) else Vector2(0.0, signf(stick.y))
 	if stick_armed or axis != stick_axis:
+		_release_image_stick_hold()
 		stick_armed = false
 		stick_axis = axis
 		hold_time = 0.0
 		repeat_time = 0.0
+		var m := _main_node()
+		if axis.x != 0.0 and m != null and m.get("panorama_stepper") != null and not (grip_held and trigger_held):
+			m.panorama_stepper.note_external_step(m, int(axis.x), false)
 		_flick(axis, 1.0, false)
+		return
+	var main_node := _main_node()
+	if main_node != null and main_node.get("panorama_stepper") != null and main_node.panorama_stepper.handle_vr_stick_hold(self, main_node, axis, delta):
 		return
 	hold_time += delta
 	if hold_time < REPEAT_DELAY:
@@ -876,6 +901,16 @@ func _handle_stick(stick: Vector2, delta: float) -> void:
 		return
 	repeat_time = 0.0
 	_flick(axis, _hold_scale(), true)
+
+
+func _main_node() -> Node:
+	return get_parent().get_parent() if get_parent() != null else null
+
+
+func _release_image_stick_hold() -> void:
+	var m := _main_node()
+	if m != null and m.get("panorama_stepper") != null:
+		m.panorama_stepper.release_vr_stick_hold(m)
 
 
 func _commit_stick_zoom() -> void:

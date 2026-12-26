@@ -6,9 +6,9 @@ const FADE_IN_RATE := 25.0
 const FADE_OUT_RATE := 12.0
 const FADE_SNAP := 0.004
 const SLIDE := 0.02
-const SUPERSAMPLE := 2.0
+const SUPERSAMPLE := 1.5
 const START_SCALE := 0.96
-const PILL_SURFACE := Color(0.1216, 0.1451, 0.1882, 0.90)
+const PILL_SURFACE := Color(0.13, 0.13, 0.13, 0.90)
 const RIM_BORDER := Color(1.0, 1.0, 1.0, 0.08)
 
 static var frame := Basis.IDENTITY
@@ -26,6 +26,8 @@ var quad: MeshInstance3D
 var material: ShaderMaterial
 var opacity := 0.0
 var target_opacity := 0.0
+var always_update := false
+var accepts_input := true
 
 
 func _ready() -> void:
@@ -33,6 +35,7 @@ func _ready() -> void:
 	_size_viewport()
 	viewport.size_2d_override_stretch = true
 	viewport.disable_3d = true
+	viewport.gui_disable_input = not accepts_input
 	viewport.transparent_bg = true
 	viewport.msaa_2d = SubViewport.MSAA_4X
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
@@ -42,6 +45,7 @@ func _ready() -> void:
 	content.set_anchors_preset(Control.PRESET_FULL_RECT)
 	viewport.add_child(content)
 	quad = MeshInstance3D.new()
+	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mesh := QuadMesh.new()
 	mesh.size = panel_size
 	quad.mesh = mesh
@@ -63,25 +67,32 @@ func resize(size: Vector2) -> void:
 
 
 func _size_viewport() -> void:
-	viewport.size_2d_override = Vector2i(panel_size * texture_density)
-	viewport.size = Vector2i(panel_size * texture_density * SUPERSAMPLE)
+	viewport.size_2d_override = Vector2i((panel_size * texture_density).round())
+	viewport.size = Vector2i((panel_size * texture_density * SUPERSAMPLE).round())
 
 
 func _build() -> Control:
 	return Control.new()
 
 
-func present(camera: Camera3D) -> void:
+func mark_dirty() -> void:
+	if viewport != null and visible and not always_update:
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func present(camera: Camera3D, continuous := false) -> void:
 	if opacity <= 0.0:
 		place(camera)
 		_apply_opacity()
 	target_opacity = 1.0
 	visible = true
-	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if (always_update or continuous) else SubViewport.UPDATE_ONCE
 
 
 func dismiss() -> void:
 	target_opacity = 0.0
+	if viewport != null:
+		viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 
 
 func _process(delta: float) -> void:

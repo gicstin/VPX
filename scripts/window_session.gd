@@ -7,6 +7,8 @@ var state := {}
 var elapsed := 0.0
 var active := false
 var last_mode := DisplayServer.WINDOW_MODE_WINDOWED
+var _mode_cache := DisplayServer.WINDOW_MODE_WINDOWED
+var _mode_cache_msec := -1000
 var borderless_maximized := false
 var mini_active := false
 var mini_transition := false
@@ -43,24 +45,40 @@ func uses_usable_maximize() -> bool:
 	return OS.get_name() == "Windows" and DisplayServer.get_name() != "headless" and get_window().borderless
 
 
+func _window_mode() -> int:
+	if DisplayServer.get_name() == "headless":
+		return DisplayServer.WINDOW_MODE_WINDOWED
+	var now := Time.get_ticks_msec()
+	if now - _mode_cache_msec >= 100:
+		_mode_cache = DisplayServer.window_get_mode()
+		_mode_cache_msec = now
+	return _mode_cache
+
+
+func invalidate_mode_cache() -> void:
+	_mode_cache_msec = -1000
+
+
 func is_fullscreen() -> bool:
 	if DisplayServer.get_name() == "headless":
 		return false
-	return DisplayServer.window_get_mode() in [DisplayServer.WINDOW_MODE_FULLSCREEN, DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN]
+	var mode := _window_mode()
+	return mode == DisplayServer.WINDOW_MODE_FULLSCREEN or mode == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
 
 
 func is_maximized() -> bool:
 	if DisplayServer.get_name() == "headless":
 		return borderless_maximized
+	var mode := _window_mode()
 	if uses_usable_maximize():
-		return borderless_maximized and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_WINDOWED
-	return DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MAXIMIZED
+		return borderless_maximized and mode == DisplayServer.WINDOW_MODE_WINDOWED
+	return mode == DisplayServer.WINDOW_MODE_MAXIMIZED
 
 
 func logical_mode() -> int:
 	if DisplayServer.get_name() == "headless":
 		return DisplayServer.WINDOW_MODE_MAXIMIZED if borderless_maximized else DisplayServer.WINDOW_MODE_WINDOWED
-	var mode := DisplayServer.window_get_mode()
+	var mode := _window_mode()
 	if uses_usable_maximize() and borderless_maximized and mode == DisplayServer.WINDOW_MODE_WINDOWED:
 		return DisplayServer.WINDOW_MODE_MAXIMIZED
 	return mode
@@ -82,7 +100,7 @@ func _ready() -> void:
 		bounds = saved_bounds
 	var saved_screen: Variant = state.get("screen")
 	var screen := select_screen(saved_screen if saved_screen is Rect2i else Rect2i(), bounds, screens, DisplayServer.window_get_current_screen())
-	var mode := restored_mode(state.get("mode"))
+	var mode := restored_mode(state.get("mode")) if state.has("mode") else DisplayServer.window_get_mode()
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 	DisplayServer.window_set_current_screen(screen)
 	var decorations := (DisplayServer.window_get_size_with_decorations() - DisplayServer.window_get_size()).max(Vector2i.ZERO)
@@ -217,6 +235,7 @@ func set_maximized(maximized: bool) -> void:
 		return
 	capture()
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MAXIMIZED if maximized else DisplayServer.WINDOW_MODE_WINDOWED)
+	invalidate_mode_cache()
 	capture(false)
 
 
@@ -251,12 +270,15 @@ func toggle_fullscreen() -> void:
 	var fullscreen := is_fullscreen()
 	borderless_maximized = false
 	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if fullscreen else DisplayServer.WINDOW_MODE_FULLSCREEN)
+	invalidate_mode_cache()
 	capture(false)
 	if fullscreen and active:
 		var bounds: Rect2i = state["bounds"]
 		for frame in 3:
+			if not is_inside_tree():
+				return
 			await get_tree().process_frame
-			if DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_WINDOWED:
+			if not is_inside_tree() or mini_active or mini_transition or DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_WINDOWED:
 				return
 			DisplayServer.window_set_size(bounds.size)
 			DisplayServer.window_set_position(bounds.position)
@@ -293,8 +315,17 @@ func enter_mini(ui_scale := 1.0, logical_size := Vector2(480, 344)) -> bool:
 	state["mini_active"] = true
 	_save_state(true)
 	get_window().mode = Window.MODE_WINDOWED
+	if not is_inside_tree():
+		mini_transition = false
+		return false
 	await get_tree().process_frame
+	if not is_inside_tree():
+		mini_transition = false
+		return false
 	await get_tree().process_frame
+	if not is_inside_tree():
+		mini_transition = false
+		return false
 	get_window().borderless = true
 	get_window().always_on_top = bool(state.get("mini_pinned", true))
 	var screen := mini_target_screen()
@@ -329,15 +360,26 @@ func leave_mini() -> void:
 	get_window().transparent = mini_restore["transparent"]
 	get_window().transparent_bg = mini_restore["transparent_bg"]
 	get_window().borderless = mini_restore["borderless"]
-	var screen := clampi(int(mini_restore["screen"]), 0, DisplayServer.get_screen_count() - 1)
+	var screen_count := DisplayServer.get_screen_count()
+	if screen_count <= 0:
+		mini_active = false
+		mini_transition = false
+		return
+	var screen := clampi(int(mini_restore["screen"]), 0, screen_count - 1)
 	DisplayServer.window_set_current_screen(screen)
 	var usable := DisplayServer.screen_get_usable_rect(screen)
 	get_window().min_size = Vector2i(mini_restore["minimum"]).min(usable.size)
 	var bounds := fit_bounds(mini_restore["bounds"], usable)
 	get_window().size = bounds.size
 	get_window().position = bounds.position
-	await get_tree().process_frame
-	await get_tree().process_frame
+	if is_inside_tree():
+		await get_tree().process_frame
+	if is_inside_tree():
+		await get_tree().process_frame
+	if not is_inside_tree():
+		mini_active = false
+		mini_transition = false
+		return
 	get_window().max_size = mini_restore["maximum"]
 	var target_mode := restored_mode(mini_restore["mode"])
 	if target_mode == DisplayServer.WINDOW_MODE_MAXIMIZED and uses_usable_maximize():

@@ -12,6 +12,11 @@ const MAX_MOVES := 1024
 
 var player: VPXPlayer
 var ui: Control
+static var _suffix_regex: RegEx
+static var _reserved_regex: RegEx
+static var _net_mounts: PackedStringArray
+static var _net_mounts_msec := -60000
+
 var busy := false
 var recovery_error := ""
 var panorama_sets := {}
@@ -23,8 +28,9 @@ func _ready() -> void:
 
 static func suggested_name(path: String) -> String:
 	var base := path.get_file().get_basename()
-	var suffix := RegEx.create_from_string("(?i)(?:[_ .-](?:FLAT|180|360|EAC|CUBEMAP|FISHEYE[0-9]{0,3}))?[_ .-](?:MONO|2D|SBS|LR|RL|OU|TB|BT)(?:[_ .-]ALPHA)?$")
-	base = suffix.sub(base, "").trim_suffix("_").strip_edges()
+	if _suffix_regex == null:
+		_suffix_regex = RegEx.create_from_string("(?i)(?:[_ .-](?:FLAT|180|360|EAC|CUBEMAP|FISHEYE[0-9]{0,3}))?[_ .-](?:MONO|2D|SBS|LR|RL|OU|TB|BT)(?:[_ .-]ALPHA)?$")
+	base = _suffix_regex.sub(base, "").trim_suffix("_").strip_edges()
 	var projection: String = ["FLAT", "360", "180", "FISHEYE%d" % int(round(Settings.fisheye_fov)), "EAC", "CUBEMAP"][Settings.projection]
 	var stereo := "MONO"
 	if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE:
@@ -70,12 +76,18 @@ func unsupported_reason(path: String) -> String:
 	if path.begins_with("//") or path.begins_with("/run/user/") or path.begins_with("/run/media/"):
 		return "Rename is available for local files only"
 	if OS.get_name() == "Linux":
-		for line: String in FileAccess.get_file_as_string("/proc/mounts").split("\n"):
-			var parts := line.split(" ")
-			if parts.size() > 2 and parts[2] in ["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "davfs", "fuse.gvfsd-fuse"]:
-				var mount: String = parts[1].replace("\\040", " ")
-				if path.begins_with(mount.trim_suffix("/") + "/"):
-					return "Rename is available for local files only"
+		var now_ms := Time.get_ticks_msec()
+		if now_ms - _net_mounts_msec > 30000:
+			_net_mounts_msec = now_ms
+			var mounts := PackedStringArray()
+			for line: String in FileAccess.get_file_as_string("/proc/mounts").split("\n"):
+				var parts := line.split(" ")
+				if parts.size() > 2 and parts[2] in ["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "davfs", "fuse.gvfsd-fuse"]:
+					mounts.append(parts[1].replace("\\040", " ").trim_suffix("/") + "/")
+			_net_mounts = mounts
+		for mount in _net_mounts:
+			if path.begins_with(mount):
+				return "Rename is available for local files only"
 	if path.get_extension().to_lower() in ["iso", "zip", "rar", "7z"]:
 		return "Disc and archive names cannot be tagged here"
 	if player.is_loading():
@@ -91,8 +103,9 @@ static func validate(path: String, name: String) -> Dictionary:
 	for i in name.length():
 		if name.unicode_at(i) < 32 or '<>:"/\\|?*'.contains(name[i]):
 			return {"ok": false, "error": "Filename contains an unsupported character"}
-	var reserved := RegEx.create_from_string("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|$)")
-	if reserved.search(name) != null or name.get_extension().to_lower() != path.get_extension().to_lower():
+	if _reserved_regex == null:
+		_reserved_regex = RegEx.create_from_string("(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\.|$)")
+	if _reserved_regex.search(name) != null or name.get_extension().to_lower() != path.get_extension().to_lower():
 		return {"ok": false, "error": "Keep the media extension and use a portable filename"}
 	var tags := Detector.tags_from_name(name)
 	if tags["projection"] != Settings.projection or tags["stereo"] != Settings.stereo or tags["swap"] != (Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO) or (Settings.projection == Settings.ProjectionMode.FISHEYE and not is_equal_approx(tags["fov"], Settings.fisheye_fov)):

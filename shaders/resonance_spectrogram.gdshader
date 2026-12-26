@@ -14,50 +14,74 @@ uniform float sensitivity = 1.75;
 uniform float dim = 1.0;
 
 varying vec2 chart_uv;
-varying float chart_channel;
+varying flat float chart_channel;
+varying flat vec3 v_channel_tint;
+varying flat vec3 v_dark;
+varying flat vec3 v_middle;
+varying flat vec4 v_params;
+varying flat vec2 v_grid_scales;
 
-float history_at(float band, float delay, float channel) {
-	float index = float(spectral_history_head) + min(0.0, spectral_history_fraction - delay * 45.0);
-	float row = mod(floor(index), 192.0);
-	float next_row = mod(row + 1.0, 192.0);
-	float x = clamp(band, 0.5 / 48.0, 47.5 / 48.0);
-	float source = spectral_channel_count == 1 ? 0.0 : channel;
-	float a = textureLod(spectral_history_texture, vec2(x, (source * 192.0 + row + 0.5) / 384.0), 0.0).r;
-	float b = textureLod(spectral_history_texture, vec2(x, (source * 192.0 + next_row + 0.5) / 384.0), 0.0).r;
-	float valid = 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.025, delay);
-	return mix(a, b, fract(index)) * valid * step(0.0, float(spectral_history_head));
+float sample_history_row(float x, float base_y, float row, float f) {
+	if (row < 191.0) {
+		return textureLod(spectral_history_texture, vec2(x, (base_y + row + f + 0.5) * (1.0 / 384.0)), 0.0).r;
+	}
+	float a = textureLod(spectral_history_texture, vec2(x, (base_y + 191.5) * (1.0 / 384.0)), 0.0).r;
+	float b = textureLod(spectral_history_texture, vec2(x, (base_y + 0.5) * (1.0 / 384.0)), 0.0).r;
+	return mix(a, b, f);
 }
+
+const float BAND_S1_LO = 0.2167794;
+const float BAND_S1_HI = 0.8732070;
+const float BAND_S2_SCALE = 0.3600049;
 
 float band_at(float u) {
 	if (spectrogram_style == 1) {
-		return mix(log(120.0 / 30.0) / log(600.0), log(8000.0 / 30.0) / log(600.0), u);
+		return mix(BAND_S1_LO, BAND_S1_HI, u);
 	}
 	if (spectrogram_style == 2) {
-		return u * log(300.0 / 30.0) / log(600.0);
+		return u * BAND_S2_SCALE;
 	}
 	return u;
 }
 
-vec2 measurement(vec2 uv, float channel) {
-	float band = band_at(uv.x);
-	float delay = uv.y * 3.8;
-	float value = history_at(band, delay, channel);
+vec2 measurement_at(float band, float delay, float channel, float valid_sec) {
+	if (spectral_history_head < 0) {
+		return vec2(0.0);
+	}
+	float valid = 1.0 - smoothstep(valid_sec, valid_sec + 0.025, delay);
+	if (valid <= 0.0) {
+		return vec2(0.0);
+	}
+	float index = float(spectral_history_head) + min(0.0, spectral_history_fraction - delay * 45.0);
+	float row = mod(floor(index), 192.0);
+	float f = fract(index);
+	float x = clamp(band, 0.5 / 48.0, 47.5 / 48.0);
+	if (spectrogram_style == 4) {
+		float left = sample_history_row(x, 0.0, row, f) * valid;
+		float right = sample_history_row(x, spectral_channel_count == 1 ? 0.0 : 192.0, row, f) * valid;
+		float peak = max(left, right);
+		float audible = smoothstep(0.0, 0.08, peak);
+		return vec2(clamp((right - left) * 2.5, -1.0, 1.0) * audible, peak);
+	}
+	float base_y = (spectral_channel_count == 1 ? 0.0 : channel) * 192.0;
+	float value = sample_history_row(x, base_y, row, f) * valid;
 	if (spectrogram_style == 3) {
-		float before = history_at(band, delay + 3.0 / 45.0, channel);
-		float valid = step(delay + 3.0 / 45.0, spectral_history_valid * 3.8);
-		value = clamp((value - before) * 60.0 / 18.0, 0.0, 1.0) * valid;
+		float d_prev = delay + (3.0 / 45.0);
+		float valid_prev = 1.0 - smoothstep(valid_sec, valid_sec + 0.025, d_prev);
+		float idx_prev = float(spectral_history_head) + min(0.0, spectral_history_fraction - d_prev * 45.0);
+		float before = sample_history_row(x, base_y, mod(floor(idx_prev), 192.0), fract(idx_prev)) * valid_prev;
+		float valid_s = step(d_prev, valid_sec);
+		value = clamp((value - before) * (60.0 / 18.0), 0.0, 1.0) * valid_s;
 		return vec2(value);
 	}
-	if (spectrogram_style == 4) {
-		float left = history_at(band, delay, 0.0);
-		float right = history_at(band, delay, 1.0);
-		float audible = smoothstep(0.0, 0.08, max(left, right));
-		return vec2(clamp((right - left) * 60.0 / 24.0, -1.0, 1.0) * audible, max(left, right));
-	}
 	if (spectrogram_style == 5) {
-		value = clamp(value * 60.0 / 36.0, 0.0, 1.0);
+		value = clamp(value * (60.0 / 36.0), 0.0, 1.0);
 	}
 	return vec2(value);
+}
+
+vec2 measurement(vec2 uv, float channel) {
+	return measurement_at(band_at(uv.x), uv.y * 3.8, channel, spectral_history_valid * 3.8);
 }
 
 vec3 chart_point(vec2 uv, float channel, float sector, float value) {
@@ -85,8 +109,17 @@ vec3 chart_point(vec2 uv, float channel, float sector, float value) {
 		radius = 4.5 + uv.y * 19.0;
 		point = vec3(sin(angle) * radius, -side * 1.8 + value * 1.2, -cos(angle) * radius);
 	}
-	float turn = sector * PI * 0.5;
-	return vec3(point.x * cos(turn) - point.z * sin(turn), point.y, point.x * sin(turn) + point.z * cos(turn));
+	int s = int(sector + 0.5) & 3;
+	if (s == 1) {
+		return vec3(-point.z, point.y, point.x);
+	}
+	if (s == 2) {
+		return vec3(-point.x, point.y, -point.z);
+	}
+	if (s == 3) {
+		return vec3(point.z, point.y, -point.x);
+	}
+	return point;
 }
 
 void vertex() {
@@ -96,61 +129,59 @@ void vertex() {
 	float channel = spectrogram_style == 4 ? 0.0 : mod(group, 2.0);
 	float sector = spectrogram_style == 4 ? group : floor(group * 0.5);
 	vec2 uv = shape == 0 ? VERTEX.xy : vec2(mod(float(INSTANCE_ID), traces) / max(1.0, traces - 1.0), VERTEX.x);
-	float value = measurement(uv, channel).x;
+	float valid_sec = spectral_history_valid * 3.8;
+	float value = spectrogram_style == 0 ? 0.0 : measurement_at(band_at(uv.x), uv.y * 3.8, channel, valid_sec).x;
 	vec3 point = chart_point(uv, channel, sector, value);
 	if (shape == 2) {
 		vec2 next_uv = vec2(min(1.0, uv.x + 0.002), uv.y);
 		vec2 prev_uv = vec2(max(0.0, uv.x - 0.002), uv.y);
-		vec3 across = chart_point(next_uv, channel, sector, measurement(next_uv, channel).x) - chart_point(prev_uv, channel, sector, measurement(prev_uv, channel).x);
+		float v_next = spectrogram_style == 0 ? 0.0 : measurement_at(band_at(next_uv.x), uv.y * 3.8, channel, valid_sec).x;
+		float v_prev = spectrogram_style == 0 ? 0.0 : measurement_at(band_at(prev_uv.x), uv.y * 3.8, channel, valid_sec).x;
+		vec3 across = chart_point(next_uv, channel, sector, v_next) - chart_point(prev_uv, channel, sector, v_prev);
 		point += normalize(across) * VERTEX.y * 0.012;
 	}
 	VERTEX = point;
 	chart_uv = uv;
 	chart_channel = channel;
+	v_channel_tint = mix(vec3(0.035, 0.7, 1.0), vec3(1.0, 0.08, 0.4), channel);
+	v_dark = mix(vec3(0.005, 0.025, 0.10), vec3(0.06, 0.005, 0.08), channel);
+	v_middle = mix(vec3(0.025, 0.7, 0.95), vec3(0.95, 0.09, 0.42), channel);
+	float drive = clamp(sensitivity * (1.0 / 1.75), 0.28, 2.3);
+	v_params = vec4(valid_sec, 0.35 + drive * 0.55, 0.5 * drive, intensity * dim);
+	float freq_scale = spectrogram_style == 1 ? (BAND_S1_HI - BAND_S1_LO) * 9.2288187 : (spectrogram_style == 2 ? BAND_S2_SCALE * 9.2288187 : 9.2288187);
+	float contour_scale = spectrogram_style == 4 ? 4.0 : (spectrogram_style == 5 ? 3.6 : 6.0);
+	v_grid_scales = vec2(freq_scale, contour_scale);
 }
 
-float grid_line(float coordinate, float spacing) {
-	float x = coordinate / spacing;
+float grid_line_aa(float x, float aa) {
 	float distance = abs(fract(x + 0.5) - 0.5);
-	float aa = max(fwidth(x), 0.001);
 	return 1.0 - smoothstep(aa * 0.35, aa * 1.1, distance);
 }
 
-vec3 heat_colour(float level, float channel) {
-	vec3 dark = mix(vec3(0.005, 0.025, 0.10), vec3(0.06, 0.005, 0.08), channel);
-	vec3 middle = mix(vec3(0.025, 0.7, 0.95), vec3(0.95, 0.09, 0.42), channel);
-	vec3 colour = mix(dark, middle, smoothstep(0.0, 0.65, level));
-	return mix(colour, vec3(1.0, 0.83, 0.28), smoothstep(0.65, 1.0, level));
-}
-
 void fragment() {
-	vec2 data = measurement(chart_uv, chart_channel);
+	vec2 data = measurement_at(band_at(chart_uv.x), chart_uv.y * 3.8, chart_channel, v_params.x);
 	float level = data.y;
-	float range_db = spectrogram_style == 5 ? 36.0 : (spectrogram_style == 3 ? 18.0 : 60.0);
-	float frequency_grid = grid_line(band_at(chart_uv.x) * log(600.0) / log(2.0), 1.0);
-	float time_grid = grid_line(chart_uv.y * 3.8, 0.5);
-	float contour = grid_line(data.x * range_db, spectrogram_style == 3 ? 3.0 : 10.0) * step(0.03, level);
-	float current = 1.0 - smoothstep(0.0, 0.012, chart_uv.y);
-	float border = max(grid_line(chart_uv.x, 1.0), grid_line(chart_uv.y, 1.0));
-	vec3 channel_tint = mix(vec3(0.035, 0.7, 1.0), vec3(1.0, 0.08, 0.4), chart_channel);
-	vec3 colour = heat_colour(level, chart_channel);
+	vec3 channel_tint = v_channel_tint;
+	vec3 colour = mix(mix(v_dark, v_middle, smoothstep(0.0, 0.65, level)), vec3(1.0, 0.83, 0.28), smoothstep(0.65, 1.0, level));
 	if (spectrogram_style == 4) {
 		channel_tint = data.x < 0.0 ? vec3(0.02, 0.7, 1.0) : vec3(1.0, 0.08, 0.4);
 		colour = mix(vec3(0.15, 0.4, 0.33), channel_tint, smoothstep(0.0, 0.35, abs(data.x)));
-		contour = grid_line(data.x * 24.0, 6.0) * step(0.03, level);
 	}
 	float valid = 1.0 - smoothstep(spectral_history_valid, spectral_history_valid + 0.008, chart_uv.y);
-	float drive = clamp(sensitivity / 1.75, 0.28, 2.3);
 	vec3 light;
 	if (shape == 0) {
-		float heat = pow(level, 1.5) * (0.35 + drive * 0.55);
-		light = colour * (heat + contour * level * 0.22) * valid;
+		vec2 aa_uv = fwidth(chart_uv);
+		float frequency_grid = grid_line_aa(band_at(chart_uv.x) * 9.2288187, max(aa_uv.x * v_grid_scales.x, 0.001));
+		float time_grid = grid_line_aa(chart_uv.y * 7.6, max(aa_uv.y * 7.6, 0.001));
+		float cx = data.x * v_grid_scales.y;
+		float contour = grid_line_aa(cx, max(fwidth(cx), 0.001)) * step(0.03, level);
+		float current = 1.0 - smoothstep(0.0, 0.012, chart_uv.y);
+		float border = max(grid_line_aa(chart_uv.x, max(aa_uv.x, 0.001)), grid_line_aa(chart_uv.y, max(aa_uv.y, 0.001)));
+		float heat = level * sqrt(max(0.0, level)) * v_params.y;
+		light = colour * ((heat + contour * level * 0.22) * valid);
 		light += channel_tint * (max(frequency_grid, time_grid) * 0.012 + border * 0.045 + current * 0.1);
 	} else {
-		light = colour * (0.012 + level * level * 0.5 * drive) * valid;
+		light = colour * ((0.012 + level * level * v_params.z) * valid);
 	}
-	light *= intensity * dim;
-	ALBEDO = light;
-	EMISSION = light * 0.35;
-	ALPHA = 1.0;
+	ALBEDO = light * v_params.w;
 }

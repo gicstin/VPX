@@ -3,6 +3,7 @@ extends RefCounted
 
 const CURVES := ["loudness", "bass", "percussive", "harmonic", "brightness", "onset", "intensity"]
 const FAR := 1.0e6
+static var _empty_curve := PackedFloat32Array()
 
 var data := {}
 var rate := 0.0
@@ -45,7 +46,7 @@ func covers(time: float) -> bool:
 
 
 func sample(key: String, time: float) -> float:
-	var curve: PackedFloat32Array = curves.get(key, PackedFloat32Array())
+	var curve: PackedFloat32Array = curves.get(key, _empty_curve)
 	if curve.is_empty():
 		return 0.0
 	var position := clampf(time * rate, 0.0, curve.size() - 1.0)
@@ -55,7 +56,7 @@ func sample(key: String, time: float) -> float:
 
 
 func peak(key: String, from: float, to: float) -> float:
-	var curve: PackedFloat32Array = curves.get(key, PackedFloat32Array())
+	var curve: PackedFloat32Array = curves.get(key, _empty_curve)
 	if curve.is_empty():
 		return 0.0
 	var top := 0.0
@@ -76,7 +77,7 @@ func beat_period(time: float) -> float:
 	if not has_beats():
 		return 0.5
 	var index := clampi(beat_index(time), 0, beats.size() - 2)
-	return beats[index + 1] - beats[index]
+	return maxf(beats[index + 1] - beats[index], 0.001)
 
 
 func beat_phase(time: float) -> float:
@@ -84,12 +85,12 @@ func beat_phase(time: float) -> float:
 		return 0.0
 	var index := beat_index(time)
 	if index < 0:
-		var period := beats[1] - beats[0]
+		var period := maxf(beats[1] - beats[0], 0.001)
 		return fposmod((time - beats[0]) / period, 1.0)
 	if index >= beats.size() - 1:
-		var period := beats[beats.size() - 1] - beats[beats.size() - 2]
+		var period := maxf(beats[beats.size() - 1] - beats[beats.size() - 2], 0.001)
 		return fposmod((time - beats[beats.size() - 1]) / period, 1.0)
-	return clampf((time - beats[index]) / (beats[index + 1] - beats[index]), 0.0, 0.999999)
+	return clampf((time - beats[index]) / maxf(beats[index + 1] - beats[index], 0.001), 0.0, 0.999999)
 
 
 func beats_until(time: float) -> int:

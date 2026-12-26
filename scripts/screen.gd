@@ -1,30 +1,16 @@
 extends MeshInstance3D
 
+const SCREEN_ALPHA_SHADER := preload("res://shaders/screen.gdshader")
+const SCREEN_OPAQUE_SHADER := preload("res://shaders/screen_opaque.gdshader")
+const ScreenMeshes := preload("res://scripts/screen_meshes.gd")
+const ScreenFrameBinder := preload("res://scripts/screen_frame_binder.gd")
 const SPHERE_RADIUS := 50.0
-const SPHERE_SEGMENTS := 96
-const SPHERE_RINGS := 48
+const SPHERE_SEGMENTS := 32
+const SPHERE_RINGS := 16
 const CURVE_SEGMENTS := 96
-const PLANE_COUNT := 4
-const PLANE_PARAMS := [&"plane_y", &"plane_c", &"plane_c2", &"plane_a"]
 const PICTURE_TILE_PARAMS := [&"tile_y", &"tile_cb", &"tile_cr"]
 const PICTURE_CUBE_PARAMS := [&"cube_y", &"cube_cb", &"cube_cr"]
-const SPC_BT709 := 1
-const SPC_BT470BG := 5
-const SPC_SMPTE170M := 6
-const SPC_SMPTE240M := 7
-const SPC_BT2020_NCL := 9
-const SPC_BT2020_CL := 10
-const RANGE_JPEG := 2
-const TRC_PQ := 16
-const TRC_HLG := 18
-const PRI_BT2020 := 9
 const TRANSFER_SCENE_LINEAR := 3
-const CHROMA_LEFT := 1
-const CHROMA_CENTER := 2
-const CHROMA_TOPLEFT := 3
-const CHROMA_TOP := 4
-const CHROMA_BOTTOMLEFT := 5
-const CHROMA_BOTTOM := 6
 const EAC_FACES := [
 	[Vector3.RIGHT, Vector3.BACK, Vector3.DOWN, Vector2(2, 0)],
 	[Vector3.LEFT, Vector3.FORWARD, Vector3.DOWN, Vector2(0, 0)],
@@ -44,9 +30,8 @@ const CUBE_FACES := [
 
 const AUTO_SWAP_PROJECTIONS := [Settings.ProjectionMode.EQUIRECT_180, Settings.ProjectionMode.FISHEYE]
 const AUTO_SWAP_HYSTERESIS := 0.26
-const ZOOM_HOLD_DEGREES := 8.0
-const ZOOM_RAMP_DEGREES := 6.0
-const ZOOM_FOLLOW_RATE := 3.0
+
+signal alpha_need_changed
 
 @export var player: VPXPlayer
 
@@ -56,11 +41,19 @@ var zoom_forward := Vector3.FORWARD
 var displayed_zoom := 1.0
 var zoom_snap := true
 var view_origin: Node3D
+var video_layer: Node
 var material := ShaderMaterial.new()
 var pick_viewport: SubViewport
 var pick_material := ShaderMaterial.new()
-var probe: AlphaProbe
-var depth_probe: DepthProbe
+var _probe: Node
+var probe: Node:
+	get:
+		if _probe == null:
+			_probe = load("res://scripts/alpha_probe.gd").new()
+			_probe.player = player
+			_probe.detected.connect(player.apply_probe)
+			add_child(_probe)
+		return _probe
 var bound_playback: FFmpegVideoStreamPlayback
 var bound_serial := -1
 var last_frame_time := -1.0
@@ -68,6 +61,9 @@ var last_seek_serial := 0
 var bound_image: VPXPanorama
 var geometry_key := ""
 var glow_materials: Array[ShaderMaterial] = []
+var _glow_owners := {}
+var _binder := ScreenFrameBinder.new()
+var _last_needs_alpha := true
 var hidden_by_layer := false
 var auto_swapped := false
 var flat_desktop := false
@@ -76,7 +72,8 @@ var media_dim_value := -1.0
 
 
 func _ready() -> void:
-	material.shader = preload("res://shaders/screen.gdshader")
+	cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	material.shader = SCREEN_OPAQUE_SHADER
 	displayed_zoom = Settings.picture_zoom
 	Settings.changed.connect(refresh)
 	Settings.zoom_changed.connect(_on_zoom_changed)
@@ -84,19 +81,52 @@ func _ready() -> void:
 	player.opened.connect(func(_path: String) -> void:
 		displayed_zoom = Settings.picture_zoom
 		zoom_snap = true
-		bound_serial = -1
+		_unbind_video()
 		last_frame_time = -1.0
 		player.shown_period_msec = 0.0
 		player.shown_last_msec = 0
 		refresh())
-	_make_picker()
-	probe = AlphaProbe.new()
-	probe.player = player
-	probe.detected.connect(player.apply_probe)
-	add_child(probe)
-	depth_probe = DepthProbe.new()
-	add_child(depth_probe)
+	RenderingServer.frame_pre_draw.connect(_on_frame_pre_draw)
 	refresh()
+
+
+func _exit_tree() -> void:
+	if RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
+
+
+func _on_frame_pre_draw() -> void:
+	if player == null:
+		return
+	if player.is_image():
+		visible = true
+		if bound_image != player.image:
+			_bind_image(player.image, player.image_info)
+		return
+	var playback := player.playback
+	if playback == null:
+		return
+	var serial: int = playback.get_frame_serial()
+	if playback == bound_playback and serial == bound_serial:
+		return
+	var texture := player.get_video_texture()
+	if texture == null or texture.get_height() <= 0:
+		return
+	_sync_video_frame(playback, serial, false)
+
+
+func _sync_video_frame(playback: FFmpegVideoStreamPlayback, serial: int, track_cadence: bool) -> void:
+	if track_cadence and playback == bound_playback and not player.paused:
+		Log.note_cadence(refreshes_since_frame)
+	refreshes_since_frame = 0
+	var current_set: int = playback.get_current_set()
+	_bind_frame(playback, current_set)
+	_track_video_frame(playback, playback.get_frame_time_msec(current_set))
+	bound_playback = playback
+	bound_serial = serial
+	material.set_shader_parameter("frame_seed", float(bound_serial % 997) * 0.618)
+	if _geometry_key() != geometry_key:
+		refresh()
 
 
 func _process(delta: float) -> void:
@@ -104,6 +134,7 @@ func _process(delta: float) -> void:
 	if media_dim != media_dim_value:
 		media_dim_value = media_dim
 		material.set_shader_parameter("visualizer_media_dim", media_dim)
+		_mark_layer_dirty()
 	_update_zoom(delta)
 	if Settings.projection != Settings.ProjectionMode.FLAT and is_instance_valid(view_origin):
 		global_position = view_origin.global_position
@@ -115,30 +146,56 @@ func _process(delta: float) -> void:
 	if bound_image != null:
 		bound_image = null
 		material.set_shader_parameter("picture_source", 0)
+		for param in PICTURE_TILE_PARAMS + PICTURE_CUBE_PARAMS:
+			material.set_shader_parameter(param, null)
 		refresh()
 	var playback := player.playback
 	var texture := player.get_video_texture()
 	var has_video := playback != null and texture != null and texture.get_height() > 0
 	var immersive_music := player.is_immersive_visualizer_active() and not player.is_visualizer_overlay_active()
-	visible = has_video and not hidden_by_layer and not immersive_music and not player.is_music_mode()
+	var next_visible := has_video and not hidden_by_layer and not immersive_music and not player.is_music_mode()
+	if next_visible != visible:
+		visible = next_visible
+		alpha_need_changed.emit()
 	if not has_video:
+		if bound_playback != null:
+			_unbind_video()
 		return
-	var state: Dictionary = playback.get_frame_state()
-	var serial := int(state.get("serial", 0))
+	var serial: int = playback.get_frame_serial()
 	refreshes_since_frame += 1
 	if playback != bound_playback or serial != bound_serial:
-		if playback == bound_playback and not player.paused:
-			Log.note_cadence(refreshes_since_frame)
-		refreshes_since_frame = 0
-		_bind_frame(playback, int(state.get("set", 0)))
-		_track_video_frame(playback, float(state.get("time_msec", 0.0)))
-		bound_playback = playback
-		bound_serial = serial
-		material.set_shader_parameter("frame_seed", float(bound_serial % 997) * 0.618)
-		if _geometry_key() != geometry_key:
-			refresh()
+		_sync_video_frame(playback, serial, true)
 	probe.tick(delta, bound_serial >= 0)
-	depth_probe.tick(delta, bound_serial)
+
+
+func register_glow_material(target: ShaderMaterial, owner: Node = null) -> void:
+	if target == null:
+		return
+	if target not in glow_materials:
+		glow_materials.append(target)
+	if owner != null:
+		_glow_owners[target] = owner
+		if owner.has_signal("visibility_changed"):
+			owner.visibility_changed.connect(func() -> void:
+				if is_instance_valid(owner) and bool(owner.get("visible")):
+					bind_material_now(target))
+
+
+func _mark_layer_dirty() -> void:
+	if video_layer != null:
+		video_layer.set("dirty", true)
+
+
+func needs_alpha() -> bool:
+	if Settings.background != Settings.Background.PASSTHROUGH:
+		return false
+	if Settings.projection in [Settings.ProjectionMode.EQUIRECT_360, Settings.ProjectionMode.EAC, Settings.ProjectionMode.CUBEMAP]:
+		return (not player.is_image() and Settings.alpha_mask != Settings.AlphaMask.NONE) or _binder.has_alpha
+	return true
+
+
+func is_direction_identity() -> bool:
+	return is_equal_approx(displayed_zoom, 1.0) and absf(Settings.eye_roll) <= 0.0001 and absf(Settings.stereo_depth) <= 0.0001 and absf(Settings.stereo_vertical) <= 0.0001 and player.content_rotation.is_equal_approx(Basis.IDENTITY)
 
 
 func _geometry_key() -> String:
@@ -170,26 +227,38 @@ func _flat_tiles() -> int:
 	return Settings.flat_image_tiles() if player.is_image() else 1
 
 
+func _sync_shader() -> bool:
+	var want_alpha := needs_alpha()
+	var target_shader := SCREEN_ALPHA_SHADER if want_alpha else SCREEN_OPAQUE_SHADER
+	var swapped := material.shader != target_shader
+	if swapped:
+		material.shader = target_shader
+		_binder.invalidate(material)
+	if want_alpha != _last_needs_alpha:
+		_last_needs_alpha = want_alpha
+		alpha_need_changed.emit()
+	return swapped
+
+
 func refresh() -> void:
 	var key := _geometry_key()
 	if key != geometry_key or mesh == null:
 		geometry_key = key
 		if key == "sphere":
-			mesh = _sphere_mesh()
+			mesh = ScreenMeshes.sphere_mesh(SPHERE_RADIUS, SPHERE_SEGMENTS, SPHERE_RINGS)
 		else:
-			mesh = _flat_mesh(flat_rotated_aspect())
+			mesh = ScreenMeshes.flat_mesh(Settings.flat_screen_width(), flat_rotated_aspect(), _flat_tiles(), Settings.screen_curve > 0.001, CURVE_SEGMENTS)
 	apply_angles()
+	var shader_swapped := _sync_shader()
 	mesh.surface_set_material(0, material)
 	material.render_priority = -16
 	material.set_shader_parameter("projection", Settings.projection)
 	material.set_shader_parameter("stereo_layout", Settings.stereo)
 	material.set_shader_parameter("swap_eyes", eyes_swapped())
-	depth_probe.configure(eyes_swapped())
 	material.set_shader_parameter("single_eye", Settings.single_eye)
 	material.set_shader_parameter("fisheye_fov", Settings.fisheye_fov)
 	material.set_shader_parameter("brightness", Settings.brightness)
 	material.set_shader_parameter("hdr_exposure", pow(2.0, Settings.hdr_exposure))
-	material.set_shader_parameter("picture_supersample", Settings.photo_supersampling)
 	material.set_shader_parameter("sharpness", Settings.SHARPNESS_GAINS[clampi(Settings.sharpness_level, 0, Settings.SHARPNESS_GAINS.size() - 1)])
 	material.set_shader_parameter("gamma", float(Settings.gamma))
 	material.set_shader_parameter("saturation", float(Settings.saturation))
@@ -223,30 +292,20 @@ func refresh() -> void:
 	material.set_shader_parameter("content_rotation", player.content_rotation)
 	material.set_shader_parameter("cube_padding", player.cube_padding)
 	material.set_shader_parameter("deband", Settings.DEBAND_PARAMS[clampi(Settings.deband, 0, Settings.DEBAND_PARAMS.size() - 1)])
-	material.set_shader_parameter("dither", Settings.dither)
 	material.set_shader_parameter("menu_dim", menu_dim_value)
-
-
-func _flat_mesh(aspect: float) -> QuadMesh:
-	var quad := QuadMesh.new()
-	quad.size = Vector2(Settings.flat_screen_width(), Settings.flat_screen_width() / maxf(aspect, 0.05)) * float(_flat_tiles())
-	if Settings.screen_curve > 0.001 and _flat_tiles() == 1:
-		quad.subdivide_width = CURVE_SEGMENTS
-	return quad
-
-
-func _sphere_mesh() -> SphereMesh:
-	var sphere := SphereMesh.new()
-	sphere.radius = SPHERE_RADIUS
-	sphere.height = SPHERE_RADIUS * 2.0
-	sphere.radial_segments = SPHERE_SEGMENTS
-	sphere.rings = SPHERE_RINGS
-	return sphere
+	material.set_shader_parameter("has_mipmaps", player.is_image() or Settings.playback_priority == Settings.PlaybackPriority.SHARP)
+	material.set_shader_parameter("direction_identity", is_direction_identity())
+	if shader_swapped and bound_playback != null:
+		bind_material_now(material)
+	_mark_layer_dirty()
 
 
 func set_menu_dim(amount: float) -> void:
+	if is_equal_approx(menu_dim_value, amount):
+		return
 	menu_dim_value = amount
 	material.set_shader_parameter("menu_dim", amount)
+	_mark_layer_dirty()
 
 
 func eyes_swapped() -> bool:
@@ -255,7 +314,7 @@ func eyes_swapped() -> bool:
 
 func update_auto_swap(head: Basis) -> void:
 	var swapped := auto_swapped
-	if not Settings.auto_swap_eyes or Settings.stereo == Settings.Stereo.MONO or Settings.projection not in AUTO_SWAP_PROJECTIONS:
+	if Settings.stereo == Settings.Stereo.MONO or Settings.projection not in AUTO_SWAP_PROJECTIONS:
 		swapped = false
 	else:
 		var alignment := global_basis.orthonormalized().x.dot(head.orthonormalized().x)
@@ -268,7 +327,7 @@ func update_auto_swap(head: Basis) -> void:
 	auto_swapped = swapped
 	Log.info("auto eye swap %s" % ("on" if swapped else "off"))
 	material.set_shader_parameter("swap_eyes", eyes_swapped())
-	depth_probe.configure(eyes_swapped())
+	_mark_layer_dirty()
 
 
 func set_view_yaw(yaw: float) -> void:
@@ -306,37 +365,33 @@ func curve_inverse_radius() -> float:
 	return Settings.screen_curve / Settings.SCREEN_DISTANCE if Settings.projection == Settings.ProjectionMode.FLAT and not flat_desktop and _flat_tiles() == 1 else 0.0
 
 
+func _unbind_video() -> void:
+	bound_playback = null
+	bound_serial = -1
+	var mats: Array[ShaderMaterial] = [material, pick_material]
+	if _probe != null: mats.append(_probe.material)
+	_binder.reset(mats + glow_materials)
+
+
+func bind_material_now(target: ShaderMaterial) -> void:
+	_binder.bind_material_now(target, player, bound_playback)
+
+
 func _bind_frame(playback: FFmpegVideoStreamPlayback, current: int) -> void:
-	var info: Dictionary = playback.get_frame_info()
-	var rgb := int(info.get("format", -1)) == 0
-	var chroma := playback.get_plane_texture(1, current)
-	var picture: Texture2D = player.get_video_texture() if rgb else chroma
-	if picture == null:
-		return
-	for target in [material, pick_material, probe.material, depth_probe.material] + glow_materials:
-		target.set_shader_parameter("packed_rgb", rgb)
-		if rgb:
-			target.set_shader_parameter("plane_y", picture)
-			target.set_shader_parameter("has_alpha", bool(info.get("has_alpha", false)))
-			target.set_shader_parameter("sample_scale", 1.0)
-			target.set_shader_parameter("full_range", true)
-			target.set_shader_parameter("transfer_function", 0)
-			target.set_shader_parameter("wide_gamut", false)
-		else:
-			for plane in PLANE_COUNT:
-				target.set_shader_parameter(PLANE_PARAMS[plane], playback.get_plane_texture(plane, current))
-			_apply_format(target, info, chroma)
+	if _binder.bind_frame(playback, bound_playback, current, player, material, _probe.material if _probe != null else null, glow_materials, _glow_owners):
+		if _sync_shader():
+			_binder.bind_material_now(material, player, playback)
 
 
 func _bind_image(image: VPXPanorama, info: Dictionary) -> void:
 	bound_image = image
-	bound_playback = null
-	bound_serial = -1
+	_unbind_video()
 	var cube: bool = info["layout"] == VPXPanorama.LAYOUT_CUBE
 	var luma: Dictionary = info["planes"][0]
 	material.set_shader_parameter("picture_source", 2 if cube else 1)
 	for plane in 3:
 		material.set_shader_parameter((PICTURE_CUBE_PARAMS if cube else PICTURE_TILE_PARAMS)[plane], image.get_plane(plane))
+		material.set_shader_parameter((PICTURE_TILE_PARAMS if cube else PICTURE_CUBE_PARAMS)[plane], null)
 	material.set_shader_parameter("tile_geometry", Vector4(luma["width"], luma["core"], luma["gutter"], luma["tile_width"]))
 	material.set_shader_parameter("tile_count", int(info["tiles"]))
 	material.set_shader_parameter("picture_size", Vector2(luma["width"], luma["height"]))
@@ -346,57 +401,6 @@ func _bind_image(image: VPXPanorama, info: Dictionary) -> void:
 	material.set_shader_parameter("transfer_function", TRANSFER_SCENE_LINEAR if info.get("hdr", false) else 0)
 	material.set_shader_parameter("wide_gamut", false)
 	refresh()
-
-
-func _apply_format(target: ShaderMaterial, info: Dictionary, chroma: Texture2D) -> void:
-	var height := int(info.get("height", 0))
-	var space := int(info.get("color_space", 2))
-	var transfer := int(info.get("color_transfer", 2))
-	var primaries := int(info.get("color_primaries", 2))
-	var hdr := transfer == TRC_PQ or transfer == TRC_HLG
-	var matrix := 1
-	match space:
-		SPC_BT470BG, SPC_SMPTE170M, SPC_SMPTE240M:
-			matrix = 0
-		SPC_BT2020_NCL, SPC_BT2020_CL:
-			matrix = 2
-		SPC_BT709:
-			matrix = 1
-		_:
-			matrix = 2 if hdr else (1 if height >= 720 else 0)
-	var transfer_function := 0
-	if transfer == TRC_PQ:
-		transfer_function = 1
-	elif transfer == TRC_HLG:
-		transfer_function = 2
-	target.set_shader_parameter("semiplanar", bool(info.get("semiplanar", false)))
-	target.set_shader_parameter("chroma_in_alpha", RenderingServer.texture_get_format(chroma.get_rid()) == Image.FORMAT_LA8)
-	target.set_shader_parameter("has_alpha", bool(info.get("has_alpha", false)))
-	target.set_shader_parameter("sample_scale", float(info.get("sample_scale", 1.0)))
-	target.set_shader_parameter("color_matrix", matrix)
-	target.set_shader_parameter("full_range", int(info.get("color_range", 0)) == RANGE_JPEG)
-	target.set_shader_parameter("transfer_function", transfer_function)
-	target.set_shader_parameter("wide_gamut", primaries == PRI_BT2020 or hdr)
-	target.set_shader_parameter("chroma_offset", _chroma_offset(info))
-
-
-func _chroma_offset(info: Dictionary) -> Vector2:
-	var width := maxi(int(info.get("width", 2)), 2)
-	var height := maxi(int(info.get("height", 2)), 2)
-	var chroma := Vector2(0.25 / float((width + 1) / 2), 0.25 / float((height + 1) / 2))
-	match int(info.get("chroma_location", 0)):
-		CHROMA_CENTER:
-			return Vector2.ZERO
-		CHROMA_TOPLEFT:
-			return chroma
-		CHROMA_TOP:
-			return Vector2(0.0, chroma.y)
-		CHROMA_BOTTOMLEFT:
-			return Vector2(chroma.x, -chroma.y)
-		CHROMA_BOTTOM:
-			return Vector2(0.0, -chroma.y)
-		_:
-			return Vector2(chroma.x, 0.0)
 
 
 func _track_video_frame(playback: FFmpegVideoStreamPlayback, frame_time: float) -> void:
@@ -413,10 +417,11 @@ func _track_video_frame(playback: FFmpegVideoStreamPlayback, frame_time: float) 
 
 
 func _make_picker() -> void:
-	pick_material.shader = preload("res://shaders/pick.gdshader")
+	pick_material.shader = load("res://shaders/pick.gdshader")
 	pick_viewport = SubViewport.new()
 	pick_viewport.size = Vector2i(2, 2)
 	pick_viewport.disable_3d = true
+	pick_viewport.gui_disable_input = true
 	pick_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	var rect := ColorRect.new()
 	rect.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -463,6 +468,7 @@ func hit_from_ray(world_origin: Vector3, world_dir: Vector3) -> Dictionary:
 				return {"ok": false}
 			local = origin + direction * t
 			view_uv = Vector2((local.x + size.x * 0.5) / size.x, (size.y * 0.5 - local.y) / size.y)
+		view_uv = Vector2(0.5, 0.5) + (view_uv - Vector2(0.5, 0.5)) / maxf(displayed_zoom, 0.01) + Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
 		if Settings.flat_flip_h:
 			view_uv.x = 1.0 - view_uv.x
 		if Settings.flat_flip_v:
@@ -494,8 +500,11 @@ func hit_from_ray(world_origin: Vector3, world_dir: Vector3) -> Dictionary:
 
 
 func sample_color(packed_uv: Vector2) -> Color:
-	if player.playback == null or pick_viewport == null or bound_serial < 0:
+	if player.playback == null or bound_serial < 0:
 		return Color.BLACK
+	if pick_viewport == null:
+		_make_picker()
+	bind_material_now(pick_material)
 	pick_material.set_shader_parameter("sample_uv", packed_uv)
 	pick_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	await RenderingServer.frame_post_draw
@@ -570,7 +579,14 @@ func _packed_uv(uv: Vector2) -> Vector2:
 func _on_zoom_changed(snap: bool) -> void:
 	if snap:
 		displayed_zoom = Settings.picture_zoom
+		if zoom_snap and not is_equal_approx(displayed_zoom, 1.0) and is_instance_valid(view_origin):
+			update_zoom_direction(view_origin.global_basis, 0.0, true)
 		material.set_shader_parameter("picture_zoom", displayed_zoom)
+		material.set_shader_parameter("direction_identity", is_direction_identity())
+		if _geometry_key() != geometry_key:
+			refresh()
+		else:
+			_mark_layer_dirty()
 
 
 func _update_zoom(delta: float) -> void:
@@ -579,31 +595,47 @@ func _update_zoom(delta: float) -> void:
 	displayed_zoom = exp(lerpf(log(displayed_zoom), log(Settings.picture_zoom), 1.0 - exp(-delta * 24.0)))
 	if absf(displayed_zoom - Settings.picture_zoom) < 0.0001:
 		displayed_zoom = Settings.picture_zoom
+	if zoom_snap and not is_equal_approx(displayed_zoom, 1.0) and is_instance_valid(view_origin):
+		update_zoom_direction(view_origin.global_basis, 0.0, true)
 	material.set_shader_parameter("picture_zoom", displayed_zoom)
+	material.set_shader_parameter("direction_identity", is_direction_identity())
+	if _geometry_key() != geometry_key:
+		refresh()
+	else:
+		_mark_layer_dirty()
 
 
-func update_zoom_direction(head: Basis, delta := 0.0, stabilize := false) -> void:
+func update_zoom_direction(head: Basis, _delta := 0.0, stabilize := false) -> void:
+	var proj := Settings.projection
+	var spherical_360 := proj == Settings.ProjectionMode.EQUIRECT_360 or proj == Settings.ProjectionMode.EAC or proj == Settings.ProjectionMode.CUBEMAP
+	if not spherical_360 or (is_equal_approx(displayed_zoom, 1.0) and is_equal_approx(Settings.picture_zoom, 1.0)):
+		zoom_snap = true
+		return
+	if stabilize and not zoom_snap:
+		return
 	var direction := (global_basis.inverse() * -head.z).normalized()
-	if stabilize and not zoom_snap and not is_equal_approx(displayed_zoom, 1.0):
-		direction = _stabilized_zoom_direction(direction, delta)
 	zoom_snap = false
 	if zoom_forward.is_equal_approx(direction):
 		return
 	zoom_forward = direction
 	material.set_shader_parameter("zoom_forward", zoom_forward)
+	_mark_layer_dirty()
 
 
-func _stabilized_zoom_direction(gaze: Vector3, delta: float) -> Vector3:
-	var angle := zoom_forward.angle_to(gaze)
-	var hold := deg_to_rad(ZOOM_HOLD_DEGREES)
-	var axis := zoom_forward.cross(gaze)
-	if angle <= hold or axis.length_squared() < 1e-12:
-		return zoom_forward
-	var magnification := maxf(displayed_zoom, 1.0)
-	var excess := angle - hold
-	var ramp := minf(excess / deg_to_rad(ZOOM_RAMP_DEGREES), 1.0)
-	var step := excess * ramp * (1.0 - exp(-delta * ZOOM_FOLLOW_RATE / magnification))
-	return zoom_forward.rotated(axis.normalized(), step).normalized()
+func preserve_world_zoom(previous_basis: Basis) -> void:
+	if is_equal_approx(displayed_zoom, 1.0) and is_equal_approx(Settings.picture_zoom, 1.0):
+		return
+	if Settings.projection not in [Settings.ProjectionMode.EQUIRECT_360, Settings.ProjectionMode.EAC, Settings.ProjectionMode.CUBEMAP]:
+		return
+	var current := global_basis.orthonormalized()
+	if previous_basis.is_equal_approx(current):
+		return
+	var next := (current.inverse() * (previous_basis * zoom_forward)).normalized()
+	if zoom_forward.is_equal_approx(next):
+		return
+	zoom_forward = next
+	material.set_shader_parameter("zoom_forward", zoom_forward)
+	_mark_layer_dirty()
 
 
 func zoom_direction(direction: Vector3) -> Vector3:

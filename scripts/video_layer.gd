@@ -1,7 +1,8 @@
 extends Node
 
+static var _layer_shader: Shader
 const PIXELS_PER_DEGREE := 32.0
-const MAX_SIZE := 8192
+const MAX_SIZE := 4096
 const MIN_SIZE := 256
 const SIZE_BUCKET := 64
 const REFRESH_INTERVAL := 0.5
@@ -15,18 +16,22 @@ var player: VPXPlayer
 var screen: MeshInstance3D
 var menu_panel: Node3D
 var subtitle_view: Node
+var overlays: Array[Node3D] = []
 var origin: XROrigin3D
 var xr_active := false
 var force_offscreen := false
 var layers: Array[OpenXRCompositionLayer] = []
 var viewports: Array[SubViewport] = []
-var quads: Array[MeshInstance3D] = []
+var materials: Array[ShaderMaterial] = []
 var config_key := ""
 var last_serial := -1
 var refresh_timer := 0.0
 var dirty := true
 var active := false
 var unsupported_kinds := {}
+var last_span := -1.0
+var pending_passes := 0
+var _scaled_main_vp := false
 
 
 func _ready() -> void:
@@ -60,24 +65,152 @@ func _process(delta: float) -> void:
 		if active:
 			_teardown()
 		return
-	var sizes := _layer_sizes()
-	var eyes := 2 if Settings.stereo != Settings.Stereo.MONO and not Settings.single_eye else 1
-	var key := "%s %d %s %s" % [_kind(), eyes, sizes, Settings.background]
-	if key != config_key:
-		_teardown()
-		if not _build(eyes, sizes):
-			return
-		config_key = key
-		active = true
+	if not active or dirty:
+		var sizes := _layer_sizes()
+		var eyes := 2 if Settings.stereo != Settings.Stereo.MONO and not Settings.single_eye else 1
+		var key := "%s %d %s %s" % [_kind(), eyes, sizes, Settings.background]
+		if key != config_key:
+			_teardown()
+			if not _build(eyes, sizes):
+				return
+			config_key = key
+			active = true
+			pending_passes = 2
+			last_span = -1.0
+			dirty = true
 	_place()
+	_sync_main_vp_scale()
 	var serial: int = screen.bound_serial
-	refresh_timer += delta
-	if serial != last_serial or dirty or refresh_timer >= REFRESH_INTERVAL:
+	var need_params := dirty
+	if serial != last_serial or dirty:
 		last_serial = serial
 		dirty = false
 		refresh_timer = 0.0
-	for viewport in viewports:
-		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		pending_passes = maxi(pending_passes, 1)
+		_sync_materials(need_params)
+	if pending_passes > 0:
+		pending_passes -= 1
+		for viewport in viewports:
+			viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func set_overlays(nodes: Array) -> void:
+	overlays.clear()
+	for node in nodes:
+		if node is Node3D:
+			overlays.append(node)
+
+
+var _host_siblings: Array[Node3D] = []
+var _host_cached: Node = null
+
+
+func _refresh_host_siblings() -> void:
+	_host_siblings.clear()
+	var host := get_parent()
+	if host == null:
+		return
+	var screen_root: Node = screen.get_parent() if screen != null else null
+	for child in host.get_children():
+		if child is Node3D and child != origin and child != screen and child != screen_root:
+			_host_siblings.append(child as Node3D)
+
+
+func _has_visible_overlay() -> bool:
+	if menu_panel != null and menu_panel.visible:
+		return true
+	if subtitle_view != null and subtitle_view.visible:
+		return true
+	for node in overlays:
+		if is_instance_valid(node) and node.visible:
+			return true
+	var host := get_parent()
+	if host != null:
+		if host != _host_cached:
+			_host_cached = host
+			if not host.child_order_changed.is_connected(_refresh_host_siblings):
+				host.child_order_changed.connect(_refresh_host_siblings)
+			_refresh_host_siblings()
+		for child in _host_siblings:
+			if is_instance_valid(child) and child.visible:
+				return true
+	return false
+
+
+func _sync_main_vp_scale() -> void:
+	var want_low: bool = xr_active and screen != null and bool(screen.get("hidden_by_layer")) and not _has_visible_overlay()
+	if want_low == _scaled_main_vp:
+		return
+	_scaled_main_vp = want_low
+	var vp := get_viewport()
+	if vp != null:
+		vp.scaling_3d_scale = 0.5 if want_low else 1.0
+
+
+func _sync_materials(sync_params: bool) -> void:
+	if materials.is_empty() or screen == null:
+		return
+	var frame_seed := float(maxi(screen.bound_serial, 0) % 997) * 0.618
+	if not sync_params:
+		for mat in materials:
+			screen.bind_material_now(mat)
+			mat.set_shader_parameter("frame_seed", frame_seed)
+		return
+	var swapped: bool = screen.eyes_swapped()
+	var dir_id: bool = screen.is_direction_identity()
+	var has_mips := Settings.playback_priority == Settings.PlaybackPriority.SHARP
+	var flat_tiles := 1
+	var flat_angles := Vector2(Settings.screen_size, Settings.screen_size / maxf(screen.flat_rotated_aspect(), 0.1))
+	var sharpness: float = float(Settings.SHARPNESS_GAINS[clampi(Settings.sharpness_level, 0, Settings.SHARPNESS_GAINS.size() - 1)])
+	var deband: Vector2 = Settings.DEBAND_PARAMS[clampi(Settings.deband, 0, Settings.DEBAND_PARAMS.size() - 1)]
+	var crop := Settings.crop_rect()
+	var media_dim := 1.0 - Settings.visualizer_background_dim if player.is_visualizer_overlay_active() else 1.0
+	for mat in materials:
+		screen.bind_material_now(mat)
+		mat.set_shader_parameter("frame_seed", frame_seed)
+		mat.set_shader_parameter("projection", Settings.projection)
+		mat.set_shader_parameter("stereo_layout", Settings.stereo)
+		mat.set_shader_parameter("swap_eyes", swapped)
+		mat.set_shader_parameter("single_eye", Settings.single_eye)
+		mat.set_shader_parameter("fisheye_fov", Settings.fisheye_fov)
+		mat.set_shader_parameter("brightness", Settings.brightness)
+		mat.set_shader_parameter("hdr_exposure", pow(2.0, Settings.hdr_exposure))
+		mat.set_shader_parameter("sharpness", sharpness)
+		mat.set_shader_parameter("gamma", float(Settings.gamma))
+		mat.set_shader_parameter("saturation", float(Settings.saturation))
+		mat.set_shader_parameter("background_mode", Settings.background)
+		mat.set_shader_parameter("cut_color", Settings.chroma_key_color)
+		mat.set_shader_parameter("cut_enabled", Settings.cut_enabled and Settings.background == Settings.Background.CHROMA_KEY)
+		mat.set_shader_parameter("cut_invert", Settings.cut_invert)
+		mat.set_shader_parameter("cut_similarity", float(Settings.cut_similarity))
+		mat.set_shader_parameter("cut_feather", float(Settings.cut_feather))
+		mat.set_shader_parameter("edge_fade", float(Settings.edge_fade))
+		mat.set_shader_parameter("stereo_depth", float(Settings.stereo_depth))
+		mat.set_shader_parameter("stereo_vertical", float(Settings.stereo_vertical))
+		mat.set_shader_parameter("picture_zoom", screen.displayed_zoom)
+		mat.set_shader_parameter("zoom_forward", screen.zoom_forward)
+		mat.set_shader_parameter("flat_repeat", flat_tiles)
+		mat.set_shader_parameter("flat_rotation", float(Settings.flat_rotation))
+		mat.set_shader_parameter("flat_source_aspect", screen.flat_source_aspect())
+		mat.set_shader_parameter("flat_flip_h", Settings.flat_flip_h)
+		mat.set_shader_parameter("flat_flip_v", Settings.flat_flip_v)
+		mat.set_shader_parameter("photo_pan", Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
+		mat.set_shader_parameter("flat_angles", flat_angles)
+		mat.set_shader_parameter("alpha_mask", Settings.alpha_mask)
+		mat.set_shader_parameter("mask_threshold", float(Settings.mask_threshold))
+		mat.set_shader_parameter("mask_trim", float(Settings.mask_trim))
+		mat.set_shader_parameter("mask_darken", float(Settings.mask_darken))
+		mat.set_shader_parameter("equirect_fov", float(Settings.equirect_fov))
+		mat.set_shader_parameter("eye_roll", float(Settings.eye_roll))
+		mat.set_shader_parameter("lens_k", Vector2(Settings.lens_k1, Settings.lens_k2))
+		mat.set_shader_parameter("crop", crop)
+		mat.set_shader_parameter("content_rotation", player.content_rotation)
+		mat.set_shader_parameter("cube_padding", player.cube_padding)
+		mat.set_shader_parameter("deband", deband)
+		mat.set_shader_parameter("menu_dim", screen.menu_dim_value)
+		mat.set_shader_parameter("visualizer_media_dim", media_dim)
+		mat.set_shader_parameter("has_mipmaps", has_mips)
+		mat.set_shader_parameter("direction_identity", dir_id)
 
 
 func _kind() -> String:
@@ -125,7 +258,7 @@ func _layer_sizes() -> Vector2i:
 			source_density = source.x / 3.0 / 90.0
 		Settings.ProjectionMode.EQUIRECT_360:
 			source_density = source.x / 360.0
-	var density := minf(PIXELS_PER_DEGREE, source_density * 1.1)
+	var density := minf(PIXELS_PER_DEGREE, source_density)
 	return _clamp_size(Vector2(span * density, 180.0 * density))
 
 
@@ -137,33 +270,31 @@ func _clamp_size(size: Vector2) -> Vector2i:
 func _build(eyes: int, size: Vector2i) -> bool:
 	var kind := _kind()
 	var alpha := Settings.background == Settings.Background.PASSTHROUGH
+	var span := clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
+	var angles := Vector4(span, EQUIRECT_MAX_VERTICAL, EQUIRECT_MAX_VERTICAL, 0.0)
 	for eye in eyes:
 		var viewport := SubViewport.new()
 		viewport.size = size
-		viewport.own_world_3d = true
+		viewport.disable_3d = true
+		viewport.gui_disable_input = true
+		viewport.use_hdr_2d = false
 		viewport.transparent_bg = alpha
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-		viewport.msaa_3d = Viewport.MSAA_DISABLED
-		var camera := Camera3D.new()
-		camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-		camera.size = 1.0
-		camera.position = Vector3(0, 0, 1)
-		camera.near = 0.1
-		camera.far = 4.0
-		viewport.add_child(camera)
-		var quad := MeshInstance3D.new()
-		var mesh := QuadMesh.new()
-		mesh.size = Vector2(float(size.x) / float(size.y), 1.0)
-		quad.mesh = mesh
-		quad.material_override = screen.material
-		quad.set_instance_shader_parameter("layer_output", OUTPUT_FLAT if kind != "equirect" else OUTPUT_EQUIRECT)
-		quad.set_instance_shader_parameter("layer_eye", (eye + 1) if eyes == 2 else 1)
-		var span := clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
-		quad.set_instance_shader_parameter("layer_angles", Vector4(span, EQUIRECT_MAX_VERTICAL, EQUIRECT_MAX_VERTICAL, 0.0))
-		viewport.add_child(quad)
+		viewport.msaa_2d = Viewport.MSAA_DISABLED
+		if _layer_shader == null:
+			_layer_shader = load("res://shaders/video_layer_2d.gdshader")
+		var mat := ShaderMaterial.new()
+		mat.shader = _layer_shader
+		mat.set_shader_parameter("layer_output", OUTPUT_FLAT if kind != "equirect" else OUTPUT_EQUIRECT)
+		mat.set_shader_parameter("layer_eye", (eye + 1) if eyes == 2 else 1)
+		mat.set_shader_parameter("layer_angles", angles)
+		var rect := ColorRect.new()
+		rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+		rect.material = mat
+		viewport.add_child(rect)
 		add_child(viewport)
 		viewports.append(viewport)
-		quads.append(quad)
+		materials.append(mat)
 		if not xr_active:
 			continue
 		var layer: OpenXRCompositionLayer
@@ -190,18 +321,24 @@ func _build(eyes: int, size: Vector2i) -> bool:
 		_teardown()
 		return false
 	screen.hidden_by_layer = native
+	_sync_materials(true)
 	Log.info("compositor layer %s, %d eye image(s) %dx%d%s" % [kind, eyes, size.x, size.y, "" if native else " (offscreen)"])
 	return true
 
 
 func _teardown() -> void:
+	if _scaled_main_vp:
+		_scaled_main_vp = false
+		var vp := get_viewport()
+		if vp != null:
+			vp.scaling_3d_scale = 1.0
 	for layer in layers:
 		layer.queue_free()
 	for viewport in viewports:
 		viewport.queue_free()
 	layers.clear()
 	viewports.clear()
-	quads.clear()
+	materials.clear()
 	config_key = ""
 	active = false
 	if screen != null:
@@ -210,10 +347,12 @@ func _teardown() -> void:
 
 func _place() -> void:
 	var span := clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
-	if _kind() == "equirect":
+	if _kind() == "equirect" and not is_equal_approx(span, last_span):
+		last_span = span
 		var angles := Vector4(span, EQUIRECT_MAX_VERTICAL, EQUIRECT_MAX_VERTICAL, 0.0)
-		for quad in quads:
-			quad.set_instance_shader_parameter("layer_angles", angles)
+		for mat in materials:
+			mat.set_shader_parameter("layer_angles", angles)
+		dirty = true
 	if layers.is_empty():
 		return
 	var to_origin := origin.global_transform.affine_inverse()

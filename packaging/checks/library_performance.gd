@@ -1,7 +1,6 @@
 extends SceneTree
 
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
-const Grid := preload("res://scripts/virtual_grid.gd")
 
 var checks := 0
 var failures := 0
@@ -175,7 +174,7 @@ func _grid() -> void:
 	var scroll := ScrollContainer.new()
 	scroll.size = Vector2(1200, 720)
 	root.add_child(scroll)
-	var grid := Grid.new()
+	var grid: Control = load("res://scripts/virtual_grid.gd").new()
 	scroll.add_child(grid)
 	grid.size = Vector2(1200, 720)
 	var builds: Array[String] = []
@@ -201,7 +200,7 @@ func _grid() -> void:
 	var count := builds.size()
 	measure("grid_idle_sync", func() -> void: grid.sync(), 10000)
 	check(builds.size() == count, "idle sync never rebuilds cards")
-	var focused := grid.control_at(0)
+	var focused: Control = grid.control_at(0)
 	focused.grab_focus()
 	grid.position.y = -2000
 	_settle(grid)
@@ -213,8 +212,8 @@ func _grid() -> void:
 	grid.control_at(0)
 	grid.sync()
 	check(not grid.built.has(0), "explicit offscreen construction cannot bypass cleanup")
-	var visible := grid._window().x
-	var previous_id := grid.control_at(visible).get_instance_id()
+	var visible: int = grid._window().x
+	var previous_id: int = grid.control_at(visible).get_instance_id()
 	grid.rebuild(items[visible])
 	_settle(grid)
 	check(grid.control_at(visible).get_instance_id() != previous_id, "visible rebuild invalidates completed window")

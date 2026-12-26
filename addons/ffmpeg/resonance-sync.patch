@@ -1,0 +1,1112 @@
+--- a/vpx_resonance.h
++++ b/vpx_resonance.h
+@@ -19,6 +19,7 @@
+ class VpxResonance {
+ public:
+ 	static constexpr int BANDS = 48;
++	static constexpr int LOW_BANDS = 14;
+ 	static constexpr int AZIMUTHS = 16;
+ 	static constexpr int ELEVATIONS = 3;
+ 	static constexpr int CELLS = AZIMUTHS * ELEVATIONS;
+@@ -26,6 +27,19 @@
+ 	static constexpr int SHORT_FFT = 1024;
+ 	static constexpr int LONG_FFT = 4096;
+ 	using SpectrumArray = std::array<float, BANDS * (CELLS + 2)>;
++	using LowSpectrumArray = std::array<float, LOW_BANDS * (CELLS + 2)>;
++
++	struct PeakState {
++		float onset = 0.0f;
++		float kick = 0.0f;
++		float snare = 0.0f;
++		float hat = 0.0f;
++		float kick_flux = 0.0f;
++		float snare_flux = 0.0f;
++		float hat_flux = 0.0f;
++		bool kick_hit = false;
++	};
++
+ 	struct Snapshot {
+ 		double time = 0.0;
+ 		float rms = 0.0f;
+@@ -35,10 +49,41 @@
+ 		float lfe = 0.0f;
+ 		int channels = 0;
+ 		bool ambisonic = false;
++	};
++
++	struct ShortSnapshot {
++		double time = 0.0;
++		int channels = 0;
++		float bass_hi = 0.0f;
++		float kick_flux = 0.0f;
++		float snare_flux = 0.0f;
++		float hat_flux = 0.0f;
++		float kick = 0.0f;
++		float snare = 0.0f;
++		float hat = 0.0f;
++		bool kick_hit = false;
+ 		std::shared_ptr<const SpectrumArray> spectrum;
+-		godot::Dictionary dictionary(bool p_stereo) const;
+ 	};
++
++	struct LongSnapshot {
++		double time = 0.0;
++		int channels = 0;
++		float sub = 0.0f;
++		float bass_low = 0.0f;
++		std::shared_ptr<const LowSpectrumArray> spectrum;
++	};
++
+ 	using Frame = std::shared_ptr<const Snapshot>;
++	using ShortFrame = std::shared_ptr<const ShortSnapshot>;
++	using LongFrame = std::shared_ptr<const LongSnapshot>;
++
++	struct Batch {
++		std::vector<Frame> hops;
++		std::vector<ShortFrame> shorts;
++		std::vector<LongFrame> longs;
++	};
++
++	static godot::Dictionary build_dictionary(const Snapshot *p_hop, const ShortSnapshot *p_short, const LongSnapshot *p_long, bool p_stereo, const PeakState &p_peak);
+ 
+ private:
+ 	struct Source {
+@@ -48,11 +93,15 @@
+ 		float right_pan = 0.0f;
+ 		bool lfe = false;
+ 		std::array<float, LONG_FFT> ring{};
+-		std::array<float, BANDS> bands{};
+-		std::array<float, BANDS> real{};
+-		std::array<float, BANDS> imaginary{};
++		std::array<float, BANDS> short_bands{};
++		std::array<float, BANDS> short_real{};
++		std::array<float, BANDS> short_imag{};
++		std::array<float, LOW_BANDS> long_bands{};
++		std::array<float, LOW_BANDS> long_real{};
++		std::array<float, LOW_BANDS> long_imag{};
+ 		std::array<float, CELLS> weights{};
+ 	};
++
+ 	std::vector<Source> sources;
+ 	AVChannelLayout layout{};
+ 	AVTXContext *short_context = nullptr;
+@@ -65,11 +114,17 @@
+ 	std::array<float, LONG_FFT> long_window{};
+ 	std::array<int, BANDS + 1> short_bins{};
+ 	std::array<int, BANDS + 1> long_bins{};
++	std::array<float, SHORT_FFT / 2 + 1> mono_power{};
++	std::array<float, SHORT_FFT / 2 + 1> flux_ref{};
++	std::array<float, LONG_FFT / 2 + 1> long_mono_power{};
++	bool flux_primed = false;
+ 	int rate = 0;
+ 	int channels = 0;
+ 	int non_lfe_sources = 1;
+ 	int position = 0;
+ 	uint64_t samples = 0;
++	uint64_t last_short_sample = 0;
++	uint64_t last_long_sample = 0;
+ 	int hop = 0;
+ 	int w = -1;
+ 	int x = -1;
+@@ -83,10 +138,34 @@
+ 	double lfe_energy = 0.0;
+ 	float envelope = 0.0f;
+ 	float onset = 0.0f;
+-	std::shared_ptr<const SpectrumArray> spectral;
++	float sub_val = 0.0f;
++	float bass_low_val = 0.0f;
++	float bass_hi_val = 0.0f;
++	float kick_flux_val = 0.0f;
++	float snare_flux_val = 0.0f;
++	float hat_flux_val = 0.0f;
++	float kick_env = 0.0f;
++	float snare_env = 0.0f;
++	float hat_env = 0.0f;
++	float kick_avg = 0.0f;
++	float kick_dev = 0.03f;
++	float snare_avg = 0.0f;
++	float snare_dev = 0.03f;
++	float hat_avg = 0.0f;
++	float hat_dev = 0.03f;
++	double last_kick_sec = -1.0;
++	double last_snare_sec = -1.0;
++	double last_hat_sec = -1.0;
++	bool pending_kick_hit = false;
++
+ 	void configure(const AVChannelLayout &p_layout, int p_rate);
+-	void analyse(Source &p_source, bool p_long);
+-	std::shared_ptr<Snapshot> snapshot(double p_time);
++	void analyse_short(Source &p_source, bool p_accumulate);
++	void analyse_long(Source &p_source, bool p_accumulate);
++	void update_short_flux(double p_dt_sec, double p_audio_sec, int p_lfe_sources, int p_non_lfe);
++	void update_long_bands(int p_total_sources);
++	std::shared_ptr<ShortSnapshot> emit_short(double p_center_time, double p_dt_sec);
++	std::shared_ptr<LongSnapshot> emit_long(double p_center_time);
++	std::shared_ptr<Snapshot> emit_hop(double p_center_time, double p_hop_sec);
+ 
+ public:
+ 	VpxResonance();
+@@ -94,7 +173,7 @@
+ 	VpxResonance(const VpxResonance &) = delete;
+ 	VpxResonance &operator=(const VpxResonance &) = delete;
+ 	void reset();
+-	void process(const float *p_samples, int p_count, const AVChannelLayout &p_layout, int p_rate, double p_time, double p_speed, std::vector<Frame> &r_frames);
++	void process(const float *p_samples, int p_count, const AVChannelLayout &p_layout, int p_rate, double p_time, double p_speed, Batch &r_batch);
+ };
+ 
+ #endif
+--- a/vpx_resonance.cpp
++++ b/vpx_resonance.cpp
+@@ -25,19 +25,6 @@
+ 	return axes;
+ }
+ 
+-static const std::array<bool, VpxResonance::BANDS> &resonance_low_bands() {
+-	static const std::array<bool, VpxResonance::BANDS> flags = []() {
+-		std::array<bool, VpxResonance::BANDS> out;
+-		for (int b = 0; b < VpxResonance::BANDS; b++) {
+-			out[b] = 30.0f * std::pow(600.0f, (float)(b + 1) / VpxResonance::BANDS) < 220.0f;
+-		}
+-		return out;
+-	}();
+-	return flags;
+-}
+-
+-}
+-
+ static inline float resonance_db_norm(float p_v) {
+ 	if (p_v <= 1e-3f) {
+ 		return 0.0f;
+@@ -48,18 +35,84 @@
+ 	return std::log2(p_v) * (1.0f / 9.965784284662087f) + 1.0f;
+ }
+ 
+-Dictionary VpxResonance::Snapshot::dictionary(bool p_stereo) const {
+-	if (!spectrum) {
++static inline void fill_stereo_direct(float *p_dst_cells, int p_band_count, const float *p_left_bands, const float *p_left_real, const float *p_left_imag, const float *p_right_bands, const float *p_right_real, const float *p_right_imag) {
++	const auto &axes = resonance_cell_axes();
++	float dir_x[VpxResonance::BANDS];
++	float dir_z[VpxResonance::BANDS];
++	float diff[VpxResonance::BANDS];
++	float peaks[VpxResonance::BANDS];
++	for (int b = 0; b < p_band_count; b++) {
++		const float left = p_left_bands[b];
++		const float right = p_right_bands[b];
++		const float l2 = left * left;
++		const float r2 = right * right;
++		const float pan = (r2 - l2) / std::max(1e-12f, r2 + l2);
++		dir_x[b] = pan;
++		dir_z[b] = -std::sqrt(std::max(0.0f, 1.0f - pan * pan));
++		const float lr = p_left_real[b] * p_right_real[b] + p_left_imag[b] * p_right_imag[b];
++		const float norm = std::sqrt((p_left_real[b] * p_left_real[b] + p_left_imag[b] * p_left_imag[b]) * (p_right_real[b] * p_right_real[b] + p_right_imag[b] * p_right_imag[b]));
++		const float corr = norm > 1e-12f ? std::clamp(lr / norm, -1.0f, 1.0f) : 1.0f;
++		diff[b] = (1.0f - corr) * 0.35f;
++		peaks[b] = std::max(left, right);
++	}
++	for (int cell = 0; cell < VpxResonance::CELLS; cell++) {
++		const float ax = (float)axes[cell].x;
++		const float az = (float)axes[cell].z;
++		float *dst = p_dst_cells + cell * p_band_count;
++		for (int b = 0; b < p_band_count; b++) {
++			const float dot = ax * dir_x[b] + az * dir_z[b];
++			if (dot <= 0.0f) {
++				dst[b] = 0.0f;
++				continue;
++			}
++			const float sq = dot * dot;
++			const float sq2 = sq * sq;
++			const float d = diff[b];
++			const float weight = sq2 * sq2 * sq * (1.0f - d) + sq * d;
++			dst[b] = peaks[b] * weight;
++		}
++	}
++}
++
++static inline float bin_range_rms(const float *p_power, int p_rate, int p_fft, float p_lo_hz, float p_hi_hz) {
++	const int max_bin = p_fft / 2;
++	const int b0 = std::clamp((int)std::floor(p_lo_hz * p_fft / p_rate), 1, max_bin);
++	const int b1 = std::clamp((int)std::ceil(p_hi_hz * p_fft / p_rate), b0, max_bin);
++	float sum = 0.0f;
++	for (int k = b0; k <= b1; k++) {
++		sum += p_power[k];
++	}
++	return std::sqrt(sum) * (4.0f / p_fft);
++}
++
++static inline float ema_alpha(double p_dt, double p_tau) {
++	return (float)(1.0 - std::exp(-std::max(0.0, p_dt) / std::max(1e-5, p_tau)));
++}
++
++}
++
++Dictionary VpxResonance::build_dictionary(const Snapshot *p_hop, const ShortSnapshot *p_short, const LongSnapshot *p_long, bool p_stereo, const PeakState &p_peak) {
++	if (!p_hop) {
+ 		return Dictionary();
+ 	}
+-	const SpectrumArray &spec = *spectrum;
+ 	PackedFloat32Array data;
+-	data.resize(spec.size());
++	data.resize(BANDS * (CELLS + 2));
+ 	float *values = data.ptrw();
+-	const bool fold_stereo = p_stereo && channels > 2;
+-	const size_t direct_count = fold_stereo ? (size_t)(2 * BANDS) : spec.size();
++	std::fill(values, values + BANDS * (CELLS + 2), 0.0f);
++	SpectrumArray merged{};
++	if (p_short && p_short->spectrum) {
++		merged = *p_short->spectrum;
++	}
++	if (p_long && p_long->spectrum) {
++		const LowSpectrumArray &low = *p_long->spectrum;
++		for (int row = 0; row < CELLS + 2; row++) {
++			std::memcpy(merged.data() + row * BANDS, low.data() + row * LOW_BANDS, LOW_BANDS * sizeof(float));
++		}
++	}
++	const bool fold_stereo = p_stereo && p_hop->channels > 2;
++	const size_t direct_count = fold_stereo ? (size_t)(2 * BANDS) : merged.size();
+ 	for (size_t i = 0; i < direct_count; i++) {
+-		values[i] = resonance_db_norm(spec[i]);
++		values[i] = resonance_db_norm(merged[i]);
+ 	}
+ 	if (fold_stereo) {
+ 		const auto &axes = resonance_cell_axes();
+@@ -67,9 +120,11 @@
+ 		float dir_z[BANDS];
+ 		float peaks[BANDS];
+ 		for (int b = 0; b < BANDS; b++) {
+-			const float left = spec[b];
+-			const float right = spec[BANDS + b];
+-			const float pan = (right * right - left * left) / std::max(1e-12f, left * left + right * right);
++			const float left = merged[b];
++			const float right = merged[BANDS + b];
++			const float l2 = left * left;
++			const float r2 = right * right;
++			const float pan = (r2 - l2) / std::max(1e-12f, l2 + r2);
+ 			dir_x[b] = pan;
+ 			dir_z[b] = -std::sqrt(std::max(0.0f, 1.0f - pan * pan));
+ 			peaks[b] = std::max(left, right);
+@@ -90,15 +145,32 @@
+ 			}
+ 		}
+ 	}
++	const float sub = p_long ? std::clamp(p_long->sub * 2.2f, 0.0f, 1.0f) : 0.0f;
++	const float bass_low = p_long ? p_long->bass_low : 0.0f;
++	const float bass_hi = p_short ? p_short->bass_hi : 0.0f;
++	const float bass_sustained = std::clamp(std::sqrt(bass_low * bass_low + bass_hi * bass_hi) * 2.2f, 0.0f, 1.0f);
+ 	Dictionary result;
+-	result["time"] = time / 1000.0;
+-	result["rms"] = rms;
+-	result["onset"] = onset;
+-	result["correlation"] = correlation;
+-	result["width"] = width;
+-	result["lfe"] = lfe;
+-	result["channels"] = channels;
+-	result["ambisonic"] = ambisonic;
++	result["time"] = p_hop->time / 1000.0;
++	result["energy_time"] = p_hop->time;
++	result["short_time"] = p_short ? p_short->time / 1000.0 : -1.0;
++	result["long_time"] = p_long ? p_long->time / 1000.0 : -1.0;
++	result["window_time_msec"] = p_short ? p_short->time : p_hop->time;
++	result["rms"] = p_hop->rms;
++	result["onset"] = p_peak.onset;
++	result["correlation"] = p_hop->correlation;
++	result["width"] = p_hop->width;
++	result["lfe"] = p_hop->lfe;
++	result["sub"] = sub;
++	result["bass_sustained"] = bass_sustained;
++	result["kick_flux"] = p_peak.kick_flux;
++	result["snare_flux"] = p_peak.snare_flux;
++	result["hat_flux"] = p_peak.hat_flux;
++	result["kick"] = p_peak.kick;
++	result["snare"] = p_peak.snare;
++	result["hat"] = p_peak.hat;
++	result["kick_hit"] = p_peak.kick_hit;
++	result["channels"] = p_hop->channels;
++	result["ambisonic"] = p_hop->ambisonic;
+ 	result["spectrum"] = data;
+ 	return result;
+ }
+@@ -130,16 +202,30 @@
+ }
+ 
+ void VpxResonance::reset() {
+-	position = samples = hop = 0;
++	position = hop = 0;
++	samples = last_short_sample = last_long_sample = 0;
+ 	energy = left_energy = right_energy = cross_energy = lfe_energy = 0.0;
+ 	envelope = onset = 0.0f;
++	sub_val = bass_low_val = bass_hi_val = 0.0f;
++	kick_flux_val = snare_flux_val = hat_flux_val = 0.0f;
++	kick_env = snare_env = hat_env = 0.0f;
++	kick_avg = snare_avg = hat_avg = 0.0f;
++	kick_dev = snare_dev = hat_dev = 0.03f;
++	last_kick_sec = last_snare_sec = last_hat_sec = -1.0;
++	pending_kick_hit = false;
+ 	expected_time = -1.0;
+-	spectral.reset();
++	flux_primed = false;
++	mono_power.fill(0.0f);
++	flux_ref.fill(0.0f);
++	long_mono_power.fill(0.0f);
+ 	for (Source &source : sources) {
+ 		source.ring.fill(0.0f);
+-		source.bands.fill(0.0f);
+-		source.real.fill(0.0f);
+-		source.imaginary.fill(0.0f);
++		source.short_bands.fill(0.0f);
++		source.short_real.fill(0.0f);
++		source.short_imag.fill(0.0f);
++		source.long_bands.fill(0.0f);
++		source.long_real.fill(0.0f);
++		source.long_imag.fill(0.0f);
+ 	}
+ }
+ 
+@@ -205,114 +291,316 @@
+ 	reset();
+ }
+ 
+-void VpxResonance::analyse(Source &p_source, bool p_long) {
+-	const int size = p_long ? LONG_FFT : SHORT_FFT;
+-	AVTXContext *context = p_long ? long_context : short_context;
+-	av_tx_fn transform = p_long ? long_transform : short_transform;
+-	if (!context || !transform || !input || !output) return;
++void VpxResonance::analyse_short(Source &p_source, bool p_accumulate) {
++	if (!short_context || !short_transform || !input || !output) return;
+ 	constexpr int RING_MASK = LONG_FFT - 1;
+-	const float *win = p_long ? long_window.data() : short_window.data();
++	const float *win = short_window.data();
+ 	const float *ring = p_source.ring.data();
+-	const int start = (position - size) & RING_MASK;
+-	const int first = std::min(size, LONG_FFT - start);
++	const int start = (position - SHORT_FFT) & RING_MASK;
++	const int first = std::min(SHORT_FFT, LONG_FFT - start);
+ 	for (int i = 0; i < first; i++) {
+ 		input[i] = ring[start + i] * win[i];
+ 	}
+-	for (int i = first; i < size; i++) {
++	for (int i = first; i < SHORT_FFT; i++) {
+ 		input[i] = ring[i - first] * win[i];
+ 	}
+-	transform(context, output, input, sizeof(float));
+-	const auto &bins = p_long ? long_bins : short_bins;
+-	const float scale = 4.0f / size;
+-	const auto &low_bands = resonance_low_bands();
++	short_transform(short_context, output, input, sizeof(float));
++	if (p_accumulate) {
++		for (int k = 1; k <= SHORT_FFT / 2; k++) {
++			const float re = output[k].re;
++			const float im = output[k].im;
++			mono_power[k] += re * re + im * im;
++		}
++	}
++	if (p_source.lfe) {
++		return;
++	}
++	const float scale = 4.0f / SHORT_FFT;
+ 	for (int b = 0; b < BANDS; b++) {
+-		const bool low = low_bands[b];
+-		if (low != p_long && (samples >= LONG_FFT || p_long)) continue;
+ 		float power = 0.0f;
+ 		float real = 0.0f;
+ 		float imaginary = 0.0f;
+-		const int end = std::min(size / 2 + 1, std::max(bins[b] + 1, bins[b + 1]));
+-		for (int k = bins[b]; k < end; k++) {
++		const int end = std::min(SHORT_FFT / 2 + 1, std::max(short_bins[b] + 1, short_bins[b + 1]));
++		for (int k = short_bins[b]; k < end; k++) {
+ 			real += output[k].re;
+ 			imaginary += output[k].im;
+ 			power += output[k].re * output[k].re + output[k].im * output[k].im;
+ 		}
+-		p_source.bands[b] = std::sqrt(power) * scale;
+-		p_source.real[b] = real;
+-		p_source.imaginary[b] = imaginary;
++		p_source.short_bands[b] = std::sqrt(power) * scale;
++		p_source.short_real[b] = real;
++		p_source.short_imag[b] = imaginary;
+ 	}
+ }
+ 
+-std::shared_ptr<VpxResonance::Snapshot> VpxResonance::snapshot(double p_time) {
+-	if (!spectral || samples % (HOP * 2) == 0) {
+-		auto next_spec = std::make_shared<SpectrumArray>();
+-		next_spec->fill(0.0f);
+-		float *spec = next_spec->data();
+-		const bool stereo_direct = channels == 2 && w < 0 && sources.size() == 2;
+-		const bool stereo_pair = channels == 2 && w < 0;
+-		for (Source &source : sources) {
+-			if (source.lfe) continue;
+-			if (samples >= SHORT_FFT) analyse(source, false);
+-			if (samples >= LONG_FFT && samples % (HOP * 4) == 0) analyse(source, true);
+-			const float left = stereo_pair ? (source.channel == 0 ? 1.0f : 0.0f) : source.left_pan;
+-			const float right = stereo_pair ? (source.channel == 1 ? 1.0f : 0.0f) : source.right_pan;
+-			const float *bands = source.bands.data();
+-			if (left > 0.0f) {
+-				for (int b = 0; b < BANDS; b++) spec[b] += bands[b] * left;
+-			}
+-			if (right > 0.0f) {
+-				for (int b = 0; b < BANDS; b++) spec[BANDS + b] += bands[b] * right;
+-			}
+-			if (!stereo_direct) {
+-				for (int cell = 0; cell < CELLS; cell++) {
+-					const float cw = source.weights[cell];
+-					if (cw <= 0.0f) continue;
+-					float *dst = spec + (cell + 2) * BANDS;
+-					for (int b = 0; b < BANDS; b++) dst[b] += bands[b] * cw;
+-				}
+-			}
++void VpxResonance::analyse_long(Source &p_source, bool p_accumulate) {
++	if (!long_context || !long_transform || !input || !output) return;
++	constexpr int RING_MASK = LONG_FFT - 1;
++	const float *win = long_window.data();
++	const float *ring = p_source.ring.data();
++	const int start = (position - LONG_FFT) & RING_MASK;
++	const int first = std::min(LONG_FFT, LONG_FFT - start);
++	for (int i = 0; i < first; i++) {
++		input[i] = ring[start + i] * win[i];
++	}
++	for (int i = first; i < LONG_FFT; i++) {
++		input[i] = ring[i - first] * win[i];
++	}
++	long_transform(long_context, output, input, sizeof(float));
++	if (p_accumulate) {
++		const int top_bin = std::clamp((int)std::ceil(220.0f * LONG_FFT / rate), 1, LONG_FFT / 2);
++		for (int k = 1; k <= top_bin; k++) {
++			const float re = output[k].re;
++			const float im = output[k].im;
++			long_mono_power[k] += re * re + im * im;
+ 		}
+-		if (stereo_direct) {
+-			const auto &axes = resonance_cell_axes();
+-			float dir_x[BANDS];
+-			float dir_z[BANDS];
+-			float diff[BANDS];
+-			float peaks[BANDS];
+-			for (int b = 0; b < BANDS; b++) {
+-				const float left = sources[0].bands[b];
+-				const float right = sources[1].bands[b];
+-				const float pan = (right * right - left * left) / std::max(1e-12f, right * right + left * left);
+-				dir_x[b] = pan;
+-				dir_z[b] = -std::sqrt(std::max(0.0f, 1.0f - pan * pan));
+-				const float lr = sources[0].real[b] * sources[1].real[b] + sources[0].imaginary[b] * sources[1].imaginary[b];
+-				const float norm = std::sqrt((sources[0].real[b] * sources[0].real[b] + sources[0].imaginary[b] * sources[0].imaginary[b]) * (sources[1].real[b] * sources[1].real[b] + sources[1].imaginary[b] * sources[1].imaginary[b]));
+-				const float corr = norm > 1e-12f ? std::clamp(lr / norm, -1.0f, 1.0f) : 1.0f;
+-				diff[b] = (1.0f - corr) * 0.35f;
+-				peaks[b] = std::max(left, right);
++	}
++	if (p_source.lfe) {
++		return;
++	}
++	const float scale = 4.0f / LONG_FFT;
++	for (int b = 0; b < LOW_BANDS; b++) {
++		float power = 0.0f;
++		float real = 0.0f;
++		float imaginary = 0.0f;
++		const int end = std::min(LONG_FFT / 2 + 1, std::max(long_bins[b] + 1, long_bins[b + 1]));
++		for (int k = long_bins[b]; k < end; k++) {
++			real += output[k].re;
++			imaginary += output[k].im;
++			power += output[k].re * output[k].re + output[k].im * output[k].im;
++		}
++		p_source.long_bands[b] = std::sqrt(power) * scale;
++		p_source.long_real[b] = real;
++		p_source.long_imag[b] = imaginary;
++	}
++}
++
++void VpxResonance::update_short_flux(double p_dt_sec, double p_audio_sec, int p_lfe_sources, int p_non_lfe) {
++	const float inv_count = 1.0f / std::max(1, p_non_lfe + p_lfe_sources);
++	const float scale = 4.0f / SHORT_FFT;
++	const int max_bin = SHORT_FFT / 2;
++	const int kick_lo = std::clamp((int)std::floor(35.0f * SHORT_FFT / rate), 1, max_bin);
++	const int kick_hi = std::clamp((int)std::floor(155.0f * SHORT_FFT / rate), kick_lo, max_bin);
++	const int kick_fund_hi = std::clamp((int)std::floor(115.0f * SHORT_FFT / rate), kick_lo, kick_hi);
++	const int snare_lo = std::clamp((int)std::floor(450.0f * SHORT_FFT / rate), 1, max_bin);
++	const int snare_hi = std::clamp((int)std::ceil(4500.0f * SHORT_FFT / rate), snare_lo, max_bin);
++	const int hat_lo = std::clamp((int)std::floor(5500.0f * SHORT_FFT / rate), 1, max_bin);
++	const int hat_hi = std::clamp((int)std::ceil(18000.0f * SHORT_FFT / rate), hat_lo, max_bin);
++	const float ref_up = ema_alpha(p_dt_sec, 0.065);
++	const float ref_dn = ema_alpha(p_dt_sec, 0.095);
++	float kick_sum = 0.0f;
++	float kick_fund_sum = 0.0f;
++	float snare_sum = 0.0f;
++	float hat_sum = 0.0f;
++	float kick_pwr = 0.0f;
++	float kick_fund_pwr = 0.0f;
++	float snare_pwr = 0.0f;
++	float hat_pwr = 0.0f;
++	float bass_hi_pwr = 0.0f;
++	const int bh_lo = std::clamp((int)std::floor(120.0f * SHORT_FFT / rate), 1, max_bin);
++	const int bh_hi = std::clamp((int)std::ceil(180.0f * SHORT_FFT / rate), bh_lo, max_bin);
++	for (int k = 1; k <= max_bin; k++) {
++		const float pwr = mono_power[k] * inv_count;
++		const float mag = std::sqrt(pwr) * scale;
++		const float comp = std::log1p(12.0f * mag);
++		const float prev = flux_primed ? flux_ref[k] : comp;
++		const float margin = k <= kick_hi ? 1.18f : 1.08f;
++		const float delta = std::max(0.0f, comp - prev * margin);
++		if (k >= kick_lo && k <= kick_hi) {
++			kick_sum += delta;
++			kick_pwr += pwr;
++			if (k <= kick_fund_hi) {
++				kick_fund_sum += delta;
++				kick_fund_pwr += pwr;
+ 			}
++		}
++		if (k >= snare_lo && k <= snare_hi) {
++			snare_sum += delta;
++			snare_pwr += pwr;
++		}
++		if (k >= hat_lo && k <= hat_hi) {
++			hat_sum += delta;
++			hat_pwr += pwr;
++		}
++		if (k >= bh_lo && k <= bh_hi) {
++			bass_hi_pwr += pwr;
++		}
++		const float a = comp > prev ? ref_up : ref_dn;
++		flux_ref[k] = prev + (comp - prev) * a;
++	}
++	flux_primed = true;
++	bass_hi_val = std::sqrt(bass_hi_pwr) * scale;
++	const float kick_raw = kick_sum / std::max(1, kick_hi - kick_lo + 1);
++	const float kick_fund_raw = kick_fund_sum / std::max(1, kick_fund_hi - kick_lo + 1);
++	float snare_raw = snare_sum / std::max(1, snare_hi - snare_lo + 1);
++	const float hat_raw = hat_sum / std::max(1, hat_hi - hat_lo + 1);
++	if (kick_fund_raw > 0.25f && snare_raw < kick_fund_raw * 0.12f) {
++		snare_raw *= 0.25f;
++	}
++	kick_flux_val = std::clamp(kick_raw * 1.6f, 0.0f, 1.0f);
++	snare_flux_val = std::clamp(snare_raw * 3.0f, 0.0f, 1.0f);
++	hat_flux_val = std::clamp(hat_raw * 3.2f, 0.0f, 1.0f);
++	const float kick_rms = std::sqrt(kick_pwr) * scale;
++	const float kick_fund_rms = std::sqrt(kick_fund_pwr) * scale;
++	const float snare_rms = std::sqrt(snare_pwr) * scale;
++	const float hat_rms = std::sqrt(hat_pwr) * scale;
++	const float stat_a = ema_alpha(p_dt_sec, 0.85);
++	const float kick_thr = std::max(0.060f, kick_avg + 1.40f * std::max(0.010f, kick_dev));
++	const float snare_thr = std::max(0.036f, snare_avg + 1.50f * std::max(0.008f, snare_dev));
++	const float hat_thr = std::max(0.032f, hat_avg + 1.45f * std::max(0.008f, hat_dev));
++	if (kick_raw > kick_thr && kick_fund_raw > 0.065f && kick_fund_rms > 0.035f && kick_rms > 0.045f && kick_fund_rms > snare_rms * 2.0f && kick_fund_rms > hat_rms * 0.9f) {
++		const float strength = std::clamp((kick_raw - kick_thr * 0.45f) * 2.6f, 0.45f, 1.0f);
++		if (last_kick_sec < 0.0 || p_audio_sec - last_kick_sec >= 0.16) {
++			kick_env = std::max(kick_env, strength);
++			last_kick_sec = p_audio_sec;
++			pending_kick_hit = true;
++		} else if (p_audio_sec - last_kick_sec < 0.025) {
++			kick_env = std::max(kick_env, strength);
++		}
++	}
++	if (snare_raw > snare_thr && snare_rms > 0.025f) {
++		const float strength = std::clamp((snare_raw - snare_thr * 0.45f) * 9.0f, 0.35f, 1.0f);
++		if (last_snare_sec < 0.0 || p_audio_sec - last_snare_sec >= 0.12) {
++			snare_env = std::max(snare_env, strength);
++			last_snare_sec = p_audio_sec;
++		} else if (p_audio_sec - last_snare_sec < 0.025) {
++			snare_env = std::max(snare_env, strength);
++		}
++	}
++	if (hat_raw > hat_thr && hat_rms > 0.015f) {
++		const float strength = std::clamp((hat_raw - hat_thr * 0.45f) * 6.0f, 0.3f, 1.0f);
++		if (last_hat_sec < 0.0 || p_audio_sec - last_hat_sec >= 0.06) {
++			hat_env = std::max(hat_env, strength);
++			last_hat_sec = p_audio_sec;
++		} else if (p_audio_sec - last_hat_sec < 0.025) {
++			hat_env = std::max(hat_env, strength);
++		}
++	}
++	const float kc = std::min(kick_raw, kick_avg + 0.35f);
++	const float sc = std::min(snare_raw, snare_avg + 0.35f);
++	const float hc = std::min(hat_raw, hat_avg + 0.35f);
++	kick_avg += (kc - kick_avg) * stat_a;
++	kick_dev += (std::fabs(kc - kick_avg) - kick_dev) * stat_a;
++	snare_avg += (sc - snare_avg) * stat_a;
++	snare_dev += (std::fabs(sc - snare_avg) - snare_dev) * stat_a;
++	hat_avg += (hc - hat_avg) * stat_a;
++	hat_dev += (std::fabs(hc - hat_avg) - hat_dev) * stat_a;
++}
++
++void VpxResonance::update_long_bands(int p_total_sources) {
++	const float inv_count = 1.0f / std::max(1, p_total_sources);
++	const int top_bin = std::clamp((int)std::ceil(220.0f * LONG_FFT / rate), 1, LONG_FFT / 2);
++	for (int k = 1; k <= top_bin; k++) {
++		long_mono_power[k] *= inv_count;
++	}
++	sub_val = bin_range_rms(long_mono_power.data(), rate, LONG_FFT, 20.0f, 60.0f);
++	bass_low_val = bin_range_rms(long_mono_power.data(), rate, LONG_FFT, 60.0f, 120.0f);
++}
++
++std::shared_ptr<VpxResonance::ShortSnapshot> VpxResonance::emit_short(double p_center_time, double p_dt_sec) {
++	auto snap = std::make_shared<ShortSnapshot>();
++	auto spec_ptr = std::make_shared<SpectrumArray>();
++	spec_ptr->fill(0.0f);
++	float *spec = spec_ptr->data();
++	mono_power.fill(0.0f);
++	const bool stereo_direct = channels == 2 && w < 0 && sources.size() == 2;
++	const bool stereo_pair = channels == 2 && w < 0;
++	int lfe_sources = 0;
++	for (Source &source : sources) {
++		analyse_short(source, true);
++		if (source.lfe) {
++			lfe_sources++;
++			continue;
++		}
++		const float left = stereo_pair ? (source.channel == 0 ? 1.0f : 0.0f) : source.left_pan;
++		const float right = stereo_pair ? (source.channel == 1 ? 1.0f : 0.0f) : source.right_pan;
++		const float *bands = source.short_bands.data();
++		if (left > 0.0f) {
++			for (int b = 0; b < BANDS; b++) spec[b] += bands[b] * left;
++		}
++		if (right > 0.0f) {
++			for (int b = 0; b < BANDS; b++) spec[BANDS + b] += bands[b] * right;
++		}
++		if (!stereo_direct) {
+ 			for (int cell = 0; cell < CELLS; cell++) {
+-				const float ax = (float)axes[cell].x;
+-				const float az = (float)axes[cell].z;
++				const float cw = source.weights[cell];
++				if (cw <= 0.0f) continue;
+ 				float *dst = spec + (cell + 2) * BANDS;
+-				for (int b = 0; b < BANDS; b++) {
+-					const float dot = ax * dir_x[b] + az * dir_z[b];
+-					if (dot <= 0.0f) {
+-						dst[b] = 0.0f;
+-						continue;
+-					}
+-					const float sq = dot * dot;
+-					const float sq2 = sq * sq;
+-					const float d = diff[b];
+-					const float weight = sq2 * sq2 * sq * (1.0f - d) + sq * d;
+-					dst[b] = peaks[b] * weight;
+-				}
++				for (int b = 0; b < BANDS; b++) dst[b] += bands[b] * cw;
++			}
++		}
++	}
++	if (stereo_direct) {
++		fill_stereo_direct(spec + 2 * BANDS, BANDS, sources[0].short_bands.data(), sources[0].short_real.data(), sources[0].short_imag.data(), sources[1].short_bands.data(), sources[1].short_real.data(), sources[1].short_imag.data());
++	}
++	const uint64_t delta_samples = last_short_sample > 0 ? (samples - last_short_sample) : HOP;
++	last_short_sample = samples;
++	const double dt_sec = p_dt_sec > 0.0 ? p_dt_sec : ((double)delta_samples / std::max(1, rate));
++	kick_env *= (float)std::exp(-dt_sec / 0.085);
++	snare_env *= (float)std::exp(-dt_sec / 0.075);
++	hat_env *= (float)std::exp(-dt_sec / 0.050);
++	update_short_flux(dt_sec, (double)samples / std::max(1, rate), lfe_sources, non_lfe_sources);
++	snap->time = p_center_time;
++	snap->channels = channels;
++	snap->bass_hi = bass_hi_val;
++	snap->kick_flux = kick_flux_val;
++	snap->snare_flux = snare_flux_val;
++	snap->hat_flux = hat_flux_val;
++	snap->kick = kick_env;
++	snap->snare = snare_env;
++	snap->hat = hat_env;
++	snap->kick_hit = pending_kick_hit;
++	pending_kick_hit = false;
++	snap->spectrum = spec_ptr;
++	return snap;
++}
++
++std::shared_ptr<VpxResonance::LongSnapshot> VpxResonance::emit_long(double p_center_time) {
++	auto snap = std::make_shared<LongSnapshot>();
++	auto spec_ptr = std::make_shared<LowSpectrumArray>();
++	spec_ptr->fill(0.0f);
++	float *spec = spec_ptr->data();
++	long_mono_power.fill(0.0f);
++	const bool stereo_direct = channels == 2 && w < 0 && sources.size() == 2;
++	const bool stereo_pair = channels == 2 && w < 0;
++	int total_sources = 0;
++	for (Source &source : sources) {
++		analyse_long(source, true);
++		total_sources++;
++		if (source.lfe) continue;
++		const float left = stereo_pair ? (source.channel == 0 ? 1.0f : 0.0f) : source.left_pan;
++		const float right = stereo_pair ? (source.channel == 1 ? 1.0f : 0.0f) : source.right_pan;
++		const float *bands = source.long_bands.data();
++		if (left > 0.0f) {
++			for (int b = 0; b < LOW_BANDS; b++) spec[b] += bands[b] * left;
++		}
++		if (right > 0.0f) {
++			for (int b = 0; b < LOW_BANDS; b++) spec[LOW_BANDS + b] += bands[b] * right;
++		}
++		if (!stereo_direct) {
++			for (int cell = 0; cell < CELLS; cell++) {
++				const float cw = source.weights[cell];
++				if (cw <= 0.0f) continue;
++				float *dst = spec + (cell + 2) * LOW_BANDS;
++				for (int b = 0; b < LOW_BANDS; b++) dst[b] += bands[b] * cw;
+ 			}
+ 		}
+-		spectral = next_spec;
+ 	}
++	if (stereo_direct) {
++		fill_stereo_direct(spec + 2 * LOW_BANDS, LOW_BANDS, sources[0].long_bands.data(), sources[0].long_real.data(), sources[0].long_imag.data(), sources[1].long_bands.data(), sources[1].long_real.data(), sources[1].long_imag.data());
++	}
++	last_long_sample = samples;
++	update_long_bands(total_sources);
++	snap->time = p_center_time;
++	snap->channels = channels;
++	snap->sub = sub_val;
++	snap->bass_low = bass_low_val;
++	snap->spectrum = spec_ptr;
++	return snap;
++}
++
++std::shared_ptr<VpxResonance::Snapshot> VpxResonance::emit_hop(double p_center_time, double p_hop_sec) {
+ 	auto result = std::make_shared<Snapshot>();
+-	result->spectrum = spectral;
+-	result->time = p_time;
++	result->time = p_center_time;
+ 	result->channels = channels;
+ 	result->ambisonic = w >= 0;
+ 	result->rms = std::sqrt(energy / HOP);
+@@ -320,18 +608,25 @@
+ 	result->correlation = left_energy * right_energy > 1e-12 ? std::clamp((float)(cross_energy / std::sqrt(left_energy * right_energy)), -1.0f, 1.0f) : 1.0f;
+ 	result->width = std::sqrt(std::clamp((float)((left_energy + right_energy - 2.0 * cross_energy) / std::max(1e-12, 2.0 * (left_energy + right_energy))), 0.0f, 1.0f));
+ 	const float novelty = std::max(0.0f, result->rms - envelope * 1.15f);
+-	onset = std::max(novelty, onset * 0.88f);
++	onset = std::max(novelty, onset * (float)std::exp(-p_hop_sec / 0.08));
+ 	result->onset = onset;
+-	envelope += (result->rms - envelope) * (result->rms > envelope ? 0.2f : 0.025f);
++	const float env_a = ema_alpha(p_hop_sec, result->rms > envelope ? 0.024 : 0.21);
++	envelope += (result->rms - envelope) * env_a;
+ 	energy = left_energy = right_energy = cross_energy = lfe_energy = 0.0;
+ 	return result;
+ }
+ 
+-void VpxResonance::process(const float *p_samples, int p_count, const AVChannelLayout &p_layout, int p_rate, double p_time, double p_speed, std::vector<Frame> &r_frames) {
++void VpxResonance::process(const float *p_samples, int p_count, const AVChannelLayout &p_layout, int p_rate, double p_time, double p_speed, Batch &r_batch) {
+ 	if (p_count <= 0 || p_rate <= 0 || p_layout.nb_channels < 1) return;
+ 	if (rate != p_rate || av_channel_layout_compare(&layout, &p_layout) != 0) configure(p_layout, p_rate);
+-	if (expected_time >= 0.0 && std::fabs(p_time - expected_time) > 30.0) reset();
++	if (expected_time >= 0.0 && std::fabs(p_time - expected_time) > 45.0) reset();
+ 	const double step = 1000.0 * p_speed / rate;
++	const double hop_sec = (double)HOP / rate;
++	const double hop_center_offset = 0.5 * (HOP + 1) * step;
++	const double short_center_offset = 0.5 * (SHORT_FFT + 1) * step;
++	const double long_center_offset = 0.5 * (LONG_FFT + 1) * step;
++	const uint64_t short_stride = channels <= 2 ? HOP : (HOP * 2);
++	const uint64_t long_stride = channels <= 2 ? (HOP * 2) : (HOP * 4);
+ 	const float inv_sources = 1.0f / (float)non_lfe_sources;
+ 	const bool ambisonic = w >= 0 && y >= 0;
+ 	for (int i = 0; i < p_count; i++) {
+@@ -341,10 +636,10 @@
+ 		for (Source &source : sources) {
+ 			float value = source.channel >= 0 ? frame[source.channel] : (frame[w] + 1.5f * (float)source.direction.dot(Vector3(-frame[y], frame[z], -frame[x]))) * 0.25f;
+ 			if (!std::isfinite(value)) value = 0.0f;
++			source.ring[position] = value;
+ 			if (source.lfe) {
+ 				lfe_total += value * value;
+ 			} else {
+-				source.ring[position] = value;
+ 				total += value * value;
+ 			}
+ 		}
+@@ -368,7 +663,15 @@
+ 		samples++;
+ 		if (++hop == HOP) {
+ 			hop = 0;
+-			r_frames.push_back(snapshot(p_time + (i + 1) * step));
++			const double end_time = p_time + (i + 1) * step;
++			if (samples >= SHORT_FFT && (last_short_sample == 0 || samples - last_short_sample >= short_stride)) {
++				const double short_dt = (double)(last_short_sample > 0 ? (samples - last_short_sample) : HOP) / std::max(1, rate);
++				r_batch.shorts.push_back(emit_short(end_time - short_center_offset, short_dt));
++			}
++			if (samples >= LONG_FFT && (last_long_sample == 0 || samples - last_long_sample >= long_stride)) {
++				r_batch.longs.push_back(emit_long(end_time - long_center_offset));
++			}
++			r_batch.hops.push_back(emit_hop(end_time - hop_center_offset, hop_sec));
+ 		}
+ 	}
+ 	expected_time = p_time + p_count * step;
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -228,9 +228,15 @@
+ #ifdef GDEXTENSION
+ 	VpxResonance resonance;
+ 	std::atomic<bool> resonance_enabled{ false };
++	std::atomic<uint64_t> resonance_seek_gen{ 0 };
++	uint64_t resonance_applied_gen = 0;
+ 	std::deque<VpxResonance::Frame> resonance_frames;
++	std::deque<VpxResonance::ShortFrame> resonance_short_frames;
++	std::deque<VpxResonance::LongFrame> resonance_long_frames;
+ 	bool resonance_was_enabled = false;
+ 	VpxResonance::Frame cached_vis_frame;
++	VpxResonance::ShortFrame cached_vis_short;
++	VpxResonance::LongFrame cached_vis_long;
+ 	bool cached_vis_stereo = false;
+ 	Dictionary cached_vis_dict;
+ 	void _prime_visualizer(Vector<Ref<DecodedAudioFrame>> p_pending);
+@@ -597,6 +603,7 @@
+ #ifdef GDEXTENSION
+ 	void set_visualizer_enabled(bool p_enabled, const Vector<Ref<DecodedAudioFrame>> &p_pending);
+ 	Dictionary get_visualizer_state(double p_time, bool p_stereo);
++	Dictionary get_visualizer_state_window(double p_time, double p_since, double p_speed, bool p_stereo);
+ 	void set_pinned_pool(const std::shared_ptr<VpxPinnedPool> &p_pool) { pinned_pool = p_pool; }
+ 	std::shared_ptr<VpxPinnedPool> get_pinned_pool() const { return pinned_pool; }
+ #endif
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -3358,12 +3358,16 @@
+ 		return;
+ 	}
+ #ifdef GDEXTENSION
+-	std::vector<VpxResonance::Frame> features;
++	VpxResonance::Batch batch;
+ 	const bool analyse = resonance_enabled.load();
++	const uint64_t cur_gen = resonance_seek_gen.load(std::memory_order_acquire);
+ 	if (analyse) {
+-		if (!resonance_was_enabled) resonance.reset();
++		if (!resonance_was_enabled || cur_gen != resonance_applied_gen) {
++			resonance.reset();
++			resonance_applied_gen = cur_gen;
++		}
+ 		const double vis_speed = tempo_graph != nullptr ? tempo_active : 1.0;
+-		resonance.process(p_audio_frame->sample_data.ptr(), p_sample_count, output_ch_layout, output_sample_rate, p_time, vis_speed, features);
++		resonance.process(p_audio_frame->sample_data.ptr(), p_sample_count, output_ch_layout, output_sample_rate, p_time, vis_speed, batch);
+ 	}
+ 	resonance_was_enabled = analyse;
+ #endif
+@@ -3371,8 +3375,12 @@
+ 	if (!skip_current_outputs.is_set()) {
+ #ifdef GDEXTENSION
+ 		if (resonance_enabled.load()) {
+-			for (const auto &feature : features) resonance_frames.push_back(feature);
+-			while (resonance_frames.size() > 1536) resonance_frames.pop_front();
++			for (const auto &feature : batch.hops) resonance_frames.push_back(feature);
++			while (resonance_frames.size() > 6144) resonance_frames.pop_front();
++			for (const auto &feature : batch.shorts) resonance_short_frames.push_back(feature);
++			while (resonance_short_frames.size() > 4096) resonance_short_frames.pop_front();
++			for (const auto &feature : batch.longs) resonance_long_frames.push_back(feature);
++			while (resonance_long_frames.size() > 2048) resonance_long_frames.pop_front();
+ 		}
+ #endif
+ 		decoded_audio_frames.push_back(p_audio_frame);
+@@ -3563,14 +3571,44 @@
+ }
+ 
+ #ifdef GDEXTENSION
++template <typename T>
++static std::shared_ptr<const T> pick_nearest_resonance(const std::deque<std::shared_ptr<const T>> &p_frames, double p_time, double p_max_age, double p_max_future) {
++	if (p_frames.empty()) {
++		return nullptr;
++	}
++	std::shared_ptr<const T> before;
++	std::shared_ptr<const T> after;
++	for (auto it = p_frames.rbegin(); it != p_frames.rend(); ++it) {
++		if ((*it)->time <= p_time) {
++			before = *it;
++			break;
++		}
++		after = *it;
++	}
++	if (before && after && (after->time - p_time) <= p_max_future && (after->time - p_time) < (p_time - before->time)) {
++		return after;
++	}
++	if (before && (p_time - before->time) <= p_max_age) {
++		return before;
++	}
++	if (after && (after->time - p_time) <= p_max_future) {
++		return after;
++	}
++	return nullptr;
++}
++
+ void VideoDecoder::set_visualizer_enabled(bool p_enabled, const Vector<Ref<DecodedAudioFrame>> &p_pending) {
+ 	const bool previous = resonance_enabled.exchange(p_enabled);
+ 	if (p_enabled && !previous) decoder_commands.push(this, &VideoDecoder::_prime_visualizer, p_pending);
+ 	if (!p_enabled) {
+ 		cached_vis_frame.reset();
++		cached_vis_short.reset();
++		cached_vis_long.reset();
+ 		cached_vis_dict = Dictionary();
+ 		audio_buffer_mutex->lock();
+ 		resonance_frames.clear();
++		resonance_short_frames.clear();
++		resonance_long_frames.clear();
+ 		audio_buffer_mutex->unlock();
+ 	}
+ }
+@@ -3580,46 +3618,106 @@
+ 	audio_buffer_mutex->lock();
+ 	for (const auto &frame : decoded_audio_frames) p_pending.push_back(frame);
+ 	resonance_frames.clear();
++	resonance_short_frames.clear();
++	resonance_long_frames.clear();
+ 	audio_buffer_mutex->unlock();
+ 	resonance.reset();
+-	std::vector<VpxResonance::Frame> features;
++	resonance_applied_gen = resonance_seek_gen.load(std::memory_order_acquire);
++	VpxResonance::Batch batch;
+ 	const double vis_speed = tempo_graph != nullptr ? tempo_active : 1.0;
+ 	for (const auto &frame : p_pending) {
+ 		if (!resonance_enabled.load() || skip_current_outputs.is_set()) return;
+ 		const int channels = frame->get_layout().nb_channels;
+ 		if (channels <= 0) continue;
+ 		const auto samples = frame->get_sample_data();
+-		resonance.process(samples.ptr(), samples.size() / channels, frame->get_layout(), output_sample_rate, frame->get_time(), vis_speed, features);
++		resonance.process(samples.ptr(), samples.size() / channels, frame->get_layout(), output_sample_rate, frame->get_time(), vis_speed, batch);
+ 	}
+ 	resonance_was_enabled = true;
+ 	audio_buffer_mutex->lock();
+ 	if (resonance_enabled.load() && !skip_current_outputs.is_set()) {
+-		for (const auto &feature : features) resonance_frames.push_back(feature);
+-		while (resonance_frames.size() > 1536) resonance_frames.pop_front();
++		for (const auto &feature : batch.hops) resonance_frames.push_back(feature);
++		while (resonance_frames.size() > 6144) resonance_frames.pop_front();
++		for (const auto &feature : batch.shorts) resonance_short_frames.push_back(feature);
++		while (resonance_short_frames.size() > 4096) resonance_short_frames.pop_front();
++		for (const auto &feature : batch.longs) resonance_long_frames.push_back(feature);
++		while (resonance_long_frames.size() > 2048) resonance_long_frames.pop_front();
+ 	}
+ 	audio_buffer_mutex->unlock();
+ }
+ 
+ Dictionary VideoDecoder::get_visualizer_state(double p_time, bool p_stereo) {
++	return get_visualizer_state_window(p_time, -1.0, tempo_graph != nullptr ? tempo_active : 1.0, p_stereo);
++}
++
++Dictionary VideoDecoder::get_visualizer_state_window(double p_time, double p_since, double p_speed, bool p_stereo) {
++	const double scale = MAX(1.0, p_speed);
++	const double max_age = 150.0 * scale;
++	const double max_future = 20.0 * scale;
+ 	VpxResonance::Frame selected;
++	VpxResonance::ShortFrame selected_short;
++	VpxResonance::LongFrame selected_long;
++	VpxResonance::PeakState peak;
++	bool merged_peaks = false;
+ 	audio_buffer_mutex->lock();
+-	for (auto it = resonance_frames.rbegin(); it != resonance_frames.rend(); ++it) {
+-		if ((*it)->time <= p_time) {
+-			if (p_time - (*it)->time <= 150.0) selected = *it;
+-			break;
++	selected = pick_nearest_resonance(resonance_frames, p_time, max_age, max_future);
++	if (selected) {
++		selected_short = pick_nearest_resonance(resonance_short_frames, p_time, max_age, max_future + 16.0 * scale);
++		selected_long = pick_nearest_resonance(resonance_long_frames, p_time, max_age, max_future + 24.0 * scale);
++		peak.onset = selected->onset;
++		if (p_since >= 0.0 && p_since < selected->time && (selected->time - p_since) <= max_age) {
++			int span_count = 0;
++			for (auto it = resonance_frames.rbegin(); it != resonance_frames.rend(); ++it) {
++				const double t = (*it)->time;
++				if (t > selected->time) continue;
++				if (t <= p_since) break;
++				span_count++;
++				peak.onset = MAX(peak.onset, (*it)->onset);
++			}
++			merged_peaks = span_count > 1;
++		}
++		if (selected_short) {
++			peak.kick = selected_short->kick;
++			peak.snare = selected_short->snare;
++			peak.hat = selected_short->hat;
++			peak.kick_flux = selected_short->kick_flux;
++			peak.snare_flux = selected_short->snare_flux;
++			peak.hat_flux = selected_short->hat_flux;
++			peak.kick_hit = selected_short->kick_hit;
++			if (p_since >= 0.0 && p_since < selected_short->time && (selected_short->time - p_since) <= max_age) {
++				int span_count = 0;
++				for (auto it = resonance_short_frames.rbegin(); it != resonance_short_frames.rend(); ++it) {
++					const double t = (*it)->time;
++					if (t > selected_short->time) continue;
++					if (t <= p_since) break;
++					span_count++;
++					peak.kick = MAX(peak.kick, (*it)->kick);
++					peak.snare = MAX(peak.snare, (*it)->snare);
++					peak.hat = MAX(peak.hat, (*it)->hat);
++					peak.kick_flux = MAX(peak.kick_flux, (*it)->kick_flux);
++					peak.snare_flux = MAX(peak.snare_flux, (*it)->snare_flux);
++					peak.hat_flux = MAX(peak.hat_flux, (*it)->hat_flux);
++					peak.kick_hit = peak.kick_hit || (*it)->kick_hit;
++				}
++				merged_peaks = merged_peaks || span_count > 1;
++			}
+ 		}
+ 	}
+ 	audio_buffer_mutex->unlock();
+ 	if (!selected) {
+ 		return Dictionary();
+ 	}
+-	if (selected == cached_vis_frame && p_stereo == cached_vis_stereo) {
++	if (!merged_peaks && selected == cached_vis_frame && selected_short == cached_vis_short && selected_long == cached_vis_long && p_stereo == cached_vis_stereo) {
+ 		return cached_vis_dict;
+ 	}
+-	cached_vis_dict = selected->dictionary(p_stereo);
+-	cached_vis_frame = selected;
+-	cached_vis_stereo = p_stereo;
+-	return cached_vis_dict;
++	Dictionary result = VpxResonance::build_dictionary(selected.get(), selected_short.get(), selected_long.get(), p_stereo, peak);
++	if (!merged_peaks) {
++		cached_vis_dict = result;
++		cached_vis_frame = selected;
++		cached_vis_short = selected_short;
++		cached_vis_long = selected_long;
++		cached_vis_stereo = p_stereo;
++	}
++	return result;
+ }
+ #endif
+ 
+@@ -3637,6 +3735,8 @@
+ 	Vector<Ref<DecodedAudioFrame>> old_audio;
+ #ifdef GDEXTENSION
+ 	std::deque<VpxResonance::Frame> old_resonance;
++	std::deque<VpxResonance::ShortFrame> old_resonance_short;
++	std::deque<VpxResonance::LongFrame> old_resonance_long;
+ #endif
+ 	decoded_frames_mutex->lock();
+ 	audio_buffer_mutex->lock();
+@@ -3647,6 +3747,9 @@
+ 	decoded_audio_frames.clear();
+ #ifdef GDEXTENSION
+ 	old_resonance.swap(resonance_frames);
++	old_resonance_short.swap(resonance_short_frames);
++	old_resonance_long.swap(resonance_long_frames);
++	resonance_seek_gen.fetch_add(1, std::memory_order_release);
+ #endif
+ 
+ 	const uint64_t gen = seek_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+--- a/ffmpeg_video_stream.h
++++ b/ffmpeg_video_stream.h
+@@ -343,6 +343,7 @@
+ 	Dictionary get_audio_info() const;
+ 	void set_visualizer_enabled(bool p_enabled);
+ 	Dictionary get_visualizer_state(double p_offset_msec);
++	Dictionary get_visualizer_state_window(double p_offset_msec, double p_since_msec);
+ 	Dictionary get_stream_metadata() const;
+ 
+ 	STREAM_FUNC_REDIRECT_0_CONST(bool, is_paused);
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -136,6 +136,7 @@
+ 	audio_frame_offset = 0;
+ #ifdef GDEXTENSION
+ 	spatial_frame_ready = false;
++	resonance_history.clear();
+ 	if (uploader.is_valid() && decoder.is_valid() && !decoder->is_audio_only()) {
+ 		const VpxSeekPlan plan = decoder->plan_seek(playback_position, seek_from_msec);
+ 		const double query_msec = plan.snap_to_keyframe ? plan.expected_kf_msec : playback_position;
+@@ -886,6 +887,7 @@
+ 	ClassDB::bind_method(D_METHOD("set_tempo_quality", "quality"), &FFmpegVideoStreamPlayback::set_tempo_quality);
+ 	ClassDB::bind_method(D_METHOD("set_visualizer_enabled", "enabled"), &FFmpegVideoStreamPlayback::set_visualizer_enabled);
+ 	ClassDB::bind_method(D_METHOD("get_visualizer_state", "offset_msec"), &FFmpegVideoStreamPlayback::get_visualizer_state);
++	ClassDB::bind_method(D_METHOD("get_visualizer_state_window", "offset_msec", "since_msec"), &FFmpegVideoStreamPlayback::get_visualizer_state_window);
+ 	ClassDB::bind_method(D_METHOD("get_audio_info"), &FFmpegVideoStreamPlayback::get_audio_info);
+ 	ClassDB::bind_method(D_METHOD("get_stream_metadata"), &FFmpegVideoStreamPlayback::get_stream_metadata);
+ }
+@@ -1088,7 +1090,14 @@
+ 
+ Dictionary FFmpegVideoStreamPlayback::get_visualizer_state(double p_offset_msec) {
+ #ifdef GDEXTENSION
+-	if (decoder.is_valid()) return decoder->get_visualizer_state(playback_position - audio_delay_msec + p_offset_msec * speed, !spatial.is_spatial_active());
++	if (decoder.is_valid()) return decoder->get_visualizer_state_window(playback_position - audio_delay_msec + p_offset_msec * speed, -1.0, speed, !spatial.is_spatial_active());
++#endif
++	return Dictionary();
++}
++
++Dictionary FFmpegVideoStreamPlayback::get_visualizer_state_window(double p_offset_msec, double p_since_msec) {
++#ifdef GDEXTENSION
++	if (decoder.is_valid()) return decoder->get_visualizer_state_window(playback_position - audio_delay_msec + p_offset_msec * speed, p_since_msec, speed, !spatial.is_spatial_active());
+ #endif
+ 	return Dictionary();
+ }

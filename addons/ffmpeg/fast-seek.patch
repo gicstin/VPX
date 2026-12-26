@@ -1,0 +1,3863 @@
+diff --git a/ffmpeg_video_stream.cpp b/ffmpeg_video_stream.cpp
+index 3bcaf26..f7c2fea 100644
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -126,6 +126,34 @@ static inline uint64_t vpx_ticks_usec() {
+ #define FREE_RD_RID(rid) RS::get_singleton()->get_rendering_device()->free(rid);
+ #endif
+ void FFmpegVideoStreamPlayback::seek_into_sync() {
++	Vector<Ref<DecodedFrame>> decoded_frames;
++	for (Ref<DecodedFrame> df : available_frames) {
++		decoded_frames.push_back(df);
++	}
++	decoder->return_frames(decoded_frames);
++	available_frames.clear();
++	available_audio_frames.clear();
++	audio_frame_offset = 0;
++#ifdef GDEXTENSION
++	if (uploader.is_valid() && decoder.is_valid() && !decoder->is_audio_only()) {
++		const VpxSeekPlan plan = decoder->plan_seek(playback_position, seek_from_msec);
++		const double query_msec = plan.snap_to_keyframe ? plan.expected_kf_msec : playback_position;
++		const double tol_msec = plan.snap_to_keyframe ? 120.0 : 35.0;
++		double cached_msec = -1.0;
++		if (uploader->find_cached_frame(query_msec, tol_msec, plan.snap_to_keyframe, &cached_msec)) {
++			uploader->drop_queued();
++			for (Ref<DecodedFrame> frame : uploader->take_finished()) {
++				decoder->return_frame(frame);
++			}
++			uploader->request_present_cached(cached_msec, 15.0, false);
++			playback_position = cached_msec;
++			decoder->set_playback_clock(playback_position);
++			just_seeked = false;
++			decoder->seek(cached_msec, false, cached_msec + 1.0);
++			return;
++		}
++	}
++#endif
+ 	if (uploader.is_valid()) {
+ 		uploader->drop_queued();
+ 		for (Ref<DecodedFrame> frame : uploader->take_finished()) {
+@@ -134,16 +162,7 @@ void FFmpegVideoStreamPlayback::seek_into_sync() {
+ 		uploader->request_flush();
+ 	}
+ 	decoder->seek(playback_position);
+-	available_audio_frames.clear();
+-	audio_frame_offset = 0;
+ 	just_seeked = true;
+-	Vector<Ref<DecodedFrame>> decoded_frames;
+-	for (Ref<DecodedFrame> df : available_frames) {
+-		decoded_frames.push_back(df);
+-	}
+-	decoder->return_frames(decoded_frames);
+-	available_frames.clear();
+-	available_audio_frames.clear();
+ }
+ 
+ double FFmpegVideoStreamPlayback::get_current_frame_time() {
+@@ -247,8 +266,8 @@ double FFmpegVideoStreamPlayback::_vsync_step(double p_delta) {
+ 	}
+ 	const double tick = 1000.0 / display_rate;
+ 	const double ticks = Math::round(step / tick);
+-	if (ticks < 1.0 || ticks > 4.0) {
+-		vsync_error_msec = 0.0;
++	if (ticks < 1.0 || ticks > 4.0 || Math::abs(step - ticks * tick) > tick * 0.25) {
++		vsync_error_msec *= 0.5;
+ 		return step;
+ 	}
+ 	vsync_error_msec += step - ticks * tick;
+@@ -372,8 +391,8 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 	if (!just_seeked) {
+ 		const double fps = decoder->get_frame_rate();
+ 		const double period = 1000.0 / (fps > 1.0 ? fps : 60.0);
+-		const double stale = playback_position - MAX(period * 4.0, 100.0);
+-		while (available_frames.size() > 1 && available_frames.front()->get()->get_time() < stale) {
++		const double stale = playback_position - MAX(period * 16.0, 350.0);
++		while (available_frames.size() > 3 && available_frames.front()->get()->get_time() < stale) {
+ 			decoder->return_frame(available_frames.front()->get());
+ 			available_frames.pop_front();
+ 		}
+@@ -417,33 +436,43 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 
+ 	const bool planar = uploader.is_valid();
+ 	const bool upload_slot_free = !planar || (uploader->get_pending_queue_size() == 0 && uploader->get_inflight_count() < VideoPlaneUploader::GPU_MAX_IN_FLIGHT);
++	const uint64_t now_usec = vpx_ticks_usec();
++	const bool catchup_pace_hold = !just_seeked && available_frames.size() > 0 &&
++			available_frames.front()->get()->get_time() < playback_position - frame_period &&
++			available_frames.front()->get()->get_time() > playback_position - 350.0 &&
++			last_push_usec > 0 && (now_usec - last_push_usec) < (uint64_t)(frame_period * 600.0);
+ 	Ref<DecodedFrame> candidate;
+ 	List<Ref<DecodedFrame>>::Element *next_frame = available_frames.front();
+-	while (next_frame && upload_slot_free && (check_next_frame_valid(next_frame->get(), _half_tick_msec()) || just_seeked)) {
++	while (next_frame && upload_slot_free && !catchup_pace_hold && (check_next_frame_valid(next_frame->get(), _half_tick_msec()) || just_seeked)) {
+ 		ZoneNamedN(__frame_receive, "frame_receive", true);
+ 
+ 		if (just_seeked) {
+ 			const double seek_frame_time = next_frame->get()->get_time();
+-			const bool seek_forward = playback_position >= seek_from_msec - 1.0;
+-			// Drop early keyframe/GOP dump — showing it then landing on target is the "double seek".
+-			if (seek_forward && seek_frame_time < playback_position - SEEK_SETTLE_MSEC) {
+-				decoder->return_frame(next_frame->get());
+-				available_frames.pop_front();
+-				next_frame = available_frames.front();
+-				continue;
+-			}
+-			if (!seek_forward && seek_frame_time > seek_from_msec - SEEK_SETTLE_MSEC) {
+-				decoder->return_frame(next_frame->get());
+-				available_frames.pop_front();
+-				next_frame = available_frames.front();
+-				continue;
+-			}
+-			if (!seek_forward) {
+-				playback_position = seek_frame_time;
+-			} else if (seek_frame_time > playback_position + frame_period * 2.0) {
++			if (next_frame->get()->is_seek_snap()) {
+ 				playback_position = seek_frame_time;
++				decoder->set_playback_clock(playback_position);
++				just_seeked = false;
++			} else {
++				const bool seek_forward = playback_position >= seek_from_msec - 1.0;
++				if (seek_forward && seek_frame_time < playback_position - SEEK_SETTLE_MSEC) {
++					decoder->return_frame(next_frame->get());
++					available_frames.pop_front();
++					next_frame = available_frames.front();
++					continue;
++				}
++				if (!seek_forward && seek_frame_time > seek_from_msec - SEEK_SETTLE_MSEC) {
++					decoder->return_frame(next_frame->get());
++					available_frames.pop_front();
++					next_frame = available_frames.front();
++					continue;
++				}
++				if (!seek_forward) {
++					playback_position = seek_frame_time;
++				} else if (seek_frame_time > playback_position + frame_period * 2.0) {
++					playback_position = seek_frame_time;
++				}
++				just_seeked = false;
+ 			}
+-			just_seeked = false;
+ 		}
+ 
+ 		if (candidate.is_valid()) {
+@@ -452,11 +481,11 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		candidate = next_frame->get();
+ 		next_frame = next_frame->next();
+ 		available_frames.pop_front();
+-		if (!just_seeked && candidate->get_time() > playback_position - frame_period * 4.0) {
++		if (!just_seeked && (available_frames.size() < 3 || candidate->get_time() > playback_position - MAX(frame_period * 16.0, 350.0))) {
+ 			break;
+ 		}
+ 	}
+-	if (planar && !candidate.is_valid() && upload_slot_free && next_frame && check_next_frame_valid(next_frame->get(), upload_lead_msec)) {
++	if (planar && !candidate.is_valid() && upload_slot_free && !catchup_pace_hold && next_frame && check_next_frame_valid(next_frame->get(), upload_lead_msec)) {
+ 		candidate = next_frame->get();
+ 		available_frames.pop_front();
+ 	}
+@@ -474,6 +503,7 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 	}
+ #ifndef FFMPEG_MT_GPU_UPLOAD
+ 	if (got_new_frame) {
++		last_push_usec = now_usec;
+ 		if (last_frame->get_format() != FFmpegFrameFormat::RGBA8) {
+ 			uploader->push_frame(last_frame);
+ 		} else if (texture.is_valid()) {
+@@ -678,6 +708,9 @@ bool FFmpegVideoStreamPlayback::is_playing_internal() const {
+ 
+ void FFmpegVideoStreamPlayback::set_paused_internal(bool p_paused) {
+ 	paused = p_paused;
++	if (decoder.is_valid()) {
++		decoder->set_paused(p_paused);
++	}
+ }
+ 
+ void FFmpegVideoStreamPlayback::play_internal() {
+@@ -1187,6 +1220,7 @@ VideoPlaneUploader::~VideoPlaneUploader() {
+ 		}
+ 	}
+ #ifdef GDEXTENSION
++	gpu_cache.clear(RS::get_singleton()->get_rendering_device());
+ 	dmabuf.reset();
+ 	gpu.reset();
+ #endif
+@@ -1491,7 +1525,12 @@ void VideoPlaneUploader::drop_queued() {
+ void VideoPlaneUploader::pump(int64_t p_budget_bytes) {
+ 	const int64_t budget = flush_requested.load() ? INT64_MAX / 4 : p_budget_bytes;
+ 	budget_bytes.store(budget);
+-	if (get_queued_count() == 0 && abandoned_count.load() == 0 && !abandon_upload.load()) {
++#ifdef GDEXTENSION
++	const bool cache_pending = cache_present_pending.load();
++#else
++	const bool cache_pending = false;
++#endif
++	if (get_queued_count() == 0 && abandoned_count.load() == 0 && !abandon_upload.load() && !cache_pending) {
+ 		return;
+ 	}
+ 	RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &VideoPlaneUploader::_upload_internal));
+@@ -1503,6 +1542,8 @@ Dictionary VideoPlaneUploader::get_frame_state() {
+ 	state["serial"] = frame_serial.load(std::memory_order_acquire);
+ 	state["set"] = set;
+ 	state["time_msec"] = frame_times[set].load(std::memory_order_acquire);
++	state["format"] = last_format.load();
++	state["bytes_per_sample"] = last_bytes_per_sample.load();
+ 	return state;
+ }
+ 
+@@ -1520,7 +1561,7 @@ Vector<Ref<DecodedFrame>> VideoPlaneUploader::take_finished() {
+ bool VideoPlaneUploader::_begin_next_frame() {
+ 	const double clock = present_clock_msec.load();
+ 	queue_mutex->lock();
+-	while (queue.size() > 1 && clock != PRESENT_ANY && queue.front()->get()->get_time() < clock - 50.0) {
++	while (queue.size() > 2 && clock != PRESENT_ANY && queue.front()->get()->get_time() < clock - 350.0) {
+ 		finished.push_back(queue.front()->get());
+ 		queue.pop_front();
+ 	}
+@@ -1776,7 +1817,7 @@ void VideoPlaneUploader::_finish_gpu_inflight(bool p_wait, bool p_publish) {
+ 		}
+ 		if (p_publish && gpu_inflight.size() > 1) {
+ 			GpuInFlight &second = gpu_inflight.front()->next()->get();
+-			if (second.frame->get_time() <= clock && gpu && gpu->poll(second.slot)) {
++			if (second.frame->get_time() <= clock - 350.0 && gpu && gpu->poll(second.slot)) {
+ 				queue_mutex->lock();
+ 				finished.push_back(front.frame);
+ 				queue_mutex->unlock();
+@@ -1932,6 +1973,9 @@ void VideoPlaneUploader::_finish_frame() {
+ #ifdef GDEXTENSION
+ 	if (hold) {
+ 		dmabuf_held.push_back(uploading);
++	}
++	_snapshot_frame_to_cache(uploading, uploading_set, uploading_specs);
++	if (hold) {
+ 		dmabuf_planes = nullptr;
+ 	}
+ #endif
+@@ -1994,9 +2038,14 @@ void VideoPlaneUploader::_upload_internal() {
+ 			queue_mutex->unlock();
+ 		}
+ 	}
++	bool worked = false;
++#ifdef GDEXTENSION
++	if (_present_cached_internal()) {
++		worked = true;
++	}
++#endif
+ 	const int64_t budget = budget_bytes.load();
+ 	int64_t uploaded = 0;
+-	bool worked = false;
+ 	while (true) {
+ #ifdef GDEXTENSION
+ 		if (!uploading.is_valid() && (int)gpu_inflight.size() >= GPU_MAX_IN_FLIGHT) {
+@@ -2014,6 +2063,14 @@ void VideoPlaneUploader::_upload_internal() {
+ 			continue;
+ 		}
+ 		if (gpu_in_flight) {
++			if (flush_requested.load() && gpu) {
++				gpu->wait(uploading_slot);
++				gpu_in_flight = false;
++				_finish_frame();
++				stat_gpu_frames++;
++				worked = true;
++				continue;
++			}
+ 			GpuInFlight entry;
+ 			entry.frame = uploading;
+ 			entry.set = uploading_set;
+diff --git a/ffmpeg_video_stream.h b/ffmpeg_video_stream.h
+index 0e95e01..04fea69 100644
+--- a/ffmpeg_video_stream.h
++++ b/ffmpeg_video_stream.h
+@@ -50,6 +50,7 @@
+ 
+ #include "vpx_dmabuf.h"
+ #include "vpx_gpu_upload.h"
++#include "vpx_seek_cache.h"
+ 
+ using namespace godot;
+ 
+@@ -131,6 +132,14 @@ private:
+ 	std::shared_ptr<VpxVulkanDevice> vk;
+ 	std::unique_ptr<VpxGpuUpload> gpu;
+ 	std::unique_ptr<VpxDmabufImport> dmabuf;
++	VpxGpuFrameCache gpu_cache;
++	std::atomic<bool> cache_present_pending{ false };
++	double pending_cache_target_msec = -1.0;
++	double pending_cache_tolerance_msec = 50.0;
++	bool pending_cache_kf_only = false;
++	void _collect_pinned_rids(uint64_t r_pinned[SET_COUNT * PLANE_COUNT], int &r_count) const;
++	void _snapshot_frame_to_cache(const Ref<DecodedFrame> &p_frame, int p_set, const PlaneSpec p_specs[PLANE_COUNT]);
++	bool _present_cached_internal();
+ 	VpxDmabufImport::Planes *dmabuf_planes = nullptr;
+ 	List<Ref<DecodedFrame>> dmabuf_held;
+ 	bool gpu_in_flight = false;
+@@ -169,6 +178,8 @@ public:
+ 	bool is_gpu_upload_active() const { return gpu && gpu->is_valid(); }
+ 	uint64_t get_dmabuf_hits() const { return dmabuf ? dmabuf->get_cache_hits() : 0; }
+ 	uint64_t get_dmabuf_misses() const { return dmabuf ? dmabuf->get_cache_misses() : 0; }
++	bool find_cached_frame(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only, double *r_found_msec) const;
++	void request_present_cached(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only);
+ #endif
+ 	void set_frame_size(const Vector2i &p_size) { frame_size = p_size; }
+ 	void push_frame(const Ref<DecodedFrame> &p_frame);
+@@ -244,6 +255,7 @@ class FFmpegVideoStreamPlayback : public VideoStreamPlayback {
+ 
+ 	Ref<VideoPlaneUploader> uploader;
+ 	double upload_lead_msec = 0.0;
++	uint64_t last_push_usec = 0;
+ 	double display_rate = 90.0;
+ 	double audio_delay_msec = 0.0;
+ 	double speed = 1.0;
+diff --git a/video_decoder.cpp b/video_decoder.cpp
+index 405284b..08d71c4 100644
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -79,7 +79,7 @@ extern "C" {
+ #include "libavutil/stereo3d.h"
+ }
+ 
+-const int MAX_PENDING_FRAMES = 6;
++const int MAX_PENDING_FRAMES = 10;
+ const int PLANE_POOL_LIMIT = 160;
+ const int64_t UPLOAD_STRIP_BYTES = 2 << 20;
+ const int DECODE_WORKER_NICE = 5;
+@@ -306,81 +306,6 @@ static int vpx_open_codec_low_priority(AVCodecContext *p_context, const AVCodec
+ 	return result;
+ }
+ 
+-static bool vpx_nal_is_non_reference(AVCodecID p_codec, const uint8_t *p_header) {
+-	if (p_codec == AV_CODEC_ID_HEVC) {
+-		const int type = (p_header[0] >> 1) & 0x3F;
+-		if (type >= 32) {
+-			return false;
+-		}
+-		return type <= 8 && (type % 2) == 0;
+-	}
+-	if (p_codec == AV_CODEC_ID_H264) {
+-		const int type = p_header[0] & 0x1F;
+-		if (type != 1) {
+-			return false;
+-		}
+-		return ((p_header[0] >> 5) & 0x03) == 0;
+-	}
+-	return false;
+-}
+-
+-static bool vpx_nal_is_slice(AVCodecID p_codec, const uint8_t *p_header) {
+-	if (p_codec == AV_CODEC_ID_HEVC) {
+-		return ((p_header[0] >> 1) & 0x3F) < 32;
+-	}
+-	if (p_codec == AV_CODEC_ID_H264) {
+-		const int type = p_header[0] & 0x1F;
+-		return type == 1 || type == 5;
+-	}
+-	return false;
+-}
+-
+-static bool vpx_packet_is_droppable(const AVPacket *p_packet, AVCodecID p_codec) {
+-	if (p_packet == nullptr || p_packet->data == nullptr || p_packet->size < 6) {
+-		return false;
+-	}
+-	if (p_packet->flags & AV_PKT_FLAG_KEY) {
+-		return false;
+-	}
+-	if (p_packet->flags & AV_PKT_FLAG_DISPOSABLE) {
+-		return true;
+-	}
+-	const uint8_t *data = p_packet->data;
+-	const int size = p_packet->size;
+-	if (data[0] == 0 && data[1] == 0 && (data[2] == 1 || (data[2] == 0 && data[3] == 1))) {
+-		int i = 0;
+-		while (i + 5 < size) {
+-			const bool short_code = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
+-			const bool long_code = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1;
+-			if (!short_code && !long_code) {
+-				i++;
+-				continue;
+-			}
+-			const int header = i + (short_code ? 3 : 4);
+-			if (header >= size) {
+-				break;
+-			}
+-			if (vpx_nal_is_slice(p_codec, data + header)) {
+-				return vpx_nal_is_non_reference(p_codec, data + header);
+-			}
+-			i = header + 1;
+-		}
+-		return false;
+-	}
+-	int offset = 0;
+-	while (offset + 5 <= size) {
+-		const uint32_t length = ((uint32_t)data[offset] << 24) | ((uint32_t)data[offset + 1] << 16) | ((uint32_t)data[offset + 2] << 8) | (uint32_t)data[offset + 3];
+-		if (length == 0 || (int64_t)offset + 4 + (int64_t)length > (int64_t)size) {
+-			return false;
+-		}
+-		if (vpx_nal_is_slice(p_codec, data + offset + 4)) {
+-			return vpx_nal_is_non_reference(p_codec, data + offset + 4);
+-		}
+-		offset += 4 + (int)length;
+-	}
+-	return false;
+-}
+-
+ static int vpx_software_thread_count(AVCodecID p_codec = AV_CODEC_ID_NONE) {
+ 	if (OS::get_singleton()->has_environment("VPX_DECODE_THREADS")) {
+ 		return CLAMP(OS::get_singleton()->get_environment("VPX_DECODE_THREADS").to_int(), 1, 64);
+@@ -389,8 +314,8 @@ static int vpx_software_thread_count(AVCodecID p_codec = AV_CODEC_ID_NONE) {
+ 	if (cores <= 0) {
+ 		return 0;
+ 	}
+-	const int cap = 16;
+-	return MIN(cores >= 8 ? cores + cores / 4 : cores, cap);
++	const int reserve = cores >= 16 ? 4 : (cores >= 8 ? 2 : (cores >= 4 ? 1 : 0));
++	return CLAMP(cores - reserve, 1, 16);
+ }
+ 
+ struct PlaneLayout {
+@@ -419,7 +344,7 @@ static AVPixelFormat hw_pixel_format_for_device(AVHWDeviceType p_type) {
+ 	}
+ }
+ 
+-static AVPixelFormat hw_get_format(AVCodecContext *p_context, const AVPixelFormat *p_formats) {
++AVPixelFormat VideoDecoder::_hw_get_format(AVCodecContext *p_context, const AVPixelFormat *p_formats) {
+ 	AVPixelFormat wanted = AV_PIX_FMT_VAAPI;
+ 	if (p_context->hw_device_ctx != nullptr) {
+ 		wanted = hw_pixel_format_for_device(((AVHWDeviceContext *)p_context->hw_device_ctx->data)->type);
+@@ -429,31 +354,20 @@ static AVPixelFormat hw_get_format(AVCodecContext *p_context, const AVPixelForma
+ 			return *format;
+ 		}
+ 	}
++	if (p_context != nullptr && p_context->opaque != nullptr) {
++		((VideoDecoder *)p_context->opaque)->_note_hw_fallback();
++	}
++	for (const AVPixelFormat *format = p_formats; *format != AV_PIX_FMT_NONE; format++) {
++		if (!is_hardware_pixel_format(*format)) {
++			return *format;
++		}
++	}
+ 	return p_formats[0];
+ }
+ 
+ bool is_hardware_pixel_format(AVPixelFormat p_fmt) {
+-	switch (p_fmt) {
+-		case AV_PIX_FMT_VDPAU:
+-		case AV_PIX_FMT_CUDA:
+-		case AV_PIX_FMT_VAAPI:
+-		case AV_PIX_FMT_DXVA2_VLD:
+-		case AV_PIX_FMT_QSV:
+-		case AV_PIX_FMT_VIDEOTOOLBOX:
+-		case AV_PIX_FMT_D3D11:
+-		case AV_PIX_FMT_D3D11VA_VLD:
+-		case AV_PIX_FMT_DRM_PRIME:
+-		case AV_PIX_FMT_OPENCL:
+-		case AV_PIX_FMT_MEDIACODEC:
+-		case AV_PIX_FMT_VULKAN:
+-		case AV_PIX_FMT_MMAL: {
+-			return true;
+-		}
+-		default: {
+-			return false;
+-		}
+-	}
+-	return false;
++	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(p_fmt);
++	return desc != nullptr && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0;
+ }
+ 
+ int VideoDecoder::_read_packet_callback(void *p_opaque, uint8_t *p_buf, int p_buf_size) {
+@@ -828,6 +742,17 @@ void VideoDecoder::prepare_decoding() {
+ 	} else {
+ 		duration = format_context->duration != AV_NOPTS_VALUE ? MAX(0.0, format_context->duration / (double)AV_TIME_BASE * 1000.0) : 0.0;
+ 	}
++	{
++		std::lock_guard<std::mutex> lk(seek_index_mutex);
++		seek_index.build(format_context, video_stream, duration);
++	}
++	if (!uses_network_io() && !seek_index.is_mov_container() && seek_index.get_keyframe_count() < 2 && duration > 0.0) {
++		const int64_t origin_ts = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
++		if (av_seek_frame(format_context, video_stream->index, origin_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
++			std::lock_guard<std::mutex> lk(seek_index_mutex);
++			seek_index.sync_from_stream(video_stream);
++		}
++	}
+ 
+ 	int audio_stream_index = av_find_best_stream(format_context, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+ 	if (audio_stream_index >= 0) {
+@@ -1063,7 +988,7 @@ bool VideoDecoder::_handle_multiview(Ref<FFmpegFrame> &r_frame, double &r_frame_
+ 	if (!multiview) {
+ 		multiview = true;
+ 		_probe_multiview();
+-		_free_seek_accelerator();
++		seek_accel.release();
+ 		metadata_mutex->lock();
+ 		stream_metadata["multiview"] = true;
+ 		stream_metadata.erase("stereo3d");
+@@ -1155,8 +1080,8 @@ Error VideoDecoder::recreate_codec_context() {
+ 
+ 	video_codec_context->thread_count = vpx_software_thread_count(codec_params.codec_id);
+ 	video_codec_context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+-#ifdef GDEXTENSION
+ 	video_codec_context->opaque = this;
++#ifdef GDEXTENSION
+ 	video_codec_context->get_buffer2 = &VideoDecoder::_get_buffer2;
+ #endif
+ 	color_info.space = codec_params.color_space;
+@@ -1471,375 +1396,6 @@ void VideoDecoder::_queue_poster(double p_time) {
+ 	decoded_frames_mutex->unlock();
+ }
+ 
+-void VideoDecoder::_seek_command(double p_target_timestamp) {
+-	if (io_cancelled.load()) {
+-		return;
+-	}
+-	struct IoScope {
+-		VideoDecoder *decoder;
+-		explicit IoScope(VideoDecoder *p_decoder) : decoder(p_decoder) { decoder->_begin_io(); }
+-		~IoScope() { decoder->_end_io(); }
+-	} io_scope(this);
+-	if (audio_only) {
+-		_seek_audio_only(p_target_timestamp);
+-		return;
+-	}
+-	_apply_stream_requests();
+-	const double latest = latest_seek_msec.get();
+-	if (Math::abs(latest - p_target_timestamp) > 1.0) {
+-		return;
+-	}
+-	p_target_timestamp = latest;
+-
+-	struct DemuxPauseGuard {
+-		VideoDecoder *d;
+-		explicit DemuxPauseGuard(VideoDecoder *p_d) : d(p_d) { d->_demux_pause(); }
+-		~DemuxPauseGuard() { d->_demux_resume(); }
+-	} demux_guard(this);
+-
+-	_drain_retired_frames();
+-	pending_hw_frames.clear();
+-	if (adaptive_tier.load() > 0) {
+-		_apply_adaptive_tier(0);
+-	}
+-	if (video_codec_context != nullptr) {
+-		avcodec_flush_buffers(video_codec_context);
+-	}
+-	if (has_audio && audio_codec_context != nullptr) {
+-		avcodec_flush_buffers(audio_codec_context);
+-	}
+-	tempo_reset = true;
+-
+-	const int64_t start_ts = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
+-	const int64_t target_ts = (int64_t)(p_target_timestamp / video_time_base_in_seconds / 1000.0) + start_ts;
+-	const bool forward = p_target_timestamp >= seek_from_msec.get() - 1.0;
+-	int64_t seek_ts = target_ts;
+-	if (seek_precise) {
+-		skip_output_until_time = p_target_timestamp;
+-	} else {
+-		seek_ts = _keyframe_ts_for_seek(target_ts, forward);
+-		if (!forward) {
+-			const double kf_msec = (seek_ts - start_ts) * video_time_base_in_seconds * 1000.0;
+-			if (kf_msec >= seek_from_msec.get() - 80.0 && seek_ts > start_ts) {
+-				const int64_t prev_ts = _keyframe_ts_for_seek(seek_ts - 1, false);
+-				if (prev_ts < seek_ts) {
+-					seek_ts = prev_ts;
+-				}
+-			}
+-		}
+-		skip_output_until_time = -1.0;
+-	}
+-
+-	seek_issued_usec = vpx_ticks_usec();
+-	seek_first_frame_pending = true;
+-	lag_ema = 0.0;
+-	late_frames = 0;
+-	healthy_frames = 0;
+-	severe_late_frames = 0;
+-	tight_frames = 0;
+-	window_frames = 0;
+-	playback_clock_msec.set(p_target_timestamp);
+-	audio_clock_msec = p_target_timestamp;
+-
+-	if (!seek_precise) {
+-		Ref<DecodedFrame> preview = _cache_get(p_target_timestamp);
+-		if (preview.is_valid()) {
+-			const double preview_t = preview->get_time();
+-			if (Math::abs(preview_t - p_target_timestamp) > 1000.0 || (forward && preview_t < p_target_timestamp - 80.0) || (!forward && preview_t > seek_from_msec.get() - 80.0)) {
+-				preview.unref();
+-			}
+-		}
+-		bool cache_hit = preview.is_valid();
+-		if (!preview.is_valid() && (!forward || seek_ts >= target_ts)) {
+-			preview = _decode_seek_keyframe(seek_ts, forward);
+-		}
+-		if (preview.is_valid() && (Math::abs(preview->get_time() - p_target_timestamp) > 1000.0 || (forward && preview->get_time() < p_target_timestamp - 80.0))) {
+-			preview.unref();
+-			cache_hit = false;
+-		}
+-		if (preview.is_valid() && Math::abs(latest_seek_msec.get() - p_target_timestamp) <= 1.0) {
+-			_cache_put(preview);
+-			preview->set_preview(true);
+-			decoded_frames_mutex->lock();
+-			decoded_frames.push_back(preview);
+-			decoded_frames_mutex->unlock();
+-			last_decoded_frame_time.set(preview->get_time());
+-			// Hold further output until near the scrub target so keyframe dump cannot paint a second jump.
+-			skip_output_until_time = MAX(preview->get_time() + 1.0, p_target_timestamp - 80.0);
+-			seek_first_frame_pending = false;
+-			if (debug_stats) {
+-				print_line(vformat("Seek preview %.2f ms in %.1f ms%s", preview->get_time(), (vpx_ticks_usec() - seek_issued_usec) / 1000.0, cache_hit ? " (cache)" : ""));
+-			}
+-		}
+-	}
+-	if (skip_output_until_time < 0.0) {
+-		skip_output_until_time = p_target_timestamp - 80.0;
+-	}
+-
+-	if (Math::abs(latest_seek_msec.get() - p_target_timestamp) > 1.0) {
+-		return;
+-	}
+-
+-	const bool seek_at_next = forward && seek_ts > target_ts;
+-	const int seek_flags = seek_at_next ? 0 : AVSEEK_FLAG_BACKWARD;
+-	int seek_result = av_seek_frame(format_context, video_stream->index, seek_ts, seek_flags);
+-	if (seek_result < 0) {
+-		const int64_t min_ts = seek_at_next ? seek_ts : INT64_MIN;
+-		const int64_t max_ts = seek_at_next ? INT64_MAX : seek_ts;
+-		seek_result = avformat_seek_file(format_context, video_stream->index, min_ts, seek_ts, max_ts, 0);
+-	}
+-	if (seek_result < 0) {
+-		seek_result = av_seek_frame(format_context, video_stream->index, target_ts, seek_flags);
+-	}
+-	if (seek_result < 0 && forward) {
+-		seek_result = av_seek_frame(format_context, video_stream->index, target_ts, AVSEEK_FLAG_BACKWARD);
+-		if (seek_result >= 0) {
+-			skip_output_until_time = MAX(skip_output_until_time, p_target_timestamp - 1.0);
+-			if (debug_stats) {
+-				print_line(vformat("No keyframe after %.2f s, decoding forward from the previous one", p_target_timestamp / 1000.0));
+-			}
+-		}
+-	}
+-	if (seek_result < 0) {
+-		print_line(vformat("Seek failed: %s", ffmpeg_get_error_message(seek_result)));
+-	}
+-	video_eof = false;
+-	last_video_packet_msec = p_target_timestamp;
+-	multiview_pending.unref();
+-	multiview_pending_view = -1;
+-	if (audio_format_context != nullptr) {
+-		const int64_t audio_start = audio_format_context->start_time != AV_NOPTS_VALUE ? audio_format_context->start_time : 0;
+-		const int64_t audio_ts = (int64_t)(p_target_timestamp * 1000.0) + audio_start;
+-		if (av_seek_frame(audio_format_context, -1, audio_ts, AVSEEK_FLAG_BACKWARD) < 0) {
+-			avformat_seek_file(audio_format_context, -1, INT64_MIN, audio_ts, audio_ts, 0);
+-		}
+-		audio_eof = false;
+-		last_audio_packet_msec = p_target_timestamp - 1000.0;
+-	}
+-
+-	if (Math::abs(latest_seek_msec.get() - p_target_timestamp) > 1.0) {
+-		return;
+-	}
+-
+-	decoder_state = DecoderState::READY;
+-	skip_current_outputs.clear();
+-}
+-
+-int64_t VideoDecoder::_keyframe_ts_for_seek(int64_t p_target_ts, bool p_forward) const {
+-	if (video_stream == nullptr) {
+-		return p_target_ts;
+-	}
+-	const int entries = avformat_index_get_entries_count(video_stream);
+-	const AVIndexEntry *last = entries > 0 ? avformat_index_get_entry(video_stream, entries - 1) : nullptr;
+-	if (last == nullptr || last->timestamp < p_target_ts) {
+-		return p_target_ts;
+-	}
+-	const int flags = p_forward ? 0 : AVSEEK_FLAG_BACKWARD;
+-	const int idx = av_index_search_timestamp(video_stream, p_target_ts, flags);
+-	if (idx >= 0) {
+-		const AVIndexEntry *entry = avformat_index_get_entry(video_stream, idx);
+-		if (entry != nullptr) {
+-			if (!p_forward && entry->timestamp <= p_target_ts) {
+-				return entry->timestamp;
+-			}
+-			if (p_forward && entry->timestamp >= p_target_ts && (entry->timestamp - p_target_ts) * video_time_base_in_seconds * 1000.0 <= 1000.0) {
+-				return entry->timestamp;
+-			}
+-		}
+-	}
+-	if (p_forward) {
+-		const int previous = av_index_search_timestamp(video_stream, p_target_ts, AVSEEK_FLAG_BACKWARD);
+-		if (previous >= 0) {
+-			const AVIndexEntry *entry = avformat_index_get_entry(video_stream, previous);
+-			if (entry != nullptr && entry->timestamp <= p_target_ts) {
+-				return entry->timestamp;
+-			}
+-		}
+-	}
+-	return p_target_ts;
+-}
+-
+-void VideoDecoder::_setup_seek_accelerator() {
+-	if (uses_network_io() || frame_format == FFmpegFrameFormat::RGBA8 || hw_active || seek_codec != nullptr || !_path_uses_native_io(file_path) || video_stream == nullptr) {
+-		return;
+-	}
+-	const AVPixFmtDescriptor *src_desc = av_pix_fmt_desc_get((AVPixelFormat)video_stream->codecpar->format);
+-	if (src_desc != nullptr && (src_desc->log2_chroma_w == 0 || src_desc->log2_chroma_h == 0)) {
+-		return;
+-	}
+-	CharString path_utf8 = file_path.utf8();
+-	AVDictionary *opts = _input_options();
+-	const int open_result = avformat_open_input(&seek_fmt, path_utf8.get_data(), nullptr, &opts);
+-	av_dict_free(&opts);
+-	if (open_result < 0) {
+-		seek_fmt = nullptr;
+-		return;
+-	}
+-	if (avformat_find_stream_info(seek_fmt, nullptr) < 0) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	seek_stream_index = video_stream->index;
+-	if (seek_stream_index < 0 || seek_stream_index >= (int)seek_fmt->nb_streams) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	const AVCodec *decoder = avcodec_find_decoder(seek_fmt->streams[seek_stream_index]->codecpar->codec_id);
+-	if (decoder == nullptr) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	const AVHWDeviceType seek_hw_type =
+-#ifdef _WIN32
+-			AV_HWDEVICE_TYPE_D3D11VA;
+-#else
+-			AV_HWDEVICE_TYPE_VAAPI;
+-#endif
+-	bool can_hw = false;
+-	for (int i = 0;; i++) {
+-		const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
+-		if (config == nullptr) {
+-			break;
+-		}
+-		if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && config->device_type == seek_hw_type) {
+-			can_hw = true;
+-			break;
+-		}
+-	}
+-	if (!can_hw) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	if (av_hwdevice_ctx_create(&seek_hw, seek_hw_type, nullptr, nullptr, 0) < 0) {
+-		seek_hw = nullptr;
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	seek_codec = avcodec_alloc_context3(decoder);
+-	if (seek_codec == nullptr) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	if (avcodec_parameters_to_context(seek_codec, seek_fmt->streams[seek_stream_index]->codecpar) < 0) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	seek_codec->pkt_timebase = seek_fmt->streams[seek_stream_index]->time_base;
+-	seek_codec->hw_device_ctx = av_buffer_ref(seek_hw);
+-	seek_codec->get_format = hw_get_format;
+-	seek_codec->extra_hw_frames = 4;
+-	seek_codec->thread_count = 1;
+-	seek_codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+-	seek_codec->hwaccel_flags = AV_HWACCEL_FLAG_IGNORE_LEVEL;
+-	if (avcodec_open2(seek_codec, decoder, nullptr) < 0) {
+-		_free_seek_accelerator();
+-		return;
+-	}
+-	print_line("VAAPI seek accelerator ready");
+-}
+-
+-void VideoDecoder::_free_seek_accelerator() {
+-	if (seek_codec != nullptr) {
+-		avcodec_free_context(&seek_codec);
+-	}
+-	if (seek_hw != nullptr) {
+-		av_buffer_unref(&seek_hw);
+-	}
+-	if (seek_fmt != nullptr) {
+-		avformat_close_input(&seek_fmt);
+-	}
+-	seek_stream_index = -1;
+-}
+-
+-Ref<DecodedFrame> VideoDecoder::_decode_seek_keyframe(int64_t p_seek_ts, bool p_forward) {
+-	if (seek_codec == nullptr || seek_fmt == nullptr) {
+-		return Ref<DecodedFrame>();
+-	}
+-	avcodec_flush_buffers(seek_codec);
+-	const int seek_flags = p_forward ? 0 : AVSEEK_FLAG_BACKWARD;
+-	int seek_result = av_seek_frame(seek_fmt, seek_stream_index, p_seek_ts, seek_flags);
+-	if (seek_result < 0) {
+-		const int64_t min_ts = p_forward ? p_seek_ts : INT64_MIN;
+-		const int64_t max_ts = p_forward ? INT64_MAX : p_seek_ts;
+-		seek_result = avformat_seek_file(seek_fmt, seek_stream_index, min_ts, p_seek_ts, max_ts, 0);
+-	}
+-	if (seek_result < 0) {
+-		return Ref<DecodedFrame>();
+-	}
+-	AVPacket *packet = av_packet_alloc();
+-	AVFrame *frame = av_frame_alloc();
+-	Ref<DecodedFrame> out;
+-	const AVStream *st = seek_fmt->streams[seek_stream_index];
+-	const int64_t start_ts = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+-	const double tb = st->time_base.num / (double)st->time_base.den;
+-	for (int i = 0; i < 128 && !out.is_valid(); i++) {
+-		if (av_read_frame(seek_fmt, packet) < 0) {
+-			break;
+-		}
+-		if (packet->stream_index != seek_stream_index) {
+-			av_packet_unref(packet);
+-			continue;
+-		}
+-		if (avcodec_send_packet(seek_codec, packet) < 0) {
+-			av_packet_unref(packet);
+-			continue;
+-		}
+-		av_packet_unref(packet);
+-		while (avcodec_receive_frame(seek_codec, frame) == 0) {
+-			int64_t ts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+-			double frame_time = (ts - start_ts) * tb * 1000.0;
+-			if (frame->hw_frames_ctx != nullptr) {
+-				out = _transfer_hw_frame_direct(frame_time, frame);
+-			}
+-			av_frame_unref(frame);
+-			if (out.is_valid()) {
+-				break;
+-			}
+-		}
+-	}
+-	av_packet_free(&packet);
+-	av_frame_free(&frame);
+-	return out;
+-}
+-
+-void VideoDecoder::_cache_put(const Ref<DecodedFrame> &p_frame) {
+-	if (!p_frame.is_valid() || p_frame->is_dmabuf()) {
+-		return;
+-	}
+-	const Vector2i sz = p_frame->get_frame_size();
+-	if ((int64_t)sz.x * (int64_t)sz.y > 4096LL * 2160LL) {
+-		return;
+-	}
+-	const double t = p_frame->get_time();
+-	for (int i = 0; i < kf_cache.size(); i++) {
+-		if (Math::abs(kf_cache[i]->get_time() - t) < 750.0) {
+-			return;
+-		}
+-	}
+-	p_frame->materialize_strips();
+-	p_frame->set_retain_planes(true);
+-	kf_cache.push_back(p_frame);
+-	while (kf_cache.size() > 8) {
+-		Ref<DecodedFrame> old = kf_cache[0];
+-		kf_cache.remove_at(0);
+-		old->set_retain_planes(false);
+-		return_frame(old);
+-	}
+-}
+-
+-Ref<DecodedFrame> VideoDecoder::_cache_get(double p_time_msec) const {
+-	Ref<DecodedFrame> best;
+-	double best_dist = 750.0;
+-	for (int i = 0; i < kf_cache.size(); i++) {
+-		const double dist = Math::abs(kf_cache[i]->get_time() - p_time_msec);
+-		if (dist < best_dist) {
+-			best_dist = dist;
+-			best = kf_cache[i];
+-		}
+-	}
+-	return best;
+-}
+-
+ void VideoDecoder::_drain_retired_frames() {
+ 	Vector<Ref<DecodedFrame>> drop;
+ 	retired_frames_mutex->lock();
+@@ -1976,11 +1532,14 @@ void VideoDecoder::_demux_thread_func(void *p_userdata) {
+ 
+ int VideoDecoder::_demux_pop(AVPacket *p_packet) {
+ 	std::unique_lock<std::mutex> lk(demux_mutex);
+-	if (demux_queue.empty() && demux_status == 0) {
++	if (demux_queue.empty() && demux_status == 0 && !skip_current_outputs.is_set()) {
+ 		demux_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+-			return !demux_queue.empty() || demux_status != 0 || demux_abort.load() || thread_abort.is_set();
++			return !demux_queue.empty() || demux_status != 0 || demux_abort.load() || thread_abort.is_set() || skip_current_outputs.is_set();
+ 		});
+ 	}
++	if (skip_current_outputs.is_set()) {
++		return -EAGAIN;
++	}
+ 	if (!demux_queue.empty()) {
+ 		AVPacket *pkt = demux_queue.front();
+ 		demux_queue.pop_front();
+@@ -2011,26 +1570,46 @@ void VideoDecoder::_thread_func(void *userdata) {
+ 	String video_decoding_str = vformat("Video decoding %d", Thread::get_caller_id());
+ #endif
+ 	CharString str = video_decoding_str.utf8();
+-	decoder->_setup_seek_accelerator();
++	decoder->_configure_seek_accel();
+ 	decoder->_demux_start();
+ 	while (!decoder->thread_abort.is_set()) {
++		decoder->decoder_commands.flush_if_pending();
++		if (decoder->skip_current_outputs.is_set()) {
++			std::unique_lock<std::mutex> lk(decoder->wake_mutex);
++			decoder->wake_cv.wait_for(lk, std::chrono::milliseconds(1), [&]() { return decoder->wake_flag || decoder->thread_abort.is_set(); });
++			decoder->wake_flag = false;
++			continue;
++		}
+ 		decoder->_drain_retired_frames();
+ 		const int switch_request = decoder->backend_switch_request.get();
+ 		if (switch_request != 0) {
+ 			decoder->backend_switch_request.set(0);
+ 			decoder->_switch_decode_backend(switch_request == 1);
++			continue;
+ 		}
+ 		decoder->_apply_stream_requests();
++		if (decoder->reprime_packet != nullptr && !decoder->playback_paused.load()) {
++			AVPacket *rp = decoder->reprime_packet;
++			decoder->reprime_packet = nullptr;
++			if (decoder->video_codec_context != nullptr) {
++				decoder->_send_packet(decoder->video_codec_context, receive_frame, rp);
++			}
++			av_packet_free(&rp);
++		}
+ 		switch (decoder->decoder_state) {
+ 			case READY:
+ 			case RUNNING: {
+ 				bool needs_frame = false;
+-				if (decoder->audio_only) {
++				if (decoder->playback_paused.load() && decoder->first_frame_emitted && !decoder->seek_first_frame_pending) {
++					needs_frame = false;
++				} else if (decoder->audio_only) {
+ 					decoder->audio_buffer_mutex->lock();
+ 					needs_frame = decoder->decoded_audio_frames.size() < 48;
+ 					decoder->audio_buffer_mutex->unlock();
+ 				} else {
+-					const int limit = (decoder->dmabuf_import && decoder->cached_video_width.load() >= 4096) ? 4 : MAX_PENDING_FRAMES;
++					const bool heavy_dmabuf = decoder->dmabuf_import && decoder->cached_video_width.load() >= 4096;
++					const bool active_seek = heavy_dmabuf && decoder->last_seek_done_usec > 0 && (vpx_ticks_usec() - decoder->last_seek_done_usec) < 1000000ull;
++					const int limit = heavy_dmabuf ? (active_seek ? 2 : 4) : MAX_PENDING_FRAMES;
+ 					decoder->decoded_frames_mutex->lock();
+ 					needs_frame = decoder->decoded_frames.size() < limit;
+ 					decoder->decoded_frames_mutex->unlock();
+@@ -2045,14 +1624,16 @@ void VideoDecoder::_thread_func(void *userdata) {
+ 					decoder->decoder_state = DecoderState::READY;
+ 					const uint64_t sleep_start = vpx_ticks_usec();
+ 					std::unique_lock<std::mutex> lk(decoder->wake_mutex);
+-					decoder->wake_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() { return decoder->wake_flag || decoder->thread_abort.is_set(); });
++					decoder->wake_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() { return decoder->wake_flag || decoder->thread_abort.is_set() || decoder->skip_current_outputs.is_set(); });
+ 					decoder->wake_flag = false;
+ 					decoder->idle_window_usec += vpx_ticks_usec() - sleep_start;
+ 				}
+ 			} break;
+ 			case FAULTED:
+ 			case END_OF_STREAM: {
+-				OS::get_singleton()->delay_usec(5000);
++				std::unique_lock<std::mutex> lk(decoder->wake_mutex);
++				decoder->wake_cv.wait_for(lk, std::chrono::milliseconds(5), [&]() { return decoder->wake_flag || decoder->thread_abort.is_set() || decoder->skip_current_outputs.is_set(); });
++				decoder->wake_flag = false;
+ 			} break;
+ 			default: {
+ 				ERR_PRINT("Invalid decoder state");
+@@ -2124,7 +1705,24 @@ void VideoDecoder::_decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_fra
+ 			const double msec = (p_packet->pts - start) * av_q2d(stream->time_base) * 1000.0;
+ 			(codec_ctx == video_codec_context ? last_video_packet_msec : last_audio_packet_msec) = msec;
+ 		}
+-		if (codec_ctx != nullptr) {
++		if (codec_ctx == video_codec_context && (p_packet->flags & AV_PKT_FLAG_KEY)) {
++			std::lock_guard<std::mutex> lk(seek_index_mutex);
++			seek_index.note_packet(p_packet);
++		}
++		bool skip_audio_preroll = false;
++		if (!audio_only && codec_ctx == audio_codec_context && skip_output_until_time > 0.0) {
++			const int64_t ats = p_packet->pts != AV_NOPTS_VALUE ? p_packet->pts : p_packet->dts;
++			if (ats != AV_NOPTS_VALUE && audio_stream != nullptr) {
++				const int64_t astart = audio_stream->start_time != AV_NOPTS_VALUE ? audio_stream->start_time : 0;
++				const double amsec = (ats - astart) * audio_time_base_in_seconds * 1000.0;
++				skip_audio_preroll = amsec < skip_output_until_time - 120.0;
++			}
++		}
++		if (skip_current_outputs.is_set()) {
++			av_packet_unref(p_packet);
++			return;
++		}
++		if (codec_ctx != nullptr && !skip_audio_preroll) {
+ 			_send_packet(codec_ctx, p_receive_frame, p_packet);
+ 		} else if (!from_external_audio && subtitle_stream && subtitle_codec_context && p_packet->stream_index == subtitle_stream->index) {
+ 			_decode_subtitle_packet(p_packet);
+@@ -2185,10 +1783,13 @@ int VideoDecoder::_send_packet(AVCodecContext *p_codec_context, AVFrame *p_recei
+ 	ZoneScopedN("Video/audio decoder send packet");
+ 	// send the packet for decoding.
+ 	int send_packet_result;
++	if (p_codec_context == video_codec_context && skip_current_outputs.is_set()) {
++		return 0;
++	}
+ 	if (p_codec_context == video_codec_context && p_packet != nullptr) {
+ 		const AVCodecID cid = video_codec_context->codec_id;
+ 		const bool nal_parsed = (cid == AV_CODEC_ID_H264 || cid == AV_CODEC_ID_HEVC);
+-		const bool droppable = vpx_packet_is_droppable(p_packet, cid);
++		const bool droppable = vpx_seek_packet_droppable(p_packet, cid, seek_index.get_nal_length_size());
+ 		if (nal_parsed || droppable) {
+ 			droppable_share += ((droppable ? 1.0 : 0.0) - droppable_share) * 0.01;
+ 		}
+@@ -2203,14 +1804,15 @@ int VideoDecoder::_send_packet(AVCodecContext *p_codec_context, AVFrame *p_recei
+ 			drop_accum = 0.0;
+ 		}
+ 		bool skip_send = false;
+-		if (!drop && skip_output_until_time > 0.0 && p_packet->pts != AV_NOPTS_VALUE) {
++		const int64_t pkt_ts = p_packet->pts != AV_NOPTS_VALUE ? p_packet->pts : p_packet->dts;
++		if (!drop && skip_output_until_time > 0.0 && pkt_ts != AV_NOPTS_VALUE) {
+ 			const int64_t video_origin = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
+-			const double packet_time = (p_packet->pts - video_origin) * video_time_base_in_seconds * 1000.0;
++			const double packet_time = (pkt_ts - video_origin) * video_time_base_in_seconds * 1000.0;
+ 			if (droppable) {
+ 				drop = packet_time < skip_output_until_time;
+-				skip_send = packet_time < skip_output_until_time - 20.0;
++				skip_send = packet_time < skip_output_until_time - 1.0;
+ 			} else {
+-				drop = packet_time < skip_output_until_time - 120.0;
++				drop = packet_time < skip_output_until_time - 1.0;
+ 			}
+ 		} else if (drop && droppable) {
+ 			skip_send = true;
+@@ -2218,6 +1820,9 @@ int VideoDecoder::_send_packet(AVCodecContext *p_codec_context, AVFrame *p_recei
+ 		if (skip_send) {
+ 			return 0;
+ 		}
++		if (!hw_active) {
++			sw_codec_dirty = true;
++		}
+ 		p_codec_context->skip_frame = drop ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+ 		p_codec_context->skip_loop_filter = (AVDiscard)_loop_filter_discard();
+ 	}
+@@ -2289,8 +1894,12 @@ void VideoDecoder::_switch_decode_backend(bool p_to_software) {
+ 	force_hardware = !p_to_software;
+ 	hw_active = false;
+ 	dmabuf_import = false;
+-	dmabuf_reported = false;
++	dmabuf_reported.store(false);
+ 	saturated_since_usec = 0;
++	if (reprime_packet != nullptr) {
++		av_packet_free(&reprime_packet);
++	}
++	seek_accel.release();
+ 
+ 	AVCodecParameters codec_params = *video_stream->codecpar;
+ 	const AVCodec *decoder = forced_video_codec;
+@@ -2322,8 +1931,8 @@ void VideoDecoder::_switch_decode_backend(bool p_to_software) {
+ 	}
+ 	video_codec_context->thread_count = vpx_software_thread_count(codec_params.codec_id);
+ 	video_codec_context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+-#ifdef GDEXTENSION
+ 	video_codec_context->opaque = this;
++#ifdef GDEXTENSION
+ 	video_codec_context->get_buffer2 = &VideoDecoder::_get_buffer2;
+ #endif
+ 	_setup_hw_decoding(decoder);
+@@ -2338,19 +1947,22 @@ void VideoDecoder::_switch_decode_backend(bool p_to_software) {
+ 	cached_video_height.store(video_codec_context->height);
+ 	multiview_pending.unref();
+ 	multiview_pending_view = -1;
+-	print_line(vformat("[VPX] switching to %s decoding: the current decoder cannot keep up", p_to_software ? "software" : "hardware"));
++	print_line(vformat("[VPX] switching to %s decoding: %s", p_to_software ? "software" : "hardware", (p_to_software && hw_unsupported.load(std::memory_order_acquire)) ? "hardware decoder does not support this stream" : "the current decoder cannot keep up"));
+ 	_apply_adaptive_tier(0);
+ 	tier_hold_usec[1] = 10000000ull;
+ 	tier_hold_usec[2] = 10000000ull;
+ 	tier_hold_until_usec[1] = 0;
+ 	tier_hold_until_usec[2] = 0;
+ 	lag_ema = 0.0;
+-	seek(resume_msec);
++	_configure_seek_accel();
++	if (can_seek()) {
++		seek(resume_msec);
++	}
+ }
+ 
+ bool VideoDecoder::_hw_decoding_wanted() const {
+ 	OS *os = OS::get_singleton();
+-	if (force_software) {
++	if (force_software || hw_unsupported.load(std::memory_order_acquire)) {
+ 		return false;
+ 	}
+ 	if (os->has_environment("VPX_SOFTWARE_DECODE")) {
+@@ -2391,10 +2003,11 @@ void VideoDecoder::_apply_adaptive_tier(int p_tier) {
+ 	}
+ 	video_codec_context->skip_loop_filter = (AVDiscard)_loop_filter_discard();
+ 	video_codec_context->skip_frame = AVDISCARD_DEFAULT;
+-	drop_ratio = p_tier >= 2 ? (hw_active ? 0.10 : 0.25) : 0.0;
++	drop_ratio = p_tier >= 2 ? (hw_active ? 0.10 : 0.20) : 0.0;
+ 	drop_accum = 0.0;
+ 	drop_window_lag = lag_ema;
+ 	drop_window_usec = 0;
++	drop_hold_until_usec = p_tier >= 2 ? vpx_ticks_usec() + 3000000ull : 0;
+ 	drop_idle_since_usec = 0;
+ 	idle_window_usec = 0;
+ 	busy_window_usec = 0;
+@@ -2441,6 +2054,7 @@ void VideoDecoder::_update_adaptive_tier(double p_frame_time) {
+ 		lag_ema_at_settle = lag_ema;
+ 	}
+ 	const bool drops_stopped = tier < 2 || (drop_ratio <= 0.0 && drop_idle_since_usec != 0 && now - drop_idle_since_usec >= 3000000ull);
++	const bool tier1_noop = hw_active || smooth_decode.load();
+ 	bool escalate = false;
+ 	int next_tier = tier + 1;
+ 	if (tier == 0) {
+@@ -2450,10 +2064,12 @@ void VideoDecoder::_update_adaptive_tier(double p_frame_time) {
+ 			next_tier = 2;
+ 		} else {
+ 			escalate = late_frames >= 30 || severe_late_frames >= 5 || tight_frames >= 60;
++			next_tier = tier1_noop ? 2 : 1;
+ 		}
+ 	} else if (tier == 1) {
+ 		const bool recovering = lag_ema < lag_ema_at_settle - period * 2.0;
+-		escalate = settled && late_frames >= 30 && lag_ema > period * 3.0 && !recovering;
++		const bool fast_escalate = now >= tier_applied_usec + 2000000ull && lag_ema > period * 6.0 && !recovering;
++		escalate = (fast_escalate || (settled && late_frames >= 30 && lag_ema > period * 3.0)) && !recovering;
+ 	}
+ 	if (escalate) {
+ 		const int next = next_tier;
+@@ -2466,7 +2082,7 @@ void VideoDecoder::_update_adaptive_tier(double p_frame_time) {
+ 		tier_trial = false;
+ 		print_line(vformat("[VPX] decoder %.0f ms behind: %s for at least %d s", lag_ema, next == 1 ? (loop_filter_skip_invisible ? "skipping the loop filter" : "skipping the loop filter on non-reference frames") : "dropping non-reference frames", (int)(tier_hold_usec[next] / 1000000ull)));
+ 	} else if (tier > 0 && drops_stopped && healthy_frames >= (int)(fps * 4.0) && now >= tier_hold_until_usec[tier] && (tier == 2 || tier_hold_usec[1] <= 20000000ull)) {
+-		const int prev = (hw_active && tier == 2) ? 0 : tier - 1;
++		const int prev = (tier1_noop && tier == 2) ? 0 : tier - 1;
+ 		tier_left_usec[tier] = now;
+ 		_apply_adaptive_tier(prev);
+ 		lag_ema_at_settle = 0.0;
+@@ -2478,9 +2094,10 @@ void VideoDecoder::_update_adaptive_tier(double p_frame_time) {
+ void VideoDecoder::_update_drop_ratio(double p_period, uint64_t p_now) {
+ 	if (drop_window_usec == 0) {
+ 		drop_window_usec = p_now;
++		drop_window_lag = lag_ema;
+ 		return;
+ 	}
+-	if (p_now - drop_window_usec < 750000ull) {
++	if (p_now - drop_window_usec < 500000ull) {
+ 		return;
+ 	}
+ 	const uint64_t measured = idle_window_usec + busy_window_usec;
+@@ -2488,18 +2105,26 @@ void VideoDecoder::_update_drop_ratio(double p_period, uint64_t p_now) {
+ 	idle_window_usec = 0;
+ 	busy_window_usec = 0;
+ 	drop_window_usec = p_now;
+-	const bool recovering = lag_ema < p_period * 12.0 && lag_ema < drop_window_lag - p_period * 2.0;
++	const double lag_delta = lag_ema - drop_window_lag;
+ 	drop_window_lag = lag_ema;
++	decoded_frames_mutex->lock();
++	const int pending = decoded_frames.size();
++	decoded_frames_mutex->unlock();
++	const int queue_cap = (dmabuf_import && cached_video_width.load() >= 4096) ? 4 : MAX_PENDING_FRAMES;
++	const bool queue_full = pending >= MAX(queue_cap - 2, 1);
++	const bool queue_low = pending <= (queue_cap > 4 ? 2 : 0);
+ 	const double max_ratio = MAX(droppable_share * 0.95, 0.05);
+-	const bool falling_behind = lag_ema > -p_period && !recovering;
+-	if (falling_behind && lag_ema > p_period * 12.0 && drop_ratio < max_ratio * 0.6) {
+-		drop_ratio = MIN(drop_ratio + 0.06, max_ratio * 0.6);
+-	} else if (falling_behind) {
++	const bool shrinking = lag_delta < -p_period * 0.25;
++	const bool rising = lag_delta > p_period * 0.35;
++	if (lag_ema > p_period * 6.0 && !shrinking) {
++		drop_ratio = MIN(drop_ratio + (rising ? 0.04 : 0.02), max_ratio);
++		drop_hold_until_usec = p_now + 3000000ull;
++	} else if ((queue_low && rising) || (pending == 0 && lag_ema > -p_period * 2.0 && !shrinking) || (lag_ema > p_period * 1.0 && !shrinking)) {
+ 		drop_ratio = MIN(drop_ratio + 0.02, max_ratio);
+-	} else if (lag_ema < -p_period * 2.5 && idle_share > 0.08) {
+-		drop_ratio = MAX(drop_ratio - 0.04, 0.0);
+-	} else if (lag_ema < -p_period * 1.5) {
+-		drop_ratio = MAX(drop_ratio - 0.02, 0.0);
++		drop_hold_until_usec = p_now + 3000000ull;
++	} else if (p_now >= drop_hold_until_usec && queue_full && idle_share > 0.25 && lag_delta <= 0.0) {
++		drop_ratio = MAX(drop_ratio - (idle_share > 0.50 ? 0.02 : 0.01), 0.0);
++		drop_hold_until_usec = p_now + 1500000ull;
+ 	}
+ 	if (drop_ratio > 0.0) {
+ 		drop_idle_since_usec = 0;
+@@ -2590,7 +2215,7 @@ void VideoDecoder::_setup_hw_decoding(const AVCodec *p_decoder) {
+ 			hw_device_type = type;
+ 		}
+ 		video_codec_context->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+-		video_codec_context->get_format = hw_get_format;
++		video_codec_context->get_format = &VideoDecoder::_hw_get_format;
+ 		video_codec_context->extra_hw_frames = 8;
+ 		video_codec_context->hwaccel_flags = AV_HWACCEL_FLAG_IGNORE_LEVEL;
+ 		hw_active = true;
+@@ -2609,6 +2234,9 @@ void VideoDecoder::_setup_hw_decoding(const AVCodec *p_decoder) {
+ 
+ Ref<FFmpegFrame> VideoDecoder::_transfer_hw_frame(Ref<FFmpegFrame> p_frame) {
+ 	ZoneScopedN("Video decoder hw transfer");
++	if (!p_frame.is_valid() || p_frame->get_frame()->hw_frames_ctx == nullptr) {
++		return Ref<FFmpegFrame>();
++	}
+ 	Ref<FFmpegFrame> sw_frame;
+ 	sw_frame.instantiate();
+ 	AVFrame *dst = sw_frame->get_frame();
+@@ -2647,6 +2275,9 @@ Ref<FFmpegFrame> VideoDecoder::_transfer_hw_frame(Ref<FFmpegFrame> p_frame) {
+ }
+ 
+ void VideoDecoder::_emit_planar_frame(double frame_time, Ref<FFmpegFrame> frame) {
++	if (skip_current_outputs.is_set()) {
++		return;
++	}
+ 	uint64_t stage_start = debug_stats ? vpx_ticks_usec() : 0;
+ 	_update_color_info(frame->get_frame());
+ 	Ref<DecodedFrame> planar_frame;
+@@ -2683,25 +2314,29 @@ void VideoDecoder::_emit_planar_frame(double frame_time, Ref<FFmpegFrame> frame)
+ 		stat_frames++;
+ 		_report_stats();
+ 	}
++	const bool is_kf = (frame->get_frame()->flags & AV_FRAME_FLAG_KEY) != 0;
++	if (planar_frame.is_valid()) {
++		planar_frame->set_keyframe(is_kf);
++	}
+ 	if (!planar_frame.is_valid()) {
+ 		return;
+ 	}
+-	bool should_cache = false;
+ 	decoded_frames_mutex->lock();
+ 	if (!skip_current_outputs.is_set()) {
+-		decoded_frames.push_back(planar_frame);
++		first_frame_emitted = true;
+ 		if (seek_first_frame_pending) {
+ 			seek_first_frame_pending = false;
+-			should_cache = true;
+-			if (debug_stats) {
+-				print_line(vformat("Seek first frame at %.2f ms, decode %.1f ms", planar_frame->get_time(), (vpx_ticks_usec() - seek_issued_usec) / 1000.0));
++			const uint64_t now_usec = vpx_ticks_usec();
++			last_seek_done_usec = now_usec;
++			planar_frame->set_seek_result(true);
++			planar_frame->set_seek_snap(seek_snap_pending.exchange(false));
++			if (debug_stats || seek_profile) {
++				print_line(vformat("Seek first frame at %.2f ms, decode %.1f ms", planar_frame->get_time(), (now_usec - seek_issued_usec) / 1000.0));
+ 			}
+ 		}
++		decoded_frames.push_back(planar_frame);
+ 	}
+ 	decoded_frames_mutex->unlock();
+-	if (should_cache) {
+-		_cache_put(planar_frame);
+-	}
+ }
+ 
+ void VideoDecoder::_drain_pending_hw_frames() {
+@@ -2717,6 +2352,9 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
+ 	Ref<Image> image;
+ 	PackedByteArray unwrapped_frame;
+ 	while (true) {
++		if (skip_current_outputs.is_set()) {
++			break;
++		}
+ 		ZoneScopedN("Video decoder read decoded frame");
+ 		int receive_frame_result = avcodec_receive_frame(video_codec_context, p_received_frame);
+ 
+@@ -2740,15 +2378,20 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
+ 		double frame_time = frame_timestamp != AV_NOPTS_VALUE ? (frame_timestamp - video_origin) * video_time_base_in_seconds * 1000.0 : last_decoded_frame_time.get();
+ 
+ 		if (skip_output_until_time > frame_time || skip_current_outputs.is_set()) {
++			decoded_cursor_msec.set(frame_time);
+ 			_check_frame_metadata(p_received_frame);
+ 			continue;
+ 		}
++		decoded_cursor_msec.set(frame_time);
+ 
+ 		Ref<FFmpegFrame> frame;
+ 		frame.instantiate();
+ 		av_frame_move_ref(frame->get_frame(), p_received_frame);
+ 
+ 		_check_frame_metadata(frame->get_frame());
++		if (hw_active && frame->get_frame()->hw_frames_ctx == nullptr && !is_hardware_pixel_format((AVPixelFormat)frame->get_frame()->format)) {
++			_note_hw_fallback();
++		}
+ 		if (hw_active && !multiview_probe_done) {
+ 			_probe_multiview();
+ 		}
+@@ -2758,9 +2401,14 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
+ 
+ 		if (frame_format != FFmpegFrameFormat::RGBA8) {
+ 			if (frame->get_frame()->hw_frames_ctx != nullptr && !seek_first_frame_pending) {
+-				const int lag_limit = dmabuf_import ? HW_MAP_LAG_DMABUF : HW_MAP_LAG;
++				const bool heavy_dmabuf = dmabuf_import && cached_video_width.load() >= 4096;
++				const bool active_seek = heavy_dmabuf && last_seek_done_usec > 0 && (vpx_ticks_usec() - last_seek_done_usec) < 1000000ull;
++				const int lag_limit = dmabuf_import ? (hw_map_lag_override > 0 ? hw_map_lag_override : (active_seek ? 1 : hw_map_lag_dmabuf)) : HW_MAP_LAG;
+ 				pending_hw_frames.push_back(PendingHwFrame{ frame, frame_time });
+ 				while (pending_hw_frames.size() > lag_limit) {
++					if (skip_current_outputs.is_set()) {
++						break;
++					}
+ 					PendingHwFrame oldest = pending_hw_frames[0];
+ 					pending_hw_frames.remove_at(0);
+ 					if (last_decoded_frame_time.get() > 1.0) {
+@@ -3167,9 +2815,9 @@ void VideoDecoder::_update_color_info(const AVFrame *p_frame) {
+ 	color_info_from_frame.set();
+ }
+ 
+-Ref<DecodedFrame> VideoDecoder::_map_hw_frame_dmabuf(double p_frame_time, const Ref<FFmpegFrame> &p_hw_frame) {
++Ref<DecodedFrame> VideoDecoder::_map_hw_frame_dmabuf(double p_frame_time, const Ref<FFmpegFrame> &p_hw_frame, bool p_force_allow) {
+ 	ZoneScopedN("Video decoder dma-buf map");
+-	if (!dmabuf_import || dmabuf_force_off.load() || vpx_dmabuf_import_broken() || p_hw_frame->get_frame()->hw_frames_ctx == nullptr) {
++	if ((!dmabuf_import && !p_force_allow) || dmabuf_force_off.load() || vpx_dmabuf_import_broken() || p_hw_frame->get_frame()->hw_frames_ctx == nullptr) {
+ 		return Ref<DecodedFrame>();
+ 	}
+ 	const AVHWFramesContext *frames = (const AVHWFramesContext *)p_hw_frame->get_frame()->hw_frames_ctx->data;
+@@ -3183,8 +2831,7 @@ Ref<DecodedFrame> VideoDecoder::_map_hw_frame_dmabuf(double p_frame_time, const
+ 	mapped->format = AV_PIX_FMT_DRM_PRIME;
+ 	const int map_result = av_hwframe_map(mapped, p_hw_frame->get_frame(), AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+ 	if (map_result < 0) {
+-		if (!dmabuf_reported) {
+-			dmabuf_reported = true;
++		if (!dmabuf_reported.exchange(true)) {
+ 			print_line(vformat("zero-copy unavailable: dma-buf export failed (%s)", ffmpeg_get_error_message(map_result)));
+ 		}
+ 		dmabuf_import = false;
+@@ -3216,8 +2863,7 @@ Ref<DecodedFrame> VideoDecoder::_map_hw_frame_dmabuf(double p_frame_time, const
+ 	out_frame->set_sample_scale(layout.sample_scale);
+ 	out_frame->set_frame_size(Vector2i(p_hw_frame->get_frame()->width, p_hw_frame->get_frame()->height));
+ 	out_frame->set_chroma_size(Vector2i(AV_CEIL_RSHIFT(p_hw_frame->get_frame()->width, layout.log2_chroma_w), AV_CEIL_RSHIFT(p_hw_frame->get_frame()->height, layout.log2_chroma_h)));
+-	if (!dmabuf_reported) {
+-		dmabuf_reported = true;
++	if (!dmabuf_reported.exchange(true)) {
+ 		print_line("zero-copy: sampling hardware frames straight from VRAM");
+ 	}
+ 	return out_frame;
+@@ -3225,6 +2871,9 @@ Ref<DecodedFrame> VideoDecoder::_map_hw_frame_dmabuf(double p_frame_time, const
+ 
+ Ref<DecodedFrame> VideoDecoder::_transfer_hw_frame_direct(double p_frame_time, const AVFrame *p_hw_frame) {
+ 	ZoneScopedN("Video decoder hw transfer direct");
++	if (p_hw_frame == nullptr || p_hw_frame->hw_frames_ctx == nullptr) {
++		return Ref<DecodedFrame>();
++	}
+ 	AVPixelFormat *formats = nullptr;
+ 	if (av_hwframe_transfer_get_formats(p_hw_frame->hw_frames_ctx, AV_HWFRAME_TRANSFER_DIRECTION_FROM, &formats, 0) < 0 || formats == nullptr) {
+ 		return Ref<DecodedFrame>();
+@@ -3368,102 +3017,6 @@ Ref<DecodedFrame> VideoDecoder::_transfer_hw_frame_direct(double p_frame_time, c
+ 	return out_frame;
+ }
+ 
+-void VideoDecoder::_fill_plane_strips(Ref<DecodedFrame> p_out, int p_plane, const uint8_t *p_src, int p_row_bytes, int p_rows) {
+-	const int strip_count = MAX(1, (int)(((int64_t)p_row_bytes * p_rows + UPLOAD_STRIP_BYTES - 1) / UPLOAD_STRIP_BYTES));
+-	const int strip_rows = (p_rows + strip_count - 1) / strip_count;
+-	Vector<PackedByteArray> strips;
+-	for (int strip_i = 0; strip_i < strip_count; strip_i++) {
+-		PackedByteArray strip = _acquire_plane((int64_t)p_row_bytes * strip_rows);
+-		const int first_row = strip_i * strip_rows;
+-		const int strip_row_count = MIN(strip_rows, p_rows - first_row);
+-		memcpy(strip.ptrw(), p_src + (size_t)first_row * p_row_bytes, (size_t)p_row_bytes * strip_row_count);
+-		strips.push_back(strip);
+-	}
+-	p_out->set_yuv_strips(p_plane, strips, strip_rows);
+-}
+-
+-static PackedByteArray _concat_plane_strips(const Vector<PackedByteArray> &p_strips) {
+-	if (p_strips.size() == 1) {
+-		return p_strips[0];
+-	}
+-	int64_t total = 0;
+-	for (int i = 0; i < p_strips.size(); i++) {
+-		total += p_strips[i].size();
+-	}
+-	PackedByteArray out;
+-	out.resize(total);
+-	uint8_t *dst = out.ptrw();
+-	int64_t offset = 0;
+-	for (int i = 0; i < p_strips.size(); i++) {
+-		memcpy(dst + offset, p_strips[i].ptr(), p_strips[i].size());
+-		offset += p_strips[i].size();
+-	}
+-	return out;
+-}
+-
+-Ref<DecodedFrame> VideoDecoder::_preview_to_decoder_layout(Ref<DecodedFrame> p_frame) {
+-	if (!p_frame.is_valid()) {
+-		return p_frame;
+-	}
+-	const FFmpegFrameFormat src = p_frame->get_format();
+-	if (src != FFmpegFrameFormat::NV12 && src != FFmpegFrameFormat::P016) {
+-		return p_frame;
+-	}
+-	if (frame_format == FFmpegFrameFormat::NV12 || frame_format == FFmpegFrameFormat::P016) {
+-		return p_frame;
+-	}
+-	const Vector2i size = get_size();
+-	const int width = size.x;
+-	const int height = size.y;
+-	if (width <= 0 || height <= 0) {
+-		return p_frame;
+-	}
+-	const Vector<PackedByteArray> &y_src = p_frame->get_yuv_strips(0);
+-	const Vector<PackedByteArray> &uv_src = p_frame->get_yuv_strips(1);
+-	if (y_src.is_empty() || uv_src.is_empty()) {
+-		return p_frame;
+-	}
+-	const int bpp = src == FFmpegFrameFormat::P016 ? 2 : 1;
+-	const int chroma_w = (width + 1) / 2;
+-	const int chroma_h = (height + 1) / 2;
+-	const int chroma_pixels = chroma_w * chroma_h;
+-	PackedByteArray y_plane = _concat_plane_strips(y_src);
+-	PackedByteArray uv_plane = _concat_plane_strips(uv_src);
+-	if (y_plane.size() < (int64_t)width * height * bpp || uv_plane.size() < (int64_t)chroma_pixels * bpp * 2) {
+-		return p_frame;
+-	}
+-	PackedByteArray u_plane = _acquire_plane((int64_t)chroma_pixels * bpp);
+-	PackedByteArray v_plane = _acquire_plane((int64_t)chroma_pixels * bpp);
+-	const uint8_t *uv = uv_plane.ptr();
+-	uint8_t *u = u_plane.ptrw();
+-	uint8_t *v = v_plane.ptrw();
+-	if (bpp == 1) {
+-		for (int i = 0; i < chroma_pixels; i++) {
+-			u[i] = uv[i * 2];
+-			v[i] = uv[i * 2 + 1];
+-		}
+-	} else {
+-		for (int i = 0; i < chroma_pixels; i++) {
+-			u[i * 2] = uv[i * 4];
+-			u[i * 2 + 1] = uv[i * 4 + 1];
+-			v[i * 2] = uv[i * 4 + 2];
+-			v[i * 2 + 1] = uv[i * 4 + 3];
+-		}
+-	}
+-	Ref<DecodedFrame> out = memnew(DecodedFrame(p_frame->get_time(), Ref<Image>()));
+-	_fill_plane_strips(out, 0, y_plane.ptr(), width * bpp, height);
+-	_fill_plane_strips(out, 1, u, chroma_w * bpp, chroma_h);
+-	_fill_plane_strips(out, 2, v, chroma_w * bpp, chroma_h);
+-	out->set_format(bpp == 2 ? FFmpegFrameFormat::YUV420P16 : FFmpegFrameFormat::YUV420P);
+-	out->set_bytes_per_sample(bpp);
+-	out->set_sample_scale(p_frame->get_sample_scale());
+-	out->set_frame_size(size);
+-	if (!p_frame->get_retain_planes()) {
+-		return_frame(p_frame);
+-	}
+-	return out;
+-}
+-
+ Ref<DecodedFrame> VideoDecoder::_frame_to_planes(double p_frame_time, Ref<FFmpegFrame> p_frame) {
+ 	PlaneLayout layout = _layout_for_pixel_format((AVPixelFormat)p_frame->get_frame()->format);
+ 	if (!layout.direct) {
+@@ -3906,7 +3459,16 @@ Dictionary VideoDecoder::get_visualizer_state(double p_time, bool p_stereo) {
+ }
+ #endif
+ 
+-void VideoDecoder::seek(double p_time, bool p_wait) {
++void VideoDecoder::set_paused(bool p_paused) {
++	const bool prev = playback_paused.exchange(p_paused);
++	if (prev && !p_paused) {
++		_wake_decoder();
++	}
++}
++
++void VideoDecoder::seek(double p_time, bool p_wait, double p_skip_after_msec) {
++	seek_request_usec.store(vpx_ticks_usec());
++	skip_after_seek_msec.store(p_skip_after_msec);
+ 	Vector<Ref<DecodedFrame>> old_frames;
+ 	Vector<Ref<DecodedAudioFrame>> old_audio;
+ #ifdef GDEXTENSION
+@@ -3923,12 +3485,18 @@ void VideoDecoder::seek(double p_time, bool p_wait) {
+ 	old_resonance.swap(resonance_frames);
+ #endif
+ 
+-	seek_from_msec.set(skip_current_outputs.is_set() ? seek_from_msec.get() : last_decoded_frame_time.get());
++	const uint64_t gen = seek_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
++	const double from_base = decoded_cursor_msec.get() >= 0.0 ? decoded_cursor_msec.get() : last_decoded_frame_time.get();
++	seek_from_msec.set(skip_current_outputs.is_set() ? seek_from_msec.get() : from_base);
+ 	latest_seek_msec.set(p_time);
+ 	last_decoded_frame_time.set(p_time);
+ 	skip_current_outputs.set();
+ 	decoded_frames_mutex->unlock();
+ 	audio_buffer_mutex->unlock();
++	if (!p_wait && p_skip_after_msec < 0.0) {
++		_try_submit_async_seek(gen, p_time);
++	}
++	demux_cv.notify_all();
+ 	if (!old_frames.is_empty()) {
+ 		retired_frames_mutex->lock();
+ 		for (int i = 0; i < old_frames.size(); i++) {
+@@ -4111,7 +3679,12 @@ VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
+ 		file_path = p_file->get_path();
+ 	}
+ 	debug_stats = OS::get_singleton()->has_environment("VPX_DEBUG");
++	seek_profile = OS::get_singleton()->has_environment("VPX_SEEK_PROFILE");
+ 	seek_precise = OS::get_singleton()->has_environment("VPX_SEEK_PRECISE");
++	if (OS::get_singleton()->has_environment("VPX_HW_MAP_LAG")) {
++		hw_map_lag_override = CLAMP(OS::get_singleton()->get_environment("VPX_HW_MAP_LAG").to_int(), 1, 4);
++		hw_map_lag_dmabuf = hw_map_lag_override;
++	}
+ 	available_textures_mutex.instantiate();
+ 	scaler_frames_mutex.instantiate();
+ 	decoded_frames_mutex.instantiate();
+@@ -4124,23 +3697,25 @@ VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
+ 
+ VideoDecoder::~VideoDecoder() {
+ 	cancel_io();
++	seek_gen.fetch_add(1, std::memory_order_acq_rel);
+ 	if (open_thread.joinable()) {
+ 		open_thread.join();
+ 	}
+ 	if (thread != nullptr) {
+ 		thread_abort.set_to(true);
++		seek_accel.release();
+ 		_wake_decoder();
+ 		thread->join();
+ 		memdelete(thread);
++	} else {
++		seek_accel.release();
+ 	}
+ 	_demux_stop();
+ 	_drain_retired_frames();
+ 
+-	for (int i = 0; i < kf_cache.size(); i++) {
+-		kf_cache[i]->set_retain_planes(false);
++	if (reprime_packet != nullptr) {
++		av_packet_free(&reprime_packet);
+ 	}
+-	kf_cache.clear();
+-	_free_seek_accelerator();
+ 
+ 	if (format_context != nullptr) {
+ 		if (input_opened) {
+diff --git a/video_decoder.h b/video_decoder.h
+index 49caaa9..c95e18f 100644
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -75,11 +75,17 @@ extern "C" {
+ #include <thread>
+ 
+ #ifdef GDEXTENSION
++#include "vpx_seek_accel.h"
++#include "vpx_seek_index.h"
+ #include "vpx_subtitles.h"
+ #include "vpx_vulkan.h"
++#else
++#include "vpx_seek_accel.h"
++#include "vpx_seek_index.h"
+ #endif
+ 
+ String ffmpeg_get_error_message(int p_error_code);
++bool is_hardware_pixel_format(AVPixelFormat p_fmt);
+ 
+ enum FFmpegFrameFormat {
+ 	RGBA8,
+@@ -112,6 +118,9 @@ class DecodedFrame : public RefCounted {
+ 	int target_set = 0;
+ 	bool retain_planes = false;
+ 	bool preview = false;
++	bool keyframe = false;
++	bool seek_snap = false;
++	bool seek_result = false;
+ 	Ref<FFmpegFrame> pinned_frame;
+ 	int64_t pinned_offsets[4] = { 0, 0, 0, 0 };
+ 	int pinned_linesizes[4] = { 0, 0, 0, 0 };
+@@ -124,6 +133,12 @@ class DecodedFrame : public RefCounted {
+ public:
+ 	bool is_preview() const { return preview; }
+ 	void set_preview(bool p_preview) { preview = p_preview; }
++	bool is_keyframe() const { return keyframe; }
++	void set_keyframe(bool p_keyframe) { keyframe = p_keyframe; }
++	bool is_seek_snap() const { return seek_snap; }
++	void set_seek_snap(bool p_snap) { seek_snap = p_snap; }
++	bool is_seek_result() const { return seek_result; }
++	void set_seek_result(bool p_result) { seek_result = p_result; }
+ 	bool is_pinned() const { return pinned_frame.is_valid(); }
+ 	void set_pinned(const Ref<FFmpegFrame> &p_frame, int p_plane_count, const int64_t *p_offsets, const int *p_linesizes, const int *p_rows);
+ 	void clear_pinned() { pinned_frame.unref(); pinned_plane_count = 0; }
+@@ -313,6 +328,7 @@ private:
+ 	static constexpr double LOOP_FILTER_SKIP_MIN_BPP = 0.022;
+ 	bool loop_filter_skip_invisible = false;
+ 	uint64_t drop_window_usec = 0;
++	uint64_t drop_hold_until_usec = 0;
+ 	uint64_t drop_idle_since_usec = 0;
+ 	uint64_t idle_window_usec = 0;
+ 	uint64_t busy_window_usec = 0;
+@@ -350,6 +366,7 @@ private:
+ 	void _demux_start();
+ 	void _demux_stop();
+ 	void _demux_pause();
++	void _demux_pause_detach(std::deque<AVPacket *> &r_stale);
+ 	void _demux_resume();
+ 	static void _demux_thread_func(void *p_userdata);
+ 	int _demux_pop(AVPacket *p_packet);
+@@ -358,6 +375,7 @@ private:
+ 	VideoColorInfo color_info;
+ 	SafeFlag color_info_from_frame;
+ 	std::atomic<bool> hw_active{ false };
++	std::atomic<bool> hw_unsupported{ false };
+ 	std::thread *thread = nullptr;
+ 	SafeFlag thread_abort;
+ 	std::thread open_thread;
+@@ -376,7 +394,7 @@ private:
+ 	bool debug_stats = false;
+ 	bool seek_precise = false;
+ 	bool dmabuf_import = false;
+-	bool dmabuf_reported = false;
++	std::atomic<bool> dmabuf_reported{ false };
+ 	std::atomic<bool> dmabuf_force_off{ false };
+ 	std::mutex wake_mutex;
+ 	std::condition_variable wake_cv;
+@@ -396,14 +414,28 @@ private:
+ 	bool _alloc_pinned_frame(AVFrame *p_frame, int p_padded_width, int p_padded_height);
+ #endif
+ 	uint64_t seek_issued_usec = 0;
++	uint64_t last_seek_done_usec = 0;
++	std::atomic<uint64_t> seek_request_usec{ 0 };
++	std::atomic<uint64_t> seek_gen{ 0 };
++	std::atomic<uint64_t> async_submitted_gen{ 0 };
++	std::atomic<uint64_t> fast_emitted_gen{ 0 };
++	SafeNumeric<double> fast_emitted_msec{ -1.0 };
++	SafeNumeric<double> decoded_cursor_msec{ -1.0 };
+ 	SafeNumeric<float> seek_from_msec;
+ 	SafeNumeric<float> latest_seek_msec;
++	std::atomic<double> skip_after_seek_msec{ -1.0 };
++	std::atomic<bool> seek_snap_pending{ false };
++	std::atomic<bool> playback_paused{ false };
+ 	bool seek_first_frame_pending = false;
+-	AVFormatContext *seek_fmt = nullptr;
+-	AVCodecContext *seek_codec = nullptr;
+-	AVBufferRef *seek_hw = nullptr;
+-	int seek_stream_index = -1;
+-	Vector<Ref<DecodedFrame>> kf_cache;
++	bool first_frame_emitted = false;
++	bool seek_profile = false;
++	bool sw_codec_dirty = false;
++	int hw_map_lag_dmabuf = HW_MAP_LAG_DMABUF;
++	int hw_map_lag_override = 0;
++	AVPacket *reprime_packet = nullptr;
++	mutable std::mutex seek_index_mutex;
++	VpxSeekIndex seek_index;
++	VpxSeekAccel seek_accel;
+ 	uint64_t stat_frames = 0;
+ 	uint64_t stat_transfer_usec = 0;
+ 	uint64_t stat_convert_usec = 0;
+@@ -419,15 +451,14 @@ private:
+ 	static HardwareVideoDecoder from_av_hw_device_type(AVHWDeviceType p_device_type);
+ 
+ 	void _seek_command(double p_target_timestamp);
++	int _seek_container(const VpxSeekPlan &p_plan);
++	void _configure_seek_accel();
++	void _try_submit_async_seek(uint64_t p_gen, double p_target_msec);
++	bool _emit_seek_hw_frame(double p_frame_time, Ref<FFmpegFrame> p_hw_frame, bool p_snap);
++	void _emit_seek_hw_frame_async(uint64_t p_gen, double p_frame_time, Ref<FFmpegFrame> p_hw_frame, bool p_snap, double p_read_ms, double p_dec_ms);
+ 	void _seek_audio_only(double p_target_timestamp);
+ 	Ref<Image> _cover_image();
+ 	void _queue_poster(double p_time);
+-	int64_t _keyframe_ts_for_seek(int64_t p_target_ts, bool p_forward) const;
+-	void _setup_seek_accelerator();
+-	void _free_seek_accelerator();
+-	Ref<DecodedFrame> _decode_seek_keyframe(int64_t p_seek_ts, bool p_forward);
+-	void _cache_put(const Ref<DecodedFrame> &p_frame);
+-	Ref<DecodedFrame> _cache_get(double p_time_msec) const;
+ 	static void _thread_func(void *userdata);
+ 	void _decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_frame);
+ 	int _send_packet(AVCodecContext *p_codec_context, AVFrame *p_receive_frame, AVPacket *p_packet);
+@@ -446,12 +477,12 @@ private:
+ 	Ref<FFmpegFrame> _ensure_frame_pixel_format(Ref<FFmpegFrame> p_frame, AVPixelFormat p_target_pixel_format);
+ 	Ref<FFmpegFrame> _transfer_hw_frame(Ref<FFmpegFrame> p_frame);
+ 	Ref<DecodedFrame> _transfer_hw_frame_direct(double p_frame_time, const AVFrame *p_hw_frame);
+-	Ref<DecodedFrame> _map_hw_frame_dmabuf(double p_frame_time, const Ref<FFmpegFrame> &p_hw_frame);
++	Ref<DecodedFrame> _map_hw_frame_dmabuf(double p_frame_time, const Ref<FFmpegFrame> &p_hw_frame, bool p_force_allow = false);
+ 	static bool _zero_copy_available();
+ 	bool _hw_decoder_exists() const;
+ 	void _switch_decode_backend(bool p_to_software);
+-	Ref<DecodedFrame> _preview_to_decoder_layout(Ref<DecodedFrame> p_frame);
+-	void _fill_plane_strips(Ref<DecodedFrame> p_out, int p_plane, const uint8_t *p_src, int p_row_bytes, int p_rows);
++	void _note_hw_fallback();
++	static AVPixelFormat _hw_get_format(AVCodecContext *p_context, const AVPixelFormat *p_formats);
+ 	PackedByteArray _acquire_plane(int64_t p_size);
+ 	void _update_color_info(const AVFrame *p_frame);
+ 	Ref<DecodedFrame> _frame_to_planes(double p_frame_time, Ref<FFmpegFrame> p_frame);
+@@ -483,7 +514,9 @@ public:
+ 		Ref<FFmpegCodec> codec;
+ 		AVHWDeviceType device_type;
+ 	};
+-	void seek(double p_time, bool p_wait = false);
++	void seek(double p_time, bool p_wait = false, double p_skip_after_msec = -1.0);
++	VpxSeekPlan plan_seek(double p_target_msec, double p_from_msec) const;
++	void set_paused(bool p_paused);
+ 	void start_decoding();
+ 	void prepare_async();
+ 	int get_open_status() const { return open_status.load(); }
+diff --git a/vpx_seek_accel.cpp b/vpx_seek_accel.cpp
+new file mode 100644
+index 0000000..2e9e7ff
+--- /dev/null
++++ b/vpx_seek_accel.cpp
+@@ -0,0 +1,411 @@
++#include "vpx_seek_accel.h"
++
++#ifdef GDEXTENSION
++#include "gdextension_build/gdex_print.h"
++#endif
++
++#include <chrono>
++#include <cstring>
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++extern "C" {
++#include "libavutil/pixdesc.h"
++}
++
++static inline uint64_t vpx_accel_ticks_usec() {
++	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static AVPixelFormat vpx_seek_accel_get_format(AVCodecContext *p_ctx, const AVPixelFormat *p_formats) {
++	AVPixelFormat wanted = AV_PIX_FMT_NONE;
++	if (p_ctx->hw_device_ctx != nullptr) {
++		const AVHWDeviceType type = ((AVHWDeviceContext *)p_ctx->hw_device_ctx->data)->type;
++		if (type == AV_HWDEVICE_TYPE_VAAPI) {
++			wanted = AV_PIX_FMT_VAAPI;
++		} else if (type == AV_HWDEVICE_TYPE_D3D11VA) {
++			wanted = AV_PIX_FMT_D3D11;
++		}
++	}
++	for (const AVPixelFormat *f = p_formats; *f != AV_PIX_FMT_NONE; f++) {
++		if (*f == wanted) {
++			return *f;
++		}
++	}
++	if (p_ctx->opaque != nullptr) {
++		((VpxSeekAccel *)p_ctx->opaque)->mark_hw_failed();
++	}
++	return AV_PIX_FMT_NONE;
++}
++
++static FILE *vpx_open_readonly(const std::string &p_path) {
++	if (p_path.empty()) {
++		return nullptr;
++	}
++#ifdef _WIN32
++	const int wlen = MultiByteToWideChar(CP_UTF8, 0, p_path.c_str(), -1, nullptr, 0);
++	if (wlen <= 0) {
++		return nullptr;
++	}
++	std::wstring wpath((size_t)wlen, L'\0');
++	MultiByteToWideChar(CP_UTF8, 0, p_path.c_str(), -1, &wpath[0], wlen);
++	return _wfopen(wpath.c_str(), L"rb");
++#else
++	return std::fopen(p_path.c_str(), "rb");
++#endif
++}
++
++static bool vpx_fseek_abs(FILE *p_file, int64_t p_offset) {
++#ifdef _WIN32
++	return _fseeki64(p_file, p_offset, SEEK_SET) == 0;
++#else
++	return fseeko(p_file, (off_t)p_offset, SEEK_SET) == 0;
++#endif
++}
++
++VpxSeekAccel::~VpxSeekAccel() {
++	release();
++}
++
++void VpxSeekAccel::configure(const AVStream *p_stream, bool p_allow_dmabuf, const std::string &p_direct_path, int p_nal_length_size, EmitCallback p_emit, int64_t p_warmup_pos, int p_warmup_size, int64_t p_warmup_pts, int64_t p_warmup_dts) {
++	release();
++	if (p_stream == nullptr || p_stream->codecpar == nullptr) {
++		return;
++	}
++	const AVPixFmtDescriptor *src_desc = av_pix_fmt_desc_get((AVPixelFormat)p_stream->codecpar->format);
++	if (src_desc != nullptr && (src_desc->log2_chroma_w == 0 || src_desc->log2_chroma_h == 0)) {
++		return;
++	}
++	params = avcodec_parameters_alloc();
++	if (params == nullptr || avcodec_parameters_copy(params, p_stream->codecpar) < 0) {
++		release();
++		return;
++	}
++	time_base = p_stream->time_base;
++	start_ts = p_stream->start_time != AV_NOPTS_VALUE ? p_stream->start_time : 0;
++	nal_length_size = (p_nal_length_size >= 1 && p_nal_length_size <= 4) ? p_nal_length_size : 4;
++	dmabuf_capable.store(p_allow_dmabuf, std::memory_order_release);
++	direct_path = p_direct_path;
++	warmup_pos = p_warmup_pos;
++	warmup_size = p_warmup_size;
++	warmup_pts = p_warmup_pts;
++	warmup_dts = p_warmup_dts;
++	emit_cb = p_emit;
++	hw_failed.store(false, std::memory_order_release);
++	configured.store(true, std::memory_order_release);
++
++	worker_stop = false;
++	has_pending = false;
++	active_gen = 0;
++	finished_gen = 0;
++	worker = std::thread(&VpxSeekAccel::_worker_loop, this);
++}
++
++bool VpxSeekAccel::_init_codec_locked() {
++	if (attempted) {
++		return available;
++	}
++	attempted = true;
++	if (!configured.load(std::memory_order_acquire) || params == nullptr) {
++		return false;
++	}
++	const AVCodec *decoder = avcodec_find_decoder(params->codec_id);
++	if (decoder == nullptr) {
++		return false;
++	}
++	const AVHWDeviceType hw_type =
++#ifdef _WIN32
++			AV_HWDEVICE_TYPE_D3D11VA;
++#else
++			AV_HWDEVICE_TYPE_VAAPI;
++#endif
++	bool can_hw = false;
++	for (int i = 0;; i++) {
++		const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
++		if (config == nullptr) {
++			break;
++		}
++		if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && config->device_type == hw_type) {
++			can_hw = true;
++			break;
++		}
++	}
++	if (!can_hw) {
++		return false;
++	}
++	if (av_hwdevice_ctx_create(&hw_ctx, hw_type, nullptr, nullptr, 0) < 0) {
++		hw_ctx = nullptr;
++		return false;
++	}
++	codec_ctx = avcodec_alloc_context3(decoder);
++	if (codec_ctx == nullptr || avcodec_parameters_to_context(codec_ctx, params) < 0) {
++		if (codec_ctx != nullptr) {
++			avcodec_free_context(&codec_ctx);
++		}
++		if (hw_ctx != nullptr) {
++			av_buffer_unref(&hw_ctx);
++		}
++		return false;
++	}
++	codec_ctx->pkt_timebase = time_base;
++	codec_ctx->opaque = this;
++	codec_ctx->hw_device_ctx = av_buffer_ref(hw_ctx);
++	codec_ctx->get_format = vpx_seek_accel_get_format;
++	codec_ctx->extra_hw_frames = dmabuf_capable.load(std::memory_order_acquire) ? 8 : 4;
++	codec_ctx->thread_count = 1;
++	codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
++	codec_ctx->hwaccel_flags = AV_HWACCEL_FLAG_IGNORE_LEVEL;
++	if (avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
++		avcodec_free_context(&codec_ctx);
++		av_buffer_unref(&hw_ctx);
++		return false;
++	}
++	available = true;
++#ifdef GDEXTENSION
++	print_line(vformat("Seek HW accelerator ready (%s%s)", av_hwdevice_get_type_name(hw_type), dmabuf_capable.load(std::memory_order_acquire) ? ", zero copy" : ""));
++#endif
++	return true;
++}
++
++bool VpxSeekAccel::_validate_packet(const uint8_t *p_data, int p_size) const {
++	if (p_data == nullptr || p_size < 6 || params == nullptr) {
++		return false;
++	}
++	if (params->codec_id != AV_CODEC_ID_HEVC && params->codec_id != AV_CODEC_ID_H264) {
++		return true;
++	}
++	if (params->extradata == nullptr || params->extradata_size < 5 || params->extradata[0] != 1) {
++		return true;
++	}
++	if (p_size < nal_length_size + 1) {
++		return false;
++	}
++	uint32_t length = 0;
++	for (int b = 0; b < nal_length_size; b++) {
++		length = (length << 8) | (uint32_t)p_data[b];
++	}
++	return length > 0 && (int64_t)nal_length_size + (int64_t)length <= (int64_t)p_size;
++}
++
++Ref<FFmpegFrame> VpxSeekAccel::_decode_locked(const AVPacket *p_packet, double *r_frame_time_msec) {
++	if (p_packet == nullptr || hw_failed.load(std::memory_order_acquire) || !_init_codec_locked()) {
++		return Ref<FFmpegFrame>();
++	}
++	avcodec_flush_buffers(codec_ctx);
++	if (avcodec_send_packet(codec_ctx, p_packet) < 0) {
++		if (hw_failed.load(std::memory_order_acquire)) {
++			available = false;
++			direct_ready.store(false, std::memory_order_release);
++		}
++		return Ref<FFmpegFrame>();
++	}
++	AVFrame *frame = av_frame_alloc();
++	if (frame == nullptr) {
++		return Ref<FFmpegFrame>();
++	}
++	int rx = avcodec_receive_frame(codec_ctx, frame);
++	if (rx == AVERROR(EAGAIN)) {
++		avcodec_send_packet(codec_ctx, nullptr);
++		rx = avcodec_receive_frame(codec_ctx, frame);
++	}
++	Ref<FFmpegFrame> out;
++	if (rx == 0 && frame->hw_frames_ctx != nullptr) {
++		out.instantiate();
++		av_frame_move_ref(out->get_frame(), frame);
++		if (r_frame_time_msec != nullptr && time_base.den > 0) {
++			const AVFrame *f = out->get_frame();
++			int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
++			if (ts == AV_NOPTS_VALUE) {
++				ts = p_packet->pts != AV_NOPTS_VALUE ? p_packet->pts : p_packet->dts;
++			}
++			const double tb = (double)time_base.num / (double)time_base.den;
++			*r_frame_time_msec = ts != AV_NOPTS_VALUE ? (double)(ts - start_ts) * tb * 1000.0 : 0.0;
++		}
++	} else if (hw_failed.load(std::memory_order_acquire) || (rx == 0 && frame->hw_frames_ctx == nullptr)) {
++		mark_hw_failed();
++		available = false;
++		direct_ready.store(false, std::memory_order_release);
++	}
++	av_frame_free(&frame);
++	return out;
++}
++
++void VpxSeekAccel::_worker_loop() {
++	bool ok = false;
++	{
++		std::lock_guard<std::mutex> clk(codec_mutex);
++		ok = _init_codec_locked();
++	}
++	if (ok && !direct_path.empty() && emit_cb) {
++		direct_file = vpx_open_readonly(direct_path);
++		if (direct_file != nullptr) {
++			direct_ready.store(true, std::memory_order_release);
++		}
++	}
++
++	AVPacket *pkt = av_packet_alloc();
++	if (direct_file != nullptr && pkt != nullptr && warmup_pos >= 0 && warmup_size > 0 && warmup_size <= 32 * 1024 * 1024) {
++		bool should_warmup = false;
++		{
++			std::lock_guard<std::mutex> lk(worker_mutex);
++			should_warmup = !worker_stop && !has_pending;
++		}
++		if (should_warmup && av_new_packet(pkt, warmup_size) == 0) {
++			if (vpx_fseek_abs(direct_file, warmup_pos) && std::fread(pkt->data, 1, (size_t)warmup_size, direct_file) == (size_t)warmup_size && _validate_packet(pkt->data, warmup_size)) {
++				pkt->pts = warmup_pts;
++				pkt->dts = warmup_dts;
++				pkt->flags = AV_PKT_FLAG_KEY;
++				double dummy_msec = 0.0;
++				std::lock_guard<std::mutex> clk(codec_mutex);
++				_decode_locked(pkt, &dummy_msec);
++			}
++			av_packet_unref(pkt);
++		}
++	}
++	if (hw_failed.load(std::memory_order_acquire)) {
++		direct_ready.store(false, std::memory_order_release);
++		{
++			std::lock_guard<std::mutex> lk(worker_mutex);
++			worker_stop = true;
++			has_pending = false;
++		}
++		done_cv.notify_all();
++	}
++	while (true) {
++		AsyncRequest req;
++		{
++			std::unique_lock<std::mutex> lk(worker_mutex);
++			worker_cv.wait(lk, [&]() { return worker_stop || has_pending; });
++			if (worker_stop) {
++				break;
++			}
++			req = pending_req;
++			has_pending = false;
++			active_gen = req.gen;
++		}
++
++		if (direct_file != nullptr && pkt != nullptr && req.pos >= 0 && req.size > 0 && req.size <= 32 * 1024 * 1024) {
++			const uint64_t t0 = vpx_accel_ticks_usec();
++			if (av_new_packet(pkt, req.size) == 0) {
++				bool read_ok = vpx_fseek_abs(direct_file, req.pos) && std::fread(pkt->data, 1, (size_t)req.size, direct_file) == (size_t)req.size;
++				const uint64_t t_read = vpx_accel_ticks_usec();
++				if (read_ok && _validate_packet(pkt->data, req.size)) {
++					pkt->pts = req.pts;
++					pkt->dts = req.dts;
++					pkt->flags = AV_PKT_FLAG_KEY;
++					double frame_msec = req.expected_msec;
++					Ref<FFmpegFrame> hw_frame;
++					{
++						std::lock_guard<std::mutex> clk(codec_mutex);
++						hw_frame = _decode_locked(pkt, &frame_msec);
++					}
++					const uint64_t t_dec = vpx_accel_ticks_usec();
++					if (hw_frame.is_valid() && emit_cb) {
++						emit_cb(req.gen, frame_msec, hw_frame, req.snap, (t_read - t0) / 1000.0, (t_dec - t_read) / 1000.0);
++					}
++				}
++				av_packet_unref(pkt);
++			}
++		}
++
++		const bool stop_now = hw_failed.load(std::memory_order_acquire);
++		if (stop_now) {
++			direct_ready.store(false, std::memory_order_release);
++		}
++		{
++			std::lock_guard<std::mutex> lk(worker_mutex);
++			active_gen = 0;
++			finished_gen = req.gen;
++			if (stop_now) {
++				worker_stop = true;
++				has_pending = false;
++			}
++		}
++		done_cv.notify_all();
++		if (stop_now) {
++			break;
++		}
++	}
++	if (pkt != nullptr) {
++		av_packet_free(&pkt);
++	}
++	if (direct_file != nullptr) {
++		std::fclose(direct_file);
++		direct_file = nullptr;
++	}
++	direct_ready.store(false, std::memory_order_release);
++}
++
++bool VpxSeekAccel::submit_async(const AsyncRequest &p_req) {
++	if (!direct_ready.load(std::memory_order_acquire) || p_req.pos < 0 || p_req.size <= 0) {
++		return false;
++	}
++	{
++		std::lock_guard<std::mutex> lk(worker_mutex);
++		if (worker_stop) {
++			return false;
++		}
++		pending_req = p_req;
++		has_pending = true;
++	}
++	worker_cv.notify_one();
++	return true;
++}
++
++void VpxSeekAccel::wait_for_gen(uint64_t p_gen) {
++	if (p_gen == 0 || !direct_ready.load(std::memory_order_acquire)) {
++		return;
++	}
++	std::unique_lock<std::mutex> lk(worker_mutex);
++	done_cv.wait(lk, [&]() {
++		if (worker_stop) {
++			return true;
++		}
++		if (has_pending && pending_req.gen == p_gen) {
++			return false;
++		}
++		if (active_gen == p_gen) {
++			return false;
++		}
++		return true;
++	});
++}
++
++void VpxSeekAccel::release() {
++	direct_ready.store(false, std::memory_order_release);
++	configured.store(false, std::memory_order_release);
++	hw_failed.store(false, std::memory_order_release);
++	if (worker.joinable()) {
++		{
++			std::lock_guard<std::mutex> lk(worker_mutex);
++			worker_stop = true;
++			has_pending = false;
++		}
++		worker_cv.notify_all();
++		done_cv.notify_all();
++		worker.join();
++	}
++	{
++		std::lock_guard<std::mutex> clk(codec_mutex);
++		if (codec_ctx != nullptr) {
++			avcodec_free_context(&codec_ctx);
++		}
++		if (hw_ctx != nullptr) {
++			av_buffer_unref(&hw_ctx);
++		}
++		if (params != nullptr) {
++			avcodec_parameters_free(&params);
++		}
++		attempted = false;
++		available = false;
++	}
++	emit_cb = EmitCallback();
++	direct_path.clear();
++	dmabuf_capable.store(false, std::memory_order_release);
++}
++
++Ref<FFmpegFrame> VpxSeekAccel::decode_keyframe_packet(const AVPacket *p_packet, double *r_frame_time_msec) {
++	std::lock_guard<std::mutex> clk(codec_mutex);
++	return _decode_locked(p_packet, r_frame_time_msec);
++}
+diff --git a/vpx_seek_accel.h b/vpx_seek_accel.h
+new file mode 100644
+index 0000000..f507b8b
+--- /dev/null
++++ b/vpx_seek_accel.h
+@@ -0,0 +1,86 @@
++#ifndef VPX_SEEK_ACCEL_H
++#define VPX_SEEK_ACCEL_H
++
++#include "ffmpeg_frame.h"
++#include <godot_cpp/classes/ref_counted.hpp>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++
++extern "C" {
++#include "libavcodec/avcodec.h"
++#include "libavformat/avformat.h"
++#include "libavutil/hwcontext.h"
++}
++
++class VpxSeekAccel {
++public:
++	struct AsyncRequest {
++		uint64_t gen = 0;
++		int64_t pos = -1;
++		int size = 0;
++		int64_t pts = AV_NOPTS_VALUE;
++		int64_t dts = AV_NOPTS_VALUE;
++		double expected_msec = 0.0;
++		bool snap = false;
++	};
++
++	using EmitCallback = std::function<void(uint64_t, double, Ref<FFmpegFrame>, bool, double, double)>;
++
++private:
++	AVCodecParameters *params = nullptr;
++	AVRational time_base = { 0, 1 };
++	int64_t start_ts = 0;
++	int nal_length_size = 4;
++	AVCodecContext *codec_ctx = nullptr;
++	AVBufferRef *hw_ctx = nullptr;
++	std::string direct_path;
++	FILE *direct_file = nullptr;
++	int64_t warmup_pos = -1;
++	int warmup_size = 0;
++	int64_t warmup_pts = AV_NOPTS_VALUE;
++	int64_t warmup_dts = AV_NOPTS_VALUE;
++	EmitCallback emit_cb;
++	std::atomic<bool> configured{ false };
++	std::atomic<bool> dmabuf_capable{ false };
++	std::atomic<bool> direct_ready{ false };
++	std::atomic<bool> hw_failed{ false };
++	bool attempted = false;
++	bool available = false;
++
++	std::mutex codec_mutex;
++	std::mutex worker_mutex;
++	std::condition_variable worker_cv;
++	std::condition_variable done_cv;
++	std::thread worker;
++	bool worker_stop = false;
++	bool has_pending = false;
++	AsyncRequest pending_req;
++	uint64_t active_gen = 0;
++	uint64_t finished_gen = 0;
++
++	bool _init_codec_locked();
++	bool _validate_packet(const uint8_t *p_data, int p_size) const;
++	Ref<FFmpegFrame> _decode_locked(const AVPacket *p_packet, double *r_frame_time_msec);
++	void _worker_loop();
++
++public:
++	~VpxSeekAccel();
++	void configure(const AVStream *p_stream, bool p_allow_dmabuf, const std::string &p_direct_path = std::string(), int p_nal_length_size = 4, EmitCallback p_emit = EmitCallback(), int64_t p_warmup_pos = -1, int p_warmup_size = 0, int64_t p_warmup_pts = AV_NOPTS_VALUE, int64_t p_warmup_dts = AV_NOPTS_VALUE);
++	void release();
++	bool is_configured() const { return configured.load(std::memory_order_acquire) && !hw_failed.load(std::memory_order_acquire); }
++	void mark_hw_failed() { hw_failed.store(true, std::memory_order_release); }
++	bool is_dmabuf_capable() const { return dmabuf_capable.load(std::memory_order_acquire); }
++	bool is_direct_ready() const { return direct_ready.load(std::memory_order_acquire); }
++	bool submit_async(const AsyncRequest &p_req);
++	void wait_for_gen(uint64_t p_gen);
++	Ref<FFmpegFrame> decode_keyframe_packet(const AVPacket *p_packet, double *r_frame_time_msec);
++};
++
++#endif
+diff --git a/vpx_seek_cache.cpp b/vpx_seek_cache.cpp
+new file mode 100644
+index 0000000..51d99ff
+--- /dev/null
++++ b/vpx_seek_cache.cpp
+@@ -0,0 +1,292 @@
++#ifdef GDEXTENSION
++
++#include "vpx_seek_cache.h"
++
++#include <godot_cpp/classes/os.hpp>
++#include <godot_cpp/classes/rd_texture_format.hpp>
++#include <godot_cpp/classes/rd_texture_view.hpp>
++
++#include <cmath>
++
++VpxGpuFrameCache::VpxGpuFrameCache() {
++	if (OS::get_singleton()->has_environment("VPX_SEEK_CACHE_MB")) {
++		const int mb = OS::get_singleton()->get_environment("VPX_SEEK_CACHE_MB").to_int();
++		max_bytes = mb > 0 ? (int64_t)mb * 1024LL * 1024LL : 0;
++		custom_budget = true;
++	}
++}
++
++VpxGpuFrameCache::~VpxGpuFrameCache() {
++	entries.clear();
++	meta.clear();
++}
++
++void VpxGpuFrameCache::_sync_meta() {
++	std::lock_guard<std::mutex> lk(meta_mutex);
++	meta.clear();
++	meta.reserve(entries.size());
++	for (int i = 0; i < (int)entries.size(); i++) {
++		if (!entries[i].valid) {
++			continue;
++		}
++		meta.push_back({ entries[i].time_msec, entries[i].keyframe, i });
++	}
++}
++
++bool VpxGpuFrameCache::find_best(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only, double *r_found_msec) const {
++	if (max_bytes <= 0) {
++		return false;
++	}
++	std::lock_guard<std::mutex> lk(meta_mutex);
++	double best_dist = p_tolerance_msec + 0.001;
++	double best_time = -1.0;
++	bool found = false;
++	for (const LookupMeta &m : meta) {
++		if (p_keyframe_only && !m.keyframe) {
++			continue;
++		}
++		const double d = std::fabs(m.time_msec - p_target_msec);
++		if (d < best_dist) {
++			best_dist = d;
++			best_time = m.time_msec;
++			found = true;
++		}
++	}
++	if (found && r_found_msec != nullptr) {
++		*r_found_msec = best_time;
++	}
++	return found;
++}
++
++bool VpxGpuFrameCache::_is_pinned(const Entry &p_entry, const uint64_t *p_pinned_rids, int p_pinned_count) const {
++	if (p_pinned_rids == nullptr || p_pinned_count <= 0) {
++		return false;
++	}
++	for (int p = 0; p < p_entry.plane_count; p++) {
++		if (!p_entry.rid[p].is_valid()) {
++			continue;
++		}
++		const uint64_t id = (uint64_t)p_entry.rid[p].get_id();
++		for (int k = 0; k < p_pinned_count; k++) {
++			if (p_pinned_rids[k] == id) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++void VpxGpuFrameCache::_free_entry(RenderingDevice *p_rd, Entry &p_entry) {
++	if (p_rd != nullptr) {
++		for (int i = 0; i < PLANE_COUNT; i++) {
++			if (p_entry.rid[i].is_valid()) {
++				p_rd->free_rid(p_entry.rid[i]);
++				p_entry.rid[i] = RID();
++			}
++		}
++	}
++	used_bytes = std::max<int64_t>(0, used_bytes - p_entry.bytes);
++	p_entry.bytes = 0;
++	p_entry.plane_count = 0;
++	p_entry.valid = false;
++	p_entry.time_msec = -1.0;
++}
++
++bool VpxGpuFrameCache::_ensure_entry_textures(RenderingDevice *p_rd, Entry &p_entry, const Vector2i p_plane_sizes[PLANE_COUNT],
++		const int p_plane_formats[PLANE_COUNT], const RenderingDevice::DataFormat p_rd_formats[PLANE_COUNT], int p_plane_count) {
++	bool same = p_entry.plane_count == p_plane_count;
++	for (int i = 0; i < p_plane_count && same; i++) {
++		if (!p_entry.rid[i].is_valid() || p_entry.plane_size[i] != p_plane_sizes[i] || p_entry.plane_format[i] != p_plane_formats[i]) {
++			same = false;
++		}
++	}
++	if (same) {
++		return true;
++	}
++	_free_entry(p_rd, p_entry);
++	Ref<RDTextureView> view;
++	view.instantiate();
++	int64_t total_bytes = 0;
++	for (int i = 0; i < p_plane_count; i++) {
++		Ref<RDTextureFormat> tf;
++		tf.instantiate();
++		tf->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
++		tf->set_format(p_rd_formats[i]);
++		tf->set_width(p_plane_sizes[i].x);
++		tf->set_height(p_plane_sizes[i].y);
++		tf->set_depth(1);
++		tf->set_array_layers(1);
++		tf->set_mipmaps(1);
++		tf->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
++		p_entry.rid[i] = p_rd->texture_create(tf, view);
++		if (!p_entry.rid[i].is_valid()) {
++			_free_entry(p_rd, p_entry);
++			return false;
++		}
++		p_entry.plane_size[i] = p_plane_sizes[i];
++		p_entry.plane_format[i] = p_plane_formats[i];
++		p_entry.rd_format[i] = p_rd_formats[i];
++		const int bpp = (p_plane_formats[i] >= 2 ? 2 : 1) * ((p_plane_formats[i] & 1) ? 2 : 1);
++		total_bytes += (int64_t)p_plane_sizes[i].x * (int64_t)p_plane_sizes[i].y * bpp;
++	}
++	p_entry.plane_count = p_plane_count;
++	p_entry.bytes = total_bytes;
++	used_bytes += total_bytes;
++	return true;
++}
++
++void VpxGpuFrameCache::store(RenderingDevice *p_rd, double p_time_msec, bool p_keyframe, int p_frame_format, int p_bytes_per_sample,
++		float p_sample_scale, const Vector2i &p_frame_size, const Vector2i &p_chroma_size,
++		const RID p_src_rids[PLANE_COUNT], const Vector2i p_plane_sizes[PLANE_COUNT],
++		const int p_plane_formats[PLANE_COUNT], const RenderingDevice::DataFormat p_rd_formats[PLANE_COUNT],
++		int p_plane_count, const uint64_t *p_pinned_rids, int p_pinned_count) {
++	if (max_bytes <= 0 || p_rd == nullptr || p_plane_count <= 0 || p_plane_count > PLANE_COUNT) {
++		return;
++	}
++	int64_t est_bytes = 0;
++	for (int i = 0; i < p_plane_count; i++) {
++		if (!p_src_rids[i].is_valid() || p_plane_sizes[i].x <= 0 || p_plane_sizes[i].y <= 0) {
++			return;
++		}
++		const int bpp = (p_plane_formats[i] >= 2 ? 2 : 1) * ((p_plane_formats[i] & 1) ? 2 : 1);
++		est_bytes += (int64_t)p_plane_sizes[i].x * (int64_t)p_plane_sizes[i].y * bpp;
++	}
++	if (!custom_budget && est_bytes >= 60LL * 1024LL * 1024LL && max_bytes < 768LL * 1024LL * 1024LL) {
++		max_bytes = 768LL * 1024LL * 1024LL;
++	}
++	if (est_bytes <= 0 || est_bytes > max_bytes) {
++		return;
++	}
++
++	const double dedup_ms = p_keyframe ? 120.0 : 35.0;
++	for (Entry &e : entries) {
++		if (e.valid && std::fabs(e.time_msec - p_time_msec) <= dedup_ms) {
++			if (p_keyframe && !e.keyframe) {
++				e.keyframe = true;
++				_sync_meta();
++			}
++			e.use_seq = ++seq;
++			return;
++		}
++	}
++
++	int slot = -1;
++	for (int i = 0; i < (int)entries.size(); i++) {
++		if (!entries[i].valid && !_is_pinned(entries[i], p_pinned_rids, p_pinned_count)) {
++			slot = i;
++			break;
++		}
++	}
++
++	const int max_slots = 48;
++	if (slot < 0 && (used_bytes + est_bytes > max_bytes || (int)entries.size() >= max_slots)) {
++		uint64_t oldest_non_kf = UINT64_MAX;
++		int slot_non_kf = -1;
++		uint64_t oldest_any = UINT64_MAX;
++		int slot_any = -1;
++		for (int i = 0; i < (int)entries.size(); i++) {
++			if (_is_pinned(entries[i], p_pinned_rids, p_pinned_count)) {
++				continue;
++			}
++			if (!entries[i].keyframe && entries[i].use_seq < oldest_non_kf) {
++				oldest_non_kf = entries[i].use_seq;
++				slot_non_kf = i;
++			}
++			if (entries[i].use_seq < oldest_any) {
++				oldest_any = entries[i].use_seq;
++				slot_any = i;
++			}
++		}
++		slot = (p_keyframe && slot_non_kf >= 0) ? slot_non_kf : slot_any;
++		if (slot < 0) {
++			return;
++		}
++	}
++
++	if (slot < 0) {
++		entries.emplace_back();
++		slot = (int)entries.size() - 1;
++	}
++
++	Entry &dst = entries[slot];
++	if (!_ensure_entry_textures(p_rd, dst, p_plane_sizes, p_plane_formats, p_rd_formats, p_plane_count)) {
++		_sync_meta();
++		return;
++	}
++
++	for (int i = 0; i < p_plane_count; i++) {
++		const BitField<RenderingDevice::BarrierMask> barrier = (i + 1 == p_plane_count) ? RenderingDevice::BARRIER_MASK_ALL_BARRIERS : RenderingDevice::BARRIER_MASK_NO_BARRIER;
++		p_rd->texture_copy(p_src_rids[i], dst.rid[i], Vector3(), Vector3(), Vector3(p_plane_sizes[i].x, p_plane_sizes[i].y, 1), 0, 0, 0, 0, barrier);
++	}
++
++	dst.time_msec = p_time_msec;
++	dst.keyframe = p_keyframe;
++	dst.frame_format = p_frame_format;
++	dst.bytes_per_sample = p_bytes_per_sample;
++	dst.sample_scale = p_sample_scale;
++	dst.frame_size = p_frame_size;
++	dst.chroma_size = p_chroma_size;
++	dst.use_seq = ++seq;
++	dst.valid = true;
++
++	while (used_bytes > max_bytes) {
++		int evict_non_kf = -1;
++		uint64_t oldest_non_kf = UINT64_MAX;
++		int evict_any = -1;
++		uint64_t oldest_any = UINT64_MAX;
++		for (int i = 0; i < (int)entries.size(); i++) {
++			if (i == slot || !entries[i].valid || _is_pinned(entries[i], p_pinned_rids, p_pinned_count)) {
++				continue;
++			}
++			if (!entries[i].keyframe && entries[i].use_seq < oldest_non_kf) {
++				oldest_non_kf = entries[i].use_seq;
++				evict_non_kf = i;
++			}
++			if (entries[i].use_seq < oldest_any) {
++				oldest_any = entries[i].use_seq;
++				evict_any = i;
++			}
++		}
++		const int evict = evict_non_kf >= 0 ? evict_non_kf : evict_any;
++		if (evict < 0) {
++			break;
++		}
++		_free_entry(p_rd, entries[evict]);
++	}
++
++	_sync_meta();
++}
++
++const VpxGpuFrameCache::Entry *VpxGpuFrameCache::acquire(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only) {
++	if (max_bytes <= 0) {
++		return nullptr;
++	}
++	int best_idx = -1;
++	double best_dist = p_tolerance_msec + 0.001;
++	for (int i = 0; i < (int)entries.size(); i++) {
++		const Entry &e = entries[i];
++		if (!e.valid || (p_keyframe_only && !e.keyframe)) {
++			continue;
++		}
++		const double d = std::fabs(e.time_msec - p_target_msec);
++		if (d < best_dist) {
++			best_dist = d;
++			best_idx = i;
++		}
++	}
++	if (best_idx < 0) {
++		return nullptr;
++	}
++	entries[best_idx].use_seq = ++seq;
++	return &entries[best_idx];
++}
++
++void VpxGpuFrameCache::clear(RenderingDevice *p_rd) {
++	for (Entry &e : entries) {
++		_free_entry(p_rd, e);
++	}
++	entries.clear();
++	_sync_meta();
++}
++
++#endif
+diff --git a/vpx_seek_cache.h b/vpx_seek_cache.h
+new file mode 100644
+index 0000000..ee63a9c
+--- /dev/null
++++ b/vpx_seek_cache.h
+@@ -0,0 +1,74 @@
++#ifndef VPX_SEEK_CACHE_H
++#define VPX_SEEK_CACHE_H
++
++#ifdef GDEXTENSION
++
++#include <godot_cpp/classes/rendering_device.hpp>
++#include <godot_cpp/variant/rid.hpp>
++#include <godot_cpp/variant/vector2i.hpp>
++
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++using namespace godot;
++
++class VpxGpuFrameCache {
++public:
++	static constexpr int PLANE_COUNT = 4;
++
++	struct Entry {
++		double time_msec = -1.0;
++		bool keyframe = false;
++		int frame_format = 0;
++		int bytes_per_sample = 1;
++		float sample_scale = 1.0f;
++		Vector2i frame_size;
++		Vector2i chroma_size;
++		int plane_count = 0;
++		RID rid[PLANE_COUNT];
++		Vector2i plane_size[PLANE_COUNT];
++		int plane_format[PLANE_COUNT] = { -1, -1, -1, -1 };
++		RenderingDevice::DataFormat rd_format[PLANE_COUNT] = {};
++		int64_t bytes = 0;
++		uint64_t use_seq = 0;
++		bool valid = false;
++	};
++
++	struct LookupMeta {
++		double time_msec = -1.0;
++		bool keyframe = false;
++		int entry_index = -1;
++	};
++
++	VpxGpuFrameCache();
++	~VpxGpuFrameCache();
++
++	bool is_enabled() const { return max_bytes > 0; }
++	bool find_best(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only, double *r_found_msec) const;
++	void store(RenderingDevice *p_rd, double p_time_msec, bool p_keyframe, int p_frame_format, int p_bytes_per_sample,
++			float p_sample_scale, const Vector2i &p_frame_size, const Vector2i &p_chroma_size,
++			const RID p_src_rids[PLANE_COUNT], const Vector2i p_plane_sizes[PLANE_COUNT],
++			const int p_plane_formats[PLANE_COUNT], const RenderingDevice::DataFormat p_rd_formats[PLANE_COUNT],
++			int p_plane_count, const uint64_t *p_pinned_rids, int p_pinned_count);
++	const Entry *acquire(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only);
++	void clear(RenderingDevice *p_rd);
++
++private:
++	int64_t max_bytes = 512LL * 1024LL * 1024LL;
++	bool custom_budget = false;
++	int64_t used_bytes = 0;
++	uint64_t seq = 0;
++	std::vector<Entry> entries;
++	mutable std::mutex meta_mutex;
++	std::vector<LookupMeta> meta;
++
++	void _sync_meta();
++	bool _is_pinned(const Entry &p_entry, const uint64_t *p_pinned_rids, int p_pinned_count) const;
++	void _free_entry(RenderingDevice *p_rd, Entry &p_entry);
++	bool _ensure_entry_textures(RenderingDevice *p_rd, Entry &p_entry, const Vector2i p_plane_sizes[PLANE_COUNT],
++			const int p_plane_formats[PLANE_COUNT], const RenderingDevice::DataFormat p_rd_formats[PLANE_COUNT], int p_plane_count);
++};
++
++#endif
++#endif
+diff --git a/vpx_seek_exec.cpp b/vpx_seek_exec.cpp
+new file mode 100644
+index 0000000..2989994
+--- /dev/null
++++ b/vpx_seek_exec.cpp
+@@ -0,0 +1,578 @@
++#include "video_decoder.h"
++
++#ifdef GDEXTENSION
++#include "gdextension_build/gdex_print.h"
++#include <godot_cpp/classes/os.hpp>
++#else
++#include "core/os/os.h"
++#endif
++
++#include <chrono>
++#include <cmath>
++#include <deque>
++#include <string>
++#include <vector>
++
++static inline uint64_t vpx_seek_ticks_usec() {
++	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static void vpx_free_packet_deque(std::deque<AVPacket *> &p_packets) {
++	while (!p_packets.empty()) {
++		AVPacket *p = p_packets.front();
++		p_packets.pop_front();
++		av_packet_free(&p);
++	}
++}
++
++VpxSeekPlan VideoDecoder::plan_seek(double p_target_msec, double p_from_msec) const {
++	std::lock_guard<std::mutex> lk(seek_index_mutex);
++	const int64_t pixels = (int64_t)cached_video_width.load() * (int64_t)cached_video_height.load();
++	const bool can_continue = decoder_state.load() != DecoderState::END_OF_STREAM && !video_eof;
++	return seek_index.plan(p_target_msec, p_from_msec, decoded_cursor_msec.get(), can_continue, pixels, get_frame_rate(), seek_precise);
++}
++
++void VideoDecoder::_note_hw_fallback() {
++	if (!hw_active.exchange(false, std::memory_order_acq_rel)) {
++		return;
++	}
++	hw_unsupported.store(true, std::memory_order_release);
++	dmabuf_import = false;
++	hardware_saturated = true;
++	backend_switch_request.set(1);
++}
++
++void VideoDecoder::_configure_seek_accel() {
++	if (hw_active || hw_unsupported.load(std::memory_order_acquire) || uses_network_io() || frame_format == FFmpegFrameFormat::RGBA8 || multiview || audio_only || video_stream == nullptr) {
++		seek_accel.release();
++		return;
++	}
++	std::string direct;
++	int nal_len = 4;
++	VpxSeekKeyframe first_kf;
++	bool has_first_kf = false;
++	{
++		std::lock_guard<std::mutex> lk(seek_index_mutex);
++		nal_len = seek_index.get_nal_length_size();
++		const bool encrypted = av_packet_side_data_get(video_stream->codecpar->coded_side_data, video_stream->codecpar->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO) != nullptr;
++		if (seek_index.is_mov_container() && !encrypted && !file_path.is_empty() && !file_path.contains("://")) {
++			CharString utf8 = file_path.utf8();
++			direct.assign(utf8.get_data());
++			has_first_kf = seek_index.get_first_keyframe(first_kf);
++		}
++	}
++	seek_accel.configure(video_stream, _zero_copy_available(), direct, nal_len,
++			[this](uint64_t p_gen, double p_time, Ref<FFmpegFrame> p_frame, bool p_snap, double p_read_ms, double p_dec_ms) {
++				_emit_seek_hw_frame_async(p_gen, p_time, p_frame, p_snap, p_read_ms, p_dec_ms);
++			},
++			has_first_kf ? first_kf.pos : -1, has_first_kf ? first_kf.size : 0,
++			has_first_kf ? first_kf.pts : AV_NOPTS_VALUE, has_first_kf ? first_kf.dts : AV_NOPTS_VALUE);
++}
++
++void VideoDecoder::_try_submit_async_seek(uint64_t p_gen, double p_target_msec) {
++	if (hw_active || audio_only || multiview || !seek_accel.is_direct_ready()) {
++		return;
++	}
++	VpxSeekPlan plan;
++	{
++		std::lock_guard<std::mutex> lk(seek_index_mutex);
++		const int64_t pixels = (int64_t)cached_video_width.load() * (int64_t)cached_video_height.load();
++		const bool can_continue = decoder_state.load() != DecoderState::END_OF_STREAM && !video_eof;
++		plan = seek_index.plan(p_target_msec, seek_from_msec.get(), decoded_cursor_msec.get(), can_continue, pixels, get_frame_rate(), seek_precise);
++	}
++	if (plan.mode == VpxSeekMode::IN_GOP_CONTINUE) {
++		return;
++	}
++	if ((plan.snap_to_keyframe || plan.at_keyframe) && plan.kf_pos >= 0 && plan.kf_size > 0) {
++		VpxSeekAccel::AsyncRequest req;
++		req.gen = p_gen;
++		req.pos = plan.kf_pos;
++		req.size = plan.kf_size;
++		req.pts = plan.seek_pts;
++		req.dts = plan.kf_dts != AV_NOPTS_VALUE ? plan.kf_dts : plan.seek_pts;
++		req.expected_msec = plan.expected_kf_msec;
++		req.snap = plan.snap_to_keyframe;
++		if (seek_accel.submit_async(req)) {
++			async_submitted_gen.store(p_gen, std::memory_order_release);
++		}
++	}
++}
++
++void VideoDecoder::_emit_seek_hw_frame_async(uint64_t p_gen, double p_frame_time, Ref<FFmpegFrame> p_hw_frame, bool p_snap, double p_read_ms, double p_dec_ms) {
++	if (!p_hw_frame.is_valid() || p_hw_frame->get_frame()->hw_frames_ctx == nullptr || thread_abort.is_set() || p_gen != seek_gen.load(std::memory_order_acquire)) {
++		return;
++	}
++	const uint64_t t_map0 = vpx_seek_ticks_usec();
++	Ref<DecodedFrame> out;
++	if (p_hw_frame->get_frame()->format == AV_PIX_FMT_VAAPI || p_hw_frame->get_frame()->format == AV_PIX_FMT_VULKAN) {
++		out = _map_hw_frame_dmabuf(p_frame_time, p_hw_frame, seek_accel.is_dmabuf_capable());
++	}
++	if (!out.is_valid()) {
++		out = _transfer_hw_frame_direct(p_frame_time, p_hw_frame->get_frame());
++	}
++	if (!out.is_valid()) {
++		Ref<FFmpegFrame> sw = _transfer_hw_frame(p_hw_frame);
++		if (sw.is_valid()) {
++			out = _frame_to_planes(p_frame_time, sw);
++		}
++	}
++	if (!out.is_valid() || thread_abort.is_set()) {
++		return;
++	}
++	out->set_keyframe(true);
++	out->set_seek_result(true);
++	out->set_seek_snap(p_snap);
++	const uint64_t t_emit = vpx_seek_ticks_usec();
++	bool accepted = false;
++	decoded_frames_mutex->lock();
++	if (p_gen == seek_gen.load(std::memory_order_acquire) && !thread_abort.is_set()) {
++		decoded_frames.push_back(out);
++		fast_emitted_msec.set(p_frame_time);
++		fast_emitted_gen.store(p_gen, std::memory_order_release);
++		last_decoded_frame_time.set(p_frame_time);
++		playback_clock_msec.set(p_frame_time);
++		accepted = true;
++	}
++	decoded_frames_mutex->unlock();
++	if (accepted && (debug_stats || seek_profile)) {
++		const uint64_t req_t0 = seek_request_usec.load();
++		const double total_ms = req_t0 > 0 && t_emit >= req_t0 ? (t_emit - req_t0) / 1000.0 : (p_read_ms + p_dec_ms);
++		print_line(vformat("Seek first frame at %.2f ms, decode %.1f ms (sw-direct read %.1f dec %.1f map %.1f)",
++				p_frame_time, total_ms, p_read_ms, p_dec_ms, (t_emit - t_map0) / 1000.0));
++	}
++}
++
++void VideoDecoder::_demux_pause_detach(std::deque<AVPacket *> &r_stale) {
++	if (demux_thread == nullptr) {
++		return;
++	}
++	std::unique_lock<std::mutex> lk(demux_mutex);
++	demux_pause_req = true;
++	demux_cv.notify_all();
++	demux_cv.wait(lk, [&]() { return demux_paused || demux_abort.load() || thread_abort.is_set(); });
++	r_stale.swap(demux_queue);
++	demux_bytes = 0;
++	demux_status = 0;
++}
++
++int VideoDecoder::_seek_container(const VpxSeekPlan &p_plan) {
++	const int64_t start_ts = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
++	const int64_t target_ts = (int64_t)std::llround(p_plan.target_msec / (video_time_base_in_seconds * 1000.0)) + start_ts;
++	int64_t seek_ts = p_plan.seek_pts;
++	if (p_plan.has_index && p_plan.next_kf_pts > seek_ts + 2) {
++		seek_ts += 2;
++	}
++	int seek_result = av_seek_frame(format_context, video_stream->index, seek_ts, AVSEEK_FLAG_BACKWARD);
++	if (seek_result < 0) {
++		seek_result = avformat_seek_file(format_context, video_stream->index, INT64_MIN, seek_ts, seek_ts, 0);
++	}
++	if (seek_result < 0) {
++		const int flags = p_plan.forward ? 0 : AVSEEK_FLAG_BACKWARD;
++		seek_result = av_seek_frame(format_context, video_stream->index, target_ts, flags);
++	}
++	if (seek_result < 0 && p_plan.forward) {
++		seek_result = av_seek_frame(format_context, video_stream->index, target_ts, AVSEEK_FLAG_BACKWARD);
++	}
++	if (seek_result >= 0 && video_stream != nullptr) {
++		std::lock_guard<std::mutex> lk(seek_index_mutex);
++		seek_index.sync_from_stream(video_stream);
++	}
++	return seek_result;
++}
++
++bool VideoDecoder::_emit_seek_hw_frame(double p_frame_time, Ref<FFmpegFrame> p_hw_frame, bool p_snap) {
++	if (!p_hw_frame.is_valid()) {
++		return false;
++	}
++	AVFrame *raw = p_hw_frame->get_frame();
++	_update_color_info(raw);
++	_check_frame_metadata(raw);
++	Ref<DecodedFrame> out;
++	if (raw->hw_frames_ctx != nullptr) {
++		if (raw->format == AV_PIX_FMT_VAAPI || raw->format == AV_PIX_FMT_VULKAN) {
++			out = _map_hw_frame_dmabuf(p_frame_time, p_hw_frame, !hw_active && seek_accel.is_dmabuf_capable());
++		}
++		if (!out.is_valid()) {
++			out = _transfer_hw_frame_direct(p_frame_time, raw);
++		}
++		if (!out.is_valid()) {
++			Ref<FFmpegFrame> sw = _transfer_hw_frame(p_hw_frame);
++			if (sw.is_valid()) {
++				out = _frame_to_planes(p_frame_time, sw);
++			}
++		}
++	} else {
++		if (hw_active && !is_hardware_pixel_format((AVPixelFormat)raw->format)) {
++			_note_hw_fallback();
++		}
++		out = _frame_to_planes(p_frame_time, p_hw_frame);
++	}
++	if (!out.is_valid()) {
++		return false;
++	}
++	out->set_keyframe(true);
++	out->set_seek_result(true);
++	out->set_seek_snap(p_snap);
++	decoded_frames_mutex->lock();
++	decoded_frames.push_back(out);
++	decoded_frames_mutex->unlock();
++	last_decoded_frame_time.set(p_frame_time);
++	decoded_cursor_msec.set(p_frame_time);
++	return true;
++}
++
++void VideoDecoder::_seek_command(double p_target_timestamp) {
++	if (io_cancelled.load()) {
++		return;
++	}
++	struct IoScope {
++		VideoDecoder *decoder;
++		explicit IoScope(VideoDecoder *p_decoder) : decoder(p_decoder) { decoder->_begin_io(); }
++		~IoScope() { decoder->_end_io(); }
++	} io_scope(this);
++	if (audio_only) {
++		_seek_audio_only(p_target_timestamp);
++		return;
++	}
++	_apply_stream_requests();
++	const double latest = latest_seek_msec.get();
++	if (Math::abs(latest - p_target_timestamp) > 1.0) {
++		return;
++	}
++	p_target_timestamp = latest;
++
++	const uint64_t my_gen = seek_gen.load(std::memory_order_acquire);
++	const uint64_t req_t0 = seek_request_usec.load();
++	const uint64_t cmd_t0 = vpx_seek_ticks_usec();
++	seek_issued_usec = req_t0 > 0 ? req_t0 : cmd_t0;
++	const double cache_skip = skip_after_seek_msec.exchange(-1.0);
++	const bool cached_already_shown = cache_skip >= 0.0;
++	const bool async_claimed = !cached_already_shown && async_submitted_gen.load(std::memory_order_acquire) == my_gen;
++
++	VpxSeekPlan plan;
++	{
++		std::lock_guard<std::mutex> lk(seek_index_mutex);
++		const int64_t pixels = (int64_t)cached_video_width.load() * (int64_t)cached_video_height.load();
++		const bool can_continue = !cached_already_shown && !async_claimed && decoder_state.load() != DecoderState::END_OF_STREAM && !video_eof;
++		plan = seek_index.plan(p_target_timestamp, seek_from_msec.get(), decoded_cursor_msec.get(), can_continue, pixels, get_frame_rate(), cached_already_shown ? true : seek_precise);
++	}
++
++	if (plan.mode == VpxSeekMode::IN_GOP_CONTINUE && !cached_already_shown) {
++		while (!pending_hw_frames.is_empty() && pending_hw_frames[0].time < plan.skip_until_msec) {
++			pending_hw_frames.remove_at(0);
++		}
++		tempo_reset = true;
++		skip_output_until_time = plan.skip_until_msec;
++		seek_first_frame_pending = true;
++		seek_snap_pending.store(false);
++		lag_ema = 0.0;
++		drop_window_usec = 0;
++		drop_accum = 0.0;
++		tier_trial = true;
++		late_frames = 0;
++		healthy_frames = 0;
++		severe_late_frames = 0;
++		tight_frames = 0;
++		window_frames = 0;
++		playback_clock_msec.set(p_target_timestamp);
++		audio_clock_msec = p_target_timestamp;
++		decoder_state = DecoderState::READY;
++		skip_current_outputs.clear();
++		if (seek_profile) {
++			print_line(vformat("Seek in-GOP continue -> %.1f ms (from %.1f ms, wait %.2f ms)", p_target_timestamp, decoded_cursor_msec.get(), (cmd_t0 - seek_issued_usec) / 1000.0));
++		}
++		return;
++	}
++
++	std::deque<AVPacket *> stale_packets;
++	_demux_pause_detach(stale_packets);
++	struct DemuxResumeGuard {
++		VideoDecoder *d;
++		bool resumed = false;
++		explicit DemuxResumeGuard(VideoDecoder *p_d) : d(p_d) {}
++		void resume_now() {
++			if (!resumed) {
++				resumed = true;
++				d->_demux_resume();
++			}
++		}
++		~DemuxResumeGuard() { resume_now(); }
++	} demux_guard(this);
++	const uint64_t t_demux = vpx_seek_ticks_usec();
++
++	_drain_retired_frames();
++	pending_hw_frames.clear();
++	decoded_cursor_msec.set(-1.0);
++	tempo_reset = true;
++	lag_ema = 0.0;
++	drop_window_usec = 0;
++	drop_accum = 0.0;
++	idle_window_usec = 0;
++	busy_window_usec = 0;
++	tier_trial = true;
++	late_frames = 0;
++	healthy_frames = 0;
++	severe_late_frames = 0;
++	tight_frames = 0;
++	window_frames = 0;
++
++	const double target_clock = plan.snap_to_keyframe ? plan.expected_kf_msec : p_target_timestamp;
++	playback_clock_msec.set(target_clock);
++	audio_clock_msec = target_clock;
++	seek_snap_pending.store(plan.snap_to_keyframe);
++	skip_output_until_time = cached_already_shown ? cache_skip : plan.skip_until_msec;
++	seek_first_frame_pending = !cached_already_shown;
++
++	const bool use_sw_accel = !hw_active && !cached_already_shown && !async_claimed && !multiview && seek_accel.is_configured() && (plan.snap_to_keyframe || plan.at_keyframe);
++
++	if (reprime_packet != nullptr) {
++		av_packet_free(&reprime_packet);
++	}
++	if (!use_sw_accel) {
++		if (video_codec_context != nullptr && (hw_active || sw_codec_dirty)) {
++			avcodec_flush_buffers(video_codec_context);
++			sw_codec_dirty = false;
++		}
++		if (has_audio && audio_codec_context != nullptr) {
++			avcodec_flush_buffers(audio_codec_context);
++		}
++	}
++	const uint64_t t_flush = vpx_seek_ticks_usec();
++
++	if (Math::abs(latest_seek_msec.get() - p_target_timestamp) > 1.0 || seek_gen.load(std::memory_order_acquire) != my_gen) {
++		vpx_free_packet_deque(stale_packets);
++		return;
++	}
++
++	const int seek_result = _seek_container(plan);
++	if (seek_result < 0) {
++		print_line(vformat("Seek failed: %s", ffmpeg_get_error_message(seek_result)));
++	}
++	const uint64_t t_avseek = vpx_seek_ticks_usec();
++
++	video_eof = false;
++	last_video_packet_msec = target_clock;
++	multiview_pending.unref();
++	multiview_pending_view = -1;
++
++	bool async_handled = false;
++	if (async_claimed) {
++		seek_accel.wait_for_gen(my_gen);
++		if (fast_emitted_gen.load(std::memory_order_acquire) == my_gen) {
++			const double emitted_msec = fast_emitted_msec.get();
++			seek_first_frame_pending = false;
++			first_frame_emitted = true;
++			seek_snap_pending.store(false);
++			skip_output_until_time = emitted_msec + 1.0;
++			playback_clock_msec.set(emitted_msec);
++			audio_clock_msec = emitted_msec;
++			decoded_cursor_msec.set(emitted_msec);
++			last_seek_done_usec = vpx_seek_ticks_usec();
++			async_handled = true;
++		}
++	}
++	if (cached_already_shown) {
++		first_frame_emitted = true;
++		last_seek_done_usec = vpx_seek_ticks_usec();
++	}
++
++	const bool try_fast_first = seek_result >= 0 && !cached_already_shown && !async_handled && !multiview && video_codec_context != nullptr &&
++			frame_format != FFmpegFrameFormat::RGBA8 && (plan.snap_to_keyframe || plan.at_keyframe);
++
++	if (try_fast_first) {
++		AVPacket *first_pkt = av_packet_alloc();
++		std::vector<AVPacket *> deferred_audio;
++		bool got_video_pkt = false;
++		if (first_pkt != nullptr) {
++			for (int i = 0; i < 96; i++) {
++				if (Math::abs(latest_seek_msec.get() - p_target_timestamp) > 1.0 || seek_gen.load(std::memory_order_acquire) != my_gen) {
++					break;
++				}
++				if (av_read_frame(format_context, first_pkt) < 0) {
++					break;
++				}
++				if (first_pkt->stream_index == video_stream->index) {
++					{
++						std::lock_guard<std::mutex> lk(seek_index_mutex);
++						seek_index.note_packet(first_pkt);
++					}
++					got_video_pkt = true;
++					break;
++				}
++				if (audio_format_context == nullptr && has_audio && audio_stream && first_pkt->stream_index == audio_stream->index && deferred_audio.size() < 24) {
++					deferred_audio.push_back(av_packet_clone(first_pkt));
++				}
++				av_packet_unref(first_pkt);
++			}
++		}
++		const uint64_t t_pkt = vpx_seek_ticks_usec();
++
++		if (got_video_pkt && Math::abs(latest_seek_msec.get() - p_target_timestamp) <= 1.0 && seek_gen.load(std::memory_order_acquire) == my_gen) {
++			const bool fallback_sw_accel = !hw_active && !multiview && seek_accel.is_configured();
++			if (use_sw_accel || fallback_sw_accel) {
++				double preview_msec = target_clock;
++				Ref<FFmpegFrame> hw_frame = seek_accel.decode_keyframe_packet(first_pkt, &preview_msec);
++				bool emitted = false;
++				if (hw_frame.is_valid() && seek_gen.load(std::memory_order_acquire) == my_gen) {
++					emitted = _emit_seek_hw_frame(preview_msec, hw_frame, plan.snap_to_keyframe);
++				}
++				const uint64_t t_emit = vpx_seek_ticks_usec();
++				if (emitted) {
++					seek_first_frame_pending = false;
++					skip_output_until_time = preview_msec + 1.0;
++					playback_clock_msec.set(preview_msec);
++					audio_clock_msec = preview_msec;
++					last_seek_done_usec = t_emit;
++					if (debug_stats || seek_profile) {
++						print_line(vformat("Seek first frame at %.2f ms, decode %.1f ms (sw-hw wait %.1f demux %.1f avseek %.1f pkt %.1f dec+emit %.1f)",
++								preview_msec, (t_emit - seek_issued_usec) / 1000.0, (cmd_t0 - seek_issued_usec) / 1000.0,
++								(t_demux - cmd_t0) / 1000.0, (t_avseek - t_flush) / 1000.0, (t_pkt - t_avseek) / 1000.0, (t_emit - t_pkt) / 1000.0));
++					}
++				}
++				if (video_codec_context != nullptr && sw_codec_dirty) {
++					avcodec_flush_buffers(video_codec_context);
++					sw_codec_dirty = false;
++				}
++				if (has_audio && audio_codec_context != nullptr) {
++					avcodec_flush_buffers(audio_codec_context);
++				}
++				if (seek_gen.load(std::memory_order_acquire) == my_gen) {
++					if (emitted && playback_paused.load()) {
++						reprime_packet = av_packet_clone(first_pkt);
++					} else {
++						AVFrame *tmp = av_frame_alloc();
++						if (tmp != nullptr) {
++							_send_packet(video_codec_context, tmp, first_pkt);
++							for (AVPacket *ap : deferred_audio) {
++								_send_packet(audio_codec_context, tmp, ap);
++							}
++							av_frame_free(&tmp);
++						}
++					}
++				}
++			} else if (hw_active || cached_video_width.load() >= 4096 || playback_paused.load()) {
++				AVPacket *saved_kf = av_packet_clone(first_pkt);
++				AVFrame *rx = av_frame_alloc();
++				bool emitted = false;
++				double first_time = target_clock;
++				bool drained = false;
++				if (rx != nullptr && avcodec_send_packet(video_codec_context, first_pkt) == 0) {
++					int rx_res = avcodec_receive_frame(video_codec_context, rx);
++					if (rx_res == AVERROR(EAGAIN)) {
++						drained = true;
++						avcodec_send_packet(video_codec_context, nullptr);
++						rx_res = avcodec_receive_frame(video_codec_context, rx);
++					}
++					if (rx_res == 0 && seek_gen.load(std::memory_order_acquire) == my_gen) {
++						if (rx->width > 0 && rx->height > 0) {
++							cached_video_width.store(rx->width);
++							cached_video_height.store(rx->height);
++						}
++						const int64_t ts = rx->best_effort_timestamp != AV_NOPTS_VALUE ? rx->best_effort_timestamp : rx->pts;
++						const int64_t video_origin = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
++						first_time = ts != AV_NOPTS_VALUE ? (double)(ts - video_origin) * video_time_base_in_seconds * 1000.0 : target_clock;
++						Ref<FFmpegFrame> ff;
++						ff.instantiate();
++						av_frame_move_ref(ff->get_frame(), rx);
++						emitted = _emit_seek_hw_frame(first_time, ff, plan.snap_to_keyframe);
++						if (emitted) {
++							const uint64_t t_emit = vpx_seek_ticks_usec();
++							seek_first_frame_pending = false;
++							last_seek_done_usec = t_emit;
++							playback_clock_msec.set(first_time);
++							audio_clock_msec = first_time;
++							if (debug_stats || seek_profile) {
++								print_line(vformat("Seek first frame at %.2f ms, decode %.1f ms (%s%s wait %.1f demux %.1f flush %.1f avseek %.1f pkt %.1f dec+emit %.1f)",
++										first_time, (t_emit - seek_issued_usec) / 1000.0, hw_active ? "hw" : "sw", drained ? "+drain" : "",
++										(cmd_t0 - seek_issued_usec) / 1000.0, (t_demux - cmd_t0) / 1000.0,
++										(t_flush - t_demux) / 1000.0, (t_avseek - t_flush) / 1000.0, (t_pkt - t_avseek) / 1000.0, (t_emit - t_pkt) / 1000.0));
++							}
++						}
++					}
++				}
++				demux_guard.resume_now();
++				if (drained && seek_gen.load(std::memory_order_acquire) == my_gen) {
++					avcodec_flush_buffers(video_codec_context);
++					sw_codec_dirty = false;
++					if (emitted && saved_kf != nullptr) {
++						reprime_packet = saved_kf;
++						saved_kf = nullptr;
++						skip_output_until_time = first_time + 1.0;
++					} else if (saved_kf != nullptr) {
++						avcodec_send_packet(video_codec_context, saved_kf);
++						if (!hw_active) {
++							sw_codec_dirty = true;
++						}
++					}
++				} else if (!hw_active) {
++					sw_codec_dirty = true;
++				}
++				if (rx != nullptr && seek_gen.load(std::memory_order_acquire) == my_gen) {
++					for (AVPacket *ap : deferred_audio) {
++						_send_packet(audio_codec_context, rx, ap);
++					}
++				}
++				if (rx != nullptr) {
++					av_frame_free(&rx);
++				}
++				if (saved_kf != nullptr) {
++					av_packet_free(&saved_kf);
++				}
++			} else {
++				AVFrame *rx = av_frame_alloc();
++				if (rx != nullptr) {
++					_send_packet(video_codec_context, rx, first_pkt);
++					for (AVPacket *ap : deferred_audio) {
++						_send_packet(audio_codec_context, rx, ap);
++					}
++					av_frame_free(&rx);
++				}
++			}
++		} else if (use_sw_accel) {
++			if (video_codec_context != nullptr && sw_codec_dirty) {
++				avcodec_flush_buffers(video_codec_context);
++				sw_codec_dirty = false;
++			}
++			if (has_audio && audio_codec_context != nullptr) {
++				avcodec_flush_buffers(audio_codec_context);
++			}
++		}
++
++		for (AVPacket *ap : deferred_audio) {
++			av_packet_free(&ap);
++		}
++		if (first_pkt != nullptr) {
++			av_packet_free(&first_pkt);
++		}
++	} else if (use_sw_accel) {
++		if (video_codec_context != nullptr && sw_codec_dirty) {
++			avcodec_flush_buffers(video_codec_context);
++			sw_codec_dirty = false;
++		}
++		if (has_audio && audio_codec_context != nullptr) {
++			avcodec_flush_buffers(audio_codec_context);
++		}
++	}
++
++	demux_guard.resume_now();
++
++	if (audio_format_context != nullptr) {
++		const double audio_target_msec = last_decoded_frame_time.get() > 0.0 && !seek_first_frame_pending ? last_decoded_frame_time.get() : target_clock;
++		const int64_t audio_start = audio_format_context->start_time != AV_NOPTS_VALUE ? audio_format_context->start_time : 0;
++		const int64_t audio_ts = (int64_t)(audio_target_msec * 1000.0) + audio_start;
++		if (av_seek_frame(audio_format_context, -1, audio_ts, AVSEEK_FLAG_BACKWARD) < 0) {
++			avformat_seek_file(audio_format_context, -1, INT64_MIN, audio_ts, audio_ts, 0);
++		}
++		audio_eof = false;
++		last_audio_packet_msec = audio_target_msec - 1000.0;
++	}
++
++	vpx_free_packet_deque(stale_packets);
++
++	if (Math::abs(latest_seek_msec.get() - p_target_timestamp) > 1.0 || seek_gen.load(std::memory_order_acquire) != my_gen) {
++		return;
++	}
++
++	decoder_state = DecoderState::READY;
++	skip_current_outputs.clear();
++}
+diff --git a/vpx_seek_index.cpp b/vpx_seek_index.cpp
+new file mode 100644
+index 0000000..9b61ad8
+--- /dev/null
++++ b/vpx_seek_index.cpp
+@@ -0,0 +1,424 @@
++#include "vpx_seek_index.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++static bool vpx_is_mov_format(const AVFormatContext *p_fmt) {
++	if (p_fmt == nullptr || p_fmt->iformat == nullptr || p_fmt->iformat->name == nullptr) {
++		return false;
++	}
++	const char *name = p_fmt->iformat->name;
++	return std::strstr(name, "mov") != nullptr || std::strstr(name, "mp4") != nullptr || std::strstr(name, "3gp") != nullptr || std::strstr(name, "mj2") != nullptr;
++}
++
++int vpx_detect_nal_length_size(const AVCodecParameters *p_par) {
++	if (p_par == nullptr || p_par->extradata == nullptr || p_par->extradata_size < 5) {
++		return 4;
++	}
++	const uint8_t *ed = p_par->extradata;
++	if (p_par->codec_id == AV_CODEC_ID_HEVC && p_par->extradata_size >= 23 && ed[0] == 1) {
++		const int sz = (ed[21] & 0x03) + 1;
++		return (sz >= 1 && sz <= 4) ? sz : 4;
++	}
++	if (p_par->codec_id == AV_CODEC_ID_H264 && p_par->extradata_size >= 7 && ed[0] == 1) {
++		const int sz = (ed[4] & 0x03) + 1;
++		return (sz >= 1 && sz <= 4) ? sz : 4;
++	}
++	return 4;
++}
++
++static bool vpx_nal_is_non_ref(AVCodecID p_codec, const uint8_t *p_header) {
++	if (p_codec == AV_CODEC_ID_HEVC) {
++		const int type = (p_header[0] >> 1) & 0x3F;
++		if (type >= 32) {
++			return false;
++		}
++		return type <= 8 && (type % 2) == 0;
++	}
++	if (p_codec == AV_CODEC_ID_H264) {
++		const int type = p_header[0] & 0x1F;
++		if (type != 1) {
++			return false;
++		}
++		return ((p_header[0] >> 5) & 0x03) == 0;
++	}
++	return false;
++}
++
++static bool vpx_nal_is_slice_hdr(AVCodecID p_codec, const uint8_t *p_header) {
++	if (p_codec == AV_CODEC_ID_HEVC) {
++		return ((p_header[0] >> 1) & 0x3F) < 32;
++	}
++	if (p_codec == AV_CODEC_ID_H264) {
++		const int type = p_header[0] & 0x1F;
++		return type == 1 || type == 5;
++	}
++	return false;
++}
++
++bool vpx_seek_packet_droppable(const AVPacket *p_packet, AVCodecID p_codec, int p_nal_length_size) {
++	if (p_packet == nullptr || p_packet->data == nullptr || p_packet->size < 6) {
++		return false;
++	}
++	if (p_packet->flags & AV_PKT_FLAG_KEY) {
++		return false;
++	}
++	if (p_packet->flags & AV_PKT_FLAG_DISPOSABLE) {
++		return true;
++	}
++	if (p_codec != AV_CODEC_ID_HEVC && p_codec != AV_CODEC_ID_H264) {
++		return false;
++	}
++	const uint8_t *data = p_packet->data;
++	const int size = p_packet->size;
++	if (data[0] == 0 && data[1] == 0 && (data[2] == 1 || (data[2] == 0 && data[3] == 1))) {
++		int i = 0;
++		while (i + 5 < size) {
++			const bool short_code = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
++			const bool long_code = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1;
++			if (!short_code && !long_code) {
++				i++;
++				continue;
++			}
++			const int header = i + (short_code ? 3 : 4);
++			if (header >= size) {
++				break;
++			}
++			if (vpx_nal_is_slice_hdr(p_codec, data + header)) {
++				return vpx_nal_is_non_ref(p_codec, data + header);
++			}
++			i = header + 1;
++		}
++		return false;
++	}
++	const int len_bytes = (p_nal_length_size >= 1 && p_nal_length_size <= 4) ? p_nal_length_size : 4;
++	int offset = 0;
++	while (offset + len_bytes + 1 <= size) {
++		uint32_t length = 0;
++		for (int b = 0; b < len_bytes; b++) {
++			length = (length << 8) | (uint32_t)data[offset + b];
++		}
++		if (length == 0 || (int64_t)offset + len_bytes + (int64_t)length > (int64_t)size) {
++			return false;
++		}
++		if (vpx_nal_is_slice_hdr(p_codec, data + offset + len_bytes)) {
++			return vpx_nal_is_non_ref(p_codec, data + offset + len_bytes);
++		}
++		offset += len_bytes + (int)length;
++	}
++	return false;
++}
++
++void VpxSeekIndex::clear() {
++	keyframes.clear();
++	start_ts = 0;
++	pts_dts_offset = 0;
++	time_base_sec = 0.0;
++	duration_msec = 0.0;
++	mov_container = false;
++	offset_calibrated = false;
++	nal_length_size = 4;
++	last_stream_entries = 0;
++}
++
++void VpxSeekIndex::_recompute_pts() {
++	if (time_base_sec <= 0.0) {
++		return;
++	}
++	for (VpxSeekKeyframe &kf : keyframes) {
++		kf.pts = kf.dts + pts_dts_offset;
++		kf.msec = (double)(kf.pts - start_ts) * time_base_sec * 1000.0;
++	}
++}
++
++void VpxSeekIndex::_populate_from_stream(const AVStream *p_stream) {
++	if (p_stream == nullptr || time_base_sec <= 0.0) {
++		return;
++	}
++	AVStream *stream_mut = const_cast<AVStream *>(p_stream);
++	const int total = avformat_index_get_entries_count(stream_mut);
++	last_stream_entries = total;
++	if (total <= 0) {
++		return;
++	}
++	keyframes.clear();
++	keyframes.reserve((size_t)std::min(total, 8192));
++	for (int i = 0; i < total; i++) {
++		const AVIndexEntry *entry = avformat_index_get_entry(stream_mut, i);
++		if (entry == nullptr || !(entry->flags & AVINDEX_KEYFRAME) || entry->timestamp == AV_NOPTS_VALUE) {
++			continue;
++		}
++		if (!keyframes.empty() && entry->timestamp <= keyframes.back().dts) {
++			continue;
++		}
++		VpxSeekKeyframe kf;
++		kf.dts = entry->timestamp;
++		kf.pts = kf.dts + pts_dts_offset;
++		kf.msec = (double)(kf.pts - start_ts) * time_base_sec * 1000.0;
++		kf.pos = mov_container ? entry->pos : -1;
++		kf.size = mov_container ? entry->size : 0;
++		keyframes.push_back(kf);
++	}
++}
++
++void VpxSeekIndex::build(const AVFormatContext *p_fmt, const AVStream *p_stream, double p_duration_msec) {
++	clear();
++	if (p_fmt == nullptr || p_stream == nullptr || p_stream->time_base.den <= 0 || p_stream->time_base.num <= 0) {
++		return;
++	}
++	time_base_sec = (double)p_stream->time_base.num / (double)p_stream->time_base.den;
++	start_ts = p_stream->start_time != AV_NOPTS_VALUE ? p_stream->start_time : 0;
++	duration_msec = p_duration_msec;
++	mov_container = vpx_is_mov_format(p_fmt);
++	nal_length_size = vpx_detect_nal_length_size(p_stream->codecpar);
++
++	AVStream *stream_mut = const_cast<AVStream *>(p_stream);
++	const int total = avformat_index_get_entries_count(stream_mut);
++	if (total <= 0) {
++		return;
++	}
++
++	if (mov_container && p_stream->start_time != AV_NOPTS_VALUE) {
++		const AVIndexEntry *first = avformat_index_get_entry(stream_mut, 0);
++		if (first != nullptr && first->timestamp != AV_NOPTS_VALUE) {
++			const int64_t diff = p_stream->start_time - first->timestamp;
++			const int64_t max_shift = (int64_t)(2.0 / time_base_sec);
++			if (diff > 0 && diff <= max_shift) {
++				pts_dts_offset = diff;
++			}
++		}
++	}
++
++	_populate_from_stream(p_stream);
++}
++
++bool VpxSeekIndex::sync_from_stream(const AVStream *p_stream) {
++	if (p_stream == nullptr || time_base_sec <= 0.0) {
++		return false;
++	}
++	AVStream *stream_mut = const_cast<AVStream *>(p_stream);
++	const int total = avformat_index_get_entries_count(stream_mut);
++	if (total <= last_stream_entries) {
++		return false;
++	}
++	_populate_from_stream(p_stream);
++	return !keyframes.empty();
++}
++
++void VpxSeekIndex::note_packet(const AVPacket *p_packet) {
++	if (p_packet == nullptr || time_base_sec <= 0.0 || !(p_packet->flags & AV_PKT_FLAG_KEY)) {
++		return;
++	}
++	if (mov_container && !offset_calibrated && p_packet->pts != AV_NOPTS_VALUE && p_packet->dts != AV_NOPTS_VALUE && !keyframes.empty()) {
++		auto it = std::lower_bound(keyframes.begin(), keyframes.end(), p_packet->dts,
++				[](const VpxSeekKeyframe &a, int64_t dts) { return a.dts < dts; });
++		const VpxSeekKeyframe *best = nullptr;
++		int64_t best_diff = INT64_MAX;
++		if (it != keyframes.end()) {
++			const int64_t d = std::llabs(it->dts - p_packet->dts);
++			if (d < best_diff) {
++				best_diff = d;
++				best = &(*it);
++			}
++		}
++		if (it != keyframes.begin()) {
++			auto prev = it - 1;
++			const int64_t d = std::llabs(prev->dts - p_packet->dts);
++			if (d < best_diff) {
++				best_diff = d;
++				best = &(*prev);
++			}
++		}
++		const int64_t tol = std::max<int64_t>(2, (int64_t)(0.005 / time_base_sec));
++		if (best != nullptr && best_diff <= tol) {
++			const int64_t observed_off = p_packet->pts - best->dts;
++			offset_calibrated = true;
++			if (observed_off != pts_dts_offset) {
++				pts_dts_offset = observed_off;
++				_recompute_pts();
++			}
++		}
++	}
++	if (!mov_container && p_packet->pts != AV_NOPTS_VALUE && last_stream_entries <= 1) {
++		const int64_t pts = p_packet->pts;
++		const double msec = (double)(pts - start_ts) * time_base_sec * 1000.0;
++		auto it = std::lower_bound(keyframes.begin(), keyframes.end(), pts,
++				[](const VpxSeekKeyframe &a, int64_t p) { return a.pts < p; });
++		if (it != keyframes.end() && std::llabs(it->pts - pts) <= 2) {
++			return;
++		}
++		if (it != keyframes.begin() && std::llabs((it - 1)->pts - pts) <= 2) {
++			return;
++		}
++		VpxSeekKeyframe kf;
++		kf.dts = p_packet->dts != AV_NOPTS_VALUE ? p_packet->dts : pts;
++		kf.pts = pts;
++		kf.msec = msec;
++		keyframes.insert(it, kf);
++	}
++}
++
++int VpxSeekIndex::_find_prev_index(double p_msec) const {
++	if (keyframes.empty()) {
++		return -1;
++	}
++	auto it = std::upper_bound(keyframes.begin(), keyframes.end(), p_msec + 15.0,
++			[](double t, const VpxSeekKeyframe &kf) { return t < kf.msec; });
++	if (it == keyframes.begin()) {
++		return 0;
++	}
++	return (int)(it - keyframes.begin()) - 1;
++}
++
++VpxSeekPlan VpxSeekIndex::plan(double p_target_msec, double p_from_msec, double p_decoded_msec, bool p_can_continue, int64_t p_pixels, double p_fps, bool p_precise) const {
++	VpxSeekPlan out;
++	out.target_msec = p_target_msec;
++	out.expected_kf_msec = p_target_msec;
++	out.forward = p_target_msec >= p_from_msec - 1.0;
++
++	if (time_base_sec <= 0.0) {
++		out.skip_until_msec = p_precise ? p_target_msec : (p_target_msec - 80.0);
++		return out;
++	}
++
++	const int64_t target_ts = (int64_t)std::llround(p_target_msec / (time_base_sec * 1000.0)) + start_ts;
++	out.seek_pts = target_ts;
++
++	const bool stream_indexed = last_stream_entries >= 2 && !keyframes.empty();
++	const bool covers_target = !keyframes.empty() && (keyframes.back().msec >= p_target_msec - 500.0 || (duration_msec > 0.0 && keyframes.back().msec >= duration_msec * 0.7));
++	const bool index_usable = !keyframes.empty() && (mov_container || (stream_indexed && covers_target));
++	out.has_index = index_usable;
++
++	const int count = (int)keyframes.size();
++	int prev_idx = index_usable ? _find_prev_index(p_target_msec) : -1;
++	int next_idx = (prev_idx >= 0 && prev_idx + 1 < count) ? (prev_idx + 1) : -1;
++	if (index_usable && prev_idx >= 0 && keyframes[prev_idx].msec > p_target_msec + 15.0) {
++		next_idx = prev_idx;
++		prev_idx = -1;
++	}
++
++	const bool heavy = p_pixels >= 3840LL * 2160LL;
++	const double fps = p_fps > 1.0 ? p_fps : 60.0;
++	const double frame_ms = 1000.0 / fps;
++
++	if (p_can_continue && out.forward && p_decoded_msec >= 0.0 && p_decoded_msec < p_target_msec) {
++		const bool same_gop = index_usable && prev_idx >= 0 && keyframes[prev_idx].msec <= p_decoded_msec + frame_ms * 1.5;
++		if (same_gop && (p_precise || !heavy)) {
++			const double decode_forward = p_target_msec - p_decoded_msec;
++			const double decode_from_kf = p_target_msec - keyframes[prev_idx].msec;
++			if (decode_forward + frame_ms * 2.0 < decode_from_kf) {
++				out.mode = VpxSeekMode::IN_GOP_CONTINUE;
++				out.seek_pts = keyframes[prev_idx].pts;
++				out.next_kf_pts = next_idx >= 0 ? keyframes[next_idx].pts : INT64_MAX;
++				out.expected_kf_msec = p_target_msec;
++				out.skip_until_msec = p_precise ? p_target_msec : (p_target_msec - 80.0);
++				return out;
++			}
++		}
++	}
++
++	if (!p_precise && heavy && index_usable && count > 0) {
++		int chosen = -1;
++		if (prev_idx >= 0 && std::fabs(p_target_msec - keyframes[prev_idx].msec) <= 80.0) {
++			if (!out.forward && keyframes[prev_idx].msec >= p_from_msec - 80.0 && prev_idx > 0) {
++				chosen = prev_idx - 1;
++			} else {
++				chosen = prev_idx;
++			}
++		} else if (out.forward) {
++			const bool prev_ok = prev_idx >= 0 && keyframes[prev_idx].msec > p_from_msec + 80.0;
++			const bool next_ok = next_idx >= 0 && (duration_msec <= 0.0 || keyframes[next_idx].msec < duration_msec - 50.0);
++			if (prev_ok && next_ok) {
++				const double d_prev = std::fabs(p_target_msec - keyframes[prev_idx].msec);
++				const double d_next = std::fabs(keyframes[next_idx].msec - p_target_msec);
++				chosen = (d_next <= d_prev) ? next_idx : prev_idx;
++			} else if (prev_ok) {
++				chosen = prev_idx;
++			} else if (next_ok) {
++				chosen = next_idx;
++			} else if (prev_idx >= 0) {
++				chosen = prev_idx;
++			}
++		} else {
++			int b_prev = prev_idx;
++			if (b_prev >= 0 && keyframes[b_prev].msec >= p_from_msec - 80.0 && b_prev > 0) {
++				b_prev--;
++			}
++			const bool prev_ok = b_prev >= 0 && keyframes[b_prev].msec < p_from_msec - 80.0;
++			const bool next_ok = next_idx >= 0 && keyframes[next_idx].msec < p_from_msec - 80.0;
++			if (prev_ok && next_ok) {
++				const double d_prev = std::fabs(p_target_msec - keyframes[b_prev].msec);
++				const double d_next = std::fabs(keyframes[next_idx].msec - p_target_msec);
++				chosen = (d_next < d_prev) ? next_idx : b_prev;
++			} else if (prev_ok) {
++				chosen = b_prev;
++			} else if (next_ok) {
++				chosen = next_idx;
++			} else {
++				chosen = 0;
++			}
++		}
++
++		if (chosen >= 0) {
++			out.mode = VpxSeekMode::KEYFRAME_SNAP;
++			out.snap_to_keyframe = true;
++			out.at_keyframe = true;
++			out.seek_pts = keyframes[chosen].pts;
++			out.next_kf_pts = (chosen + 1 < count) ? keyframes[chosen + 1].pts : INT64_MAX;
++			out.kf_dts = keyframes[chosen].dts;
++			out.kf_pos = keyframes[chosen].pos;
++			out.kf_size = keyframes[chosen].size;
++			out.expected_kf_msec = keyframes[chosen].msec;
++			out.skip_until_msec = -1.0;
++			return out;
++		}
++	}
++
++	if (!p_precise && heavy && !index_usable) {
++		out.mode = VpxSeekMode::KEYFRAME_SNAP;
++		out.snap_to_keyframe = true;
++		out.at_keyframe = true;
++		out.seek_pts = target_ts;
++		out.next_kf_pts = INT64_MAX;
++		out.expected_kf_msec = p_target_msec;
++		out.skip_until_msec = -1.0;
++		return out;
++	}
++
++	if (index_usable && prev_idx >= 0) {
++		int chosen = prev_idx;
++		if (!p_precise && out.forward && next_idx >= 0 && keyframes[next_idx].msec - p_target_msec <= 1000.0) {
++			chosen = next_idx;
++			out.mode = VpxSeekMode::KEYFRAME_SNAP;
++			out.snap_to_keyframe = true;
++			out.at_keyframe = true;
++			out.seek_pts = keyframes[chosen].pts;
++			out.next_kf_pts = (chosen + 1 < count) ? keyframes[chosen + 1].pts : INT64_MAX;
++			out.kf_dts = keyframes[chosen].dts;
++			out.kf_pos = keyframes[chosen].pos;
++			out.kf_size = keyframes[chosen].size;
++			out.expected_kf_msec = keyframes[chosen].msec;
++			out.skip_until_msec = -1.0;
++			return out;
++		}
++		out.mode = VpxSeekMode::EXACT_DECODE;
++		out.seek_pts = keyframes[chosen].pts;
++		out.next_kf_pts = (chosen + 1 < count) ? keyframes[chosen + 1].pts : INT64_MAX;
++		out.kf_dts = keyframes[chosen].dts;
++		out.kf_pos = keyframes[chosen].pos;
++		out.kf_size = keyframes[chosen].size;
++		out.expected_kf_msec = keyframes[chosen].msec;
++		out.at_keyframe = std::fabs(p_target_msec - keyframes[chosen].msec) <= std::max(25.0, frame_ms * 1.5);
++		out.skip_until_msec = p_precise ? p_target_msec : (p_target_msec - 80.0);
++		return out;
++	}
++
++	out.mode = VpxSeekMode::EXACT_DECODE;
++	out.seek_pts = target_ts;
++	out.next_kf_pts = INT64_MAX;
++	out.expected_kf_msec = p_target_msec;
++	out.skip_until_msec = p_precise ? p_target_msec : (p_target_msec - 80.0);
++	return out;
++}
+diff --git a/vpx_seek_index.h b/vpx_seek_index.h
+new file mode 100644
+index 0000000..b9f7944
+--- /dev/null
++++ b/vpx_seek_index.h
+@@ -0,0 +1,80 @@
++#ifndef VPX_SEEK_INDEX_H
++#define VPX_SEEK_INDEX_H
++
++#include <cstdint>
++#include <vector>
++
++extern "C" {
++#include "libavcodec/avcodec.h"
++#include "libavformat/avformat.h"
++}
++
++enum class VpxSeekMode {
++	IN_GOP_CONTINUE,
++	KEYFRAME_SNAP,
++	EXACT_DECODE
++};
++
++struct VpxSeekKeyframe {
++	int64_t dts = 0;
++	int64_t pts = 0;
++	double msec = 0.0;
++	int64_t pos = -1;
++	int size = 0;
++};
++
++struct VpxSeekPlan {
++	VpxSeekMode mode = VpxSeekMode::EXACT_DECODE;
++	bool forward = true;
++	bool snap_to_keyframe = false;
++	bool at_keyframe = false;
++	bool has_index = false;
++	int64_t seek_pts = 0;
++	int64_t next_kf_pts = INT64_MAX;
++	int64_t kf_dts = AV_NOPTS_VALUE;
++	int64_t kf_pos = -1;
++	int kf_size = 0;
++	double target_msec = 0.0;
++	double expected_kf_msec = 0.0;
++	double skip_until_msec = -1.0;
++};
++
++class VpxSeekIndex {
++	std::vector<VpxSeekKeyframe> keyframes;
++	int64_t start_ts = 0;
++	int64_t pts_dts_offset = 0;
++	double time_base_sec = 0.0;
++	double duration_msec = 0.0;
++	bool mov_container = false;
++	bool offset_calibrated = false;
++	int nal_length_size = 4;
++	int last_stream_entries = 0;
++
++	void _recompute_pts();
++	int _find_prev_index(double p_msec) const;
++	void _populate_from_stream(const AVStream *p_stream);
++
++public:
++	void clear();
++	void build(const AVFormatContext *p_fmt, const AVStream *p_stream, double p_duration_msec);
++	bool sync_from_stream(const AVStream *p_stream);
++	void note_packet(const AVPacket *p_packet);
++	VpxSeekPlan plan(double p_target_msec, double p_from_msec, double p_decoded_msec, bool p_can_continue, int64_t p_pixels, double p_fps, bool p_precise) const;
++	bool is_mov_container() const { return mov_container; }
++	int get_nal_length_size() const { return nal_length_size; }
++	int get_keyframe_count() const { return (int)keyframes.size(); }
++	bool get_first_keyframe(VpxSeekKeyframe &r_out) const {
++		if (keyframes.empty()) {
++			return false;
++		}
++		r_out = keyframes.front();
++		return true;
++	}
++	double get_time_base_sec() const { return time_base_sec; }
++	int64_t get_start_ts() const { return start_ts; }
++};
++
++bool vpx_seek_packet_droppable(const AVPacket *p_packet, AVCodecID p_codec, int p_nal_length_size);
++int vpx_detect_nal_length_size(const AVCodecParameters *p_par);
++
++#endif
+diff --git a/vpx_seek_upload.cpp b/vpx_seek_upload.cpp
+new file mode 100644
+index 0000000..f788738
+--- /dev/null
++++ b/vpx_seek_upload.cpp
+@@ -0,0 +1,179 @@
++#include "ffmpeg_video_stream.h"
++
++#ifdef GDEXTENSION
++
++#include <godot_cpp/classes/rendering_device.hpp>
++#include <godot_cpp/classes/rendering_server.hpp>
++
++typedef RenderingDevice RD;
++typedef RenderingServer RS;
++
++static const RenderingDevice::DataFormat VPX_CACHE_RD_FORMATS[4] = {
++	RenderingDevice::DATA_FORMAT_R8_UNORM,
++	RenderingDevice::DATA_FORMAT_R8G8_UNORM,
++	RenderingDevice::DATA_FORMAT_R16_UNORM,
++	RenderingDevice::DATA_FORMAT_R16G16_UNORM,
++};
++
++bool VideoPlaneUploader::find_cached_frame(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only, double *r_found_msec) const {
++	return gpu_cache.find_best(p_target_msec, p_tolerance_msec, p_keyframe_only, r_found_msec);
++}
++
++void VideoPlaneUploader::request_present_cached(double p_target_msec, double p_tolerance_msec, bool p_keyframe_only) {
++	queue_mutex->lock();
++	pending_cache_target_msec = p_target_msec;
++	pending_cache_tolerance_msec = p_tolerance_msec;
++	pending_cache_kf_only = p_keyframe_only;
++	cache_present_pending.store(true);
++	queue_mutex->unlock();
++	flush_requested.store(true);
++	RS::get_singleton()->call_on_render_thread(callable_mp(this, &VideoPlaneUploader::_upload_internal));
++}
++
++void VideoPlaneUploader::_collect_pinned_rids(uint64_t r_pinned[SET_COUNT * PLANE_COUNT], int &r_count) const {
++	r_count = 0;
++	for (int s = 0; s < SET_COUNT; s++) {
++		for (int p = 0; p < PLANE_COUNT; p++) {
++			if (planes[s][p].bound_external && planes[s][p].texture.is_valid()) {
++				const RID r = planes[s][p].texture->get_texture_rd_rid();
++				if (r.is_valid()) {
++					r_pinned[r_count++] = (uint64_t)r.get_id();
++				}
++			}
++		}
++	}
++}
++
++void VideoPlaneUploader::_snapshot_frame_to_cache(const Ref<DecodedFrame> &p_frame, int p_set, const PlaneSpec p_specs[PLANE_COUNT]) {
++	if (!gpu_cache.is_enabled() || !p_frame.is_valid()) {
++		return;
++	}
++	if (!p_frame->is_keyframe() && !p_frame->is_seek_result()) {
++		return;
++	}
++	RD *rd = RS::get_singleton()->get_rendering_device();
++	if (rd == nullptr) {
++		return;
++	}
++	RID src_rids[PLANE_COUNT];
++	Vector2i plane_sizes[PLANE_COUNT];
++	int plane_formats[PLANE_COUNT] = { 0, 0, 0, 0 };
++	RenderingDevice::DataFormat rd_formats[PLANE_COUNT] = {};
++	int plane_count = 0;
++	PlaneTexture *set = planes[p_set];
++	for (int i = 0; i < PLANE_COUNT; i++) {
++		if (!p_specs[i].used) {
++			break;
++		}
++		RID src;
++		if (p_specs[i].pinned) {
++			if (p_frame->is_dmabuf() && dmabuf_planes != nullptr && i < dmabuf_planes->count) {
++				src = dmabuf_planes->rid[i];
++			} else if (gpu && !p_frame->is_dmabuf()) {
++				src = gpu->get_plane_rid(uploading_slot, i);
++			}
++		}
++		if (!src.is_valid()) {
++			src = set[i].mip_rid;
++		}
++		if (!src.is_valid()) {
++			return;
++		}
++		src_rids[i] = src;
++		plane_sizes[i] = p_specs[i].size;
++		plane_formats[i] = p_specs[i].format;
++		rd_formats[i] = VPX_CACHE_RD_FORMATS[p_specs[i].format];
++		plane_count = i + 1;
++	}
++	if (plane_count <= 0) {
++		return;
++	}
++	uint64_t pinned_rids[SET_COUNT * PLANE_COUNT];
++	int pinned_count = 0;
++	_collect_pinned_rids(pinned_rids, pinned_count);
++	gpu_cache.store(rd, p_frame->get_time(), p_frame->is_keyframe(), (int)p_frame->get_format(),
++			p_frame->get_bytes_per_sample(), p_frame->get_sample_scale(), p_frame->get_frame_size(), p_frame->get_chroma_size(),
++			src_rids, plane_sizes, plane_formats, rd_formats, plane_count, pinned_rids, pinned_count);
++}
++
++bool VideoPlaneUploader::_present_cached_internal() {
++	if (!cache_present_pending.exchange(false)) {
++		return false;
++	}
++	double target_msec = -1.0;
++	double tol_msec = 50.0;
++	bool kf_only = false;
++	queue_mutex->lock();
++	target_msec = pending_cache_target_msec;
++	tol_msec = pending_cache_tolerance_msec;
++	kf_only = pending_cache_kf_only;
++	queue_mutex->unlock();
++
++	const VpxGpuFrameCache::Entry *entry = gpu_cache.acquire(target_msec, tol_msec, kf_only);
++	if (entry == nullptr || entry->plane_count <= 0) {
++		return false;
++	}
++	RD *rd = RS::get_singleton()->get_rendering_device();
++	if (rd == nullptr) {
++		return false;
++	}
++
++	const int next_set = (current_set.load() + 1) % SET_COUNT;
++	PlaneTexture *set = planes[next_set];
++	PlaneSpec specs[PLANE_COUNT];
++	for (int i = 0; i < PLANE_COUNT; i++) {
++		specs[i].used = i < entry->plane_count;
++		if (!specs[i].used) {
++			continue;
++		}
++		specs[i].size = entry->plane_size[i];
++		specs[i].format = entry->plane_format[i];
++		specs[i].pipeline = entry->plane_format[i];
++		specs[i].pinned = true;
++		specs[i].strips = 1;
++		specs[i].strip_rows = entry->plane_size[i].y;
++		_ensure_plane(set[i], specs[i]);
++	}
++
++	bool needs_mips = false;
++	const int last_plane = entry->plane_count - 1;
++	for (int i = 0; i < entry->plane_count; i++) {
++		if (!entry->rid[i].is_valid()) {
++			return false;
++		}
++		if (set[i].mipmaps <= 1 && set[i].texture.is_valid()) {
++			set[i].texture->set_texture_rd_rid(entry->rid[i]);
++			set[i].bound_external = true;
++		} else if (set[i].mip_rid.is_valid()) {
++			if (set[i].bound_external && set[i].texture.is_valid()) {
++				set[i].texture->set_texture_rd_rid(set[i].mip_rid);
++				set[i].bound_external = false;
++			}
++			const BitField<RD::BarrierMask> barrier = (i == last_plane) ? RD::BARRIER_MASK_ALL_BARRIERS : RD::BARRIER_MASK_NO_BARRIER;
++			rd->texture_copy(entry->rid[i], set[i].mip_rid, Vector3(), Vector3(), Vector3(entry->plane_size[i].x, entry->plane_size[i].y, 1), 0, 0, 0, 0, barrier);
++			if (set[i].mipmaps >= 2) {
++				needs_mips = true;
++			}
++		}
++	}
++	if (needs_mips) {
++		for (int i = 0; i < entry->plane_count; i++) {
++			if (set[i].mipmaps >= 2) {
++				_generate_mips(set[i], specs[i].pipeline);
++			}
++		}
++	}
++
++	queue_mutex->lock();
++	frame_times[next_set].store(entry->time_msec, std::memory_order_release);
++	last_format.store(entry->frame_format);
++	last_sample_scale.store(entry->sample_scale);
++	last_bytes_per_sample.store(entry->bytes_per_sample);
++	current_set.store(next_set, std::memory_order_release);
++	frame_serial.fetch_add(1, std::memory_order_release);
++	queue_mutex->unlock();
++	flush_requested.store(false);
++	return true;
++}
++
++#endif
+diff --git a/vpx_vulkan.cpp b/vpx_vulkan.cpp
+index 8a50042..302d7ff 100644
+--- a/vpx_vulkan.cpp
++++ b/vpx_vulkan.cpp
+@@ -518,8 +518,8 @@ void VpxPinnedPool::recycle(VpxPinnedBuffer *p_buffer) {
+ 		for (VpxPinnedBuffer *b : free_buffers) {
+ 			idle_bytes += (int64_t)b->size;
+ 		}
+-		const int64_t max_idle = (int64_t)2048 << 20;
+-		while (free_buffers.size() > 24 || (free_buffers.size() > 4 && idle_bytes > max_idle)) {
++		const int64_t max_idle = MIN(max_bytes / 2, (int64_t)4608 << 20);
++		while (free_buffers.size() > 36 || (free_buffers.size() > 4 && idle_bytes > max_idle)) {
+ 			VpxPinnedBuffer *stale = free_buffers.front();
+ 			free_buffers.erase(free_buffers.begin());
+ 			idle_bytes -= (int64_t)stale->size;

@@ -16,8 +16,13 @@ uniform int instance_count = 18;
 uniform int object_count = 18;
 uniform float clock = 0.0;
 uniform float bass = 0.0;
-uniform float mids = 0.0;
+uniform float sub = 0.0;
 uniform float treble = 0.0;
+uniform float beat_pulse = 0.0;
+uniform float bar_pulse = 0.0;
+uniform float drop_pulse = 0.0;
+uniform float beat_phase = 0.0;
+uniform float bar_phase = 0.0;
 uniform float impulse = 0.0;
 uniform float intensity = 0.75;
 uniform float sensitivity = 1.75;
@@ -36,15 +41,24 @@ float hash(float n) {
 
 float energy(float pitch, float channel, float age) {
 	float band = mix(0.5 / 48.0, 47.5 / 48.0, clamp(pitch, 0.0, 1.0));
-	float row = (spectral_channel_count == 1 ? 0.0 : channel) * 192.0;
-	float index = float(spectral_history_head) + min(0.0, spectral_history_fraction - age * 45.0);
-	float first = mod(floor(index), 192.0);
-	float second = mod(first + 1.0, 192.0);
-	float past = mix(textureLod(spectral_history_texture, vec2(band, (row + first + 0.5) / 384.0), 0.0).r,
-		textureLod(spectral_history_texture, vec2(band, (row + second + 0.5) / 384.0), 0.0).r, fract(index));
-	past *= 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.05, age);
 	float current = textureLod(spectrum_texture, vec2(band, (channel + 0.5) / 50.0), 0.0).r;
-	return 1.0 - exp(-pow(max(mix(current, past, smoothstep(0.0, 0.12, age)), 0.0), 1.6) * sensitivity * 1.8);
+	float val = current;
+	if (age > 0.0001) {
+		float row = (spectral_channel_count == 1 ? 0.0 : channel) * 192.0;
+		float index = float(spectral_history_head) + min(0.0, spectral_history_fraction - age * 45.0);
+		float first = mod(floor(index), 192.0);
+		float f = fract(index);
+		float past;
+		if (first < 191.0) {
+			past = textureLod(spectral_history_texture, vec2(band, (row + first + f + 0.5) * (1.0 / 384.0)), 0.0).r;
+		} else {
+			past = mix(textureLod(spectral_history_texture, vec2(band, (row + 191.5) * (1.0 / 384.0)), 0.0).r,
+				textureLod(spectral_history_texture, vec2(band, (row + 0.5) * (1.0 / 384.0)), 0.0).r, f);
+		}
+		past *= 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.05, age);
+		val = mix(current, past, smoothstep(0.0, 0.12, age));
+	}
+	return 1.0 - exp(-pow(max(val, 0.0), 1.6) * sensitivity * 1.8);
 }
 
 vec3 colour(float seed, float channel) {
@@ -82,7 +96,7 @@ vec3 tetra(float digit) {
 vec3 surface(float u, float v, float id, float signal, float wave, float t) {
 	float a = u * TAU;
 	float w = v * 2.0 - 1.0;
-	float hit = impulse + transients.x * 0.45;
+	float hit = max(beat_pulse, transients.x * 0.85) + impulse * 0.25 + sub * 0.35 + drop_pulse * 0.55;
 	float az = id / max(1.0, float(object_count)) * TAU;
 	vec3 centre = vec3(cos(az), 0.0, sin(az)) * 11.0;
 	if (immersive_style == 0) {
@@ -99,7 +113,8 @@ vec3 surface(float u, float v, float id, float signal, float wave, float t) {
 		float pump = 1.0 + bass * 0.2 + sin(t * 1.4 + id) * 0.08 + hit * 0.16;
 		float r = sin(v * PI * 0.5) * (1.5 + signal * 0.4) * pump;
 		r += wave * 0.17 * v;
-		return centre + vec3(cos(a) * r, cos(v * PI * 0.5) * 1.8 + sin(a * 12.0) * pow(v, 6.0) * 0.12, sin(a) * r);
+		float v2 = v * v;
+		return centre + vec3(cos(a) * r, cos(v * PI * 0.5) * 1.8 + sin(a * 12.0) * (v2 * v2 * v2) * 0.12, sin(a) * r);
 	}
 	if (immersive_style == 2) {
 		az += (u - 0.5) * 2.7 + t * 0.09;
@@ -179,10 +194,10 @@ vec3 surface(float u, float v, float id, float signal, float wave, float t) {
 	return orient(p, az, centre);
 }
 
-vec3 tentacle(float u, float id, float signal, float wave, float t) {
+vec3 tentacle(float u, float id, float signal, float wave, float root_wave, float t) {
 	float jelly = floor(id / 8.0);
 	float a = mod(id, 8.0) * TAU / 8.0;
-	vec3 rim = surface(a / TAU, 1.0, jelly, signal, 0.0, t);
+	vec3 rim = surface(a / TAU, 1.0, jelly, signal, root_wave, t);
 	float sway = u * u * (0.5 + signal * 0.5);
 	return rim + vec3(sin(u * 9.0 + t * 1.2 + a) * sway + wave * u * 0.55, -u * (3.0 + hash(id) * 1.7), cos(u * 7.0 - t * 0.8 + a) * sway);
 }
@@ -190,56 +205,67 @@ vec3 tentacle(float u, float id, float signal, float wave, float t) {
 void vertex() {
 	float id = float(INSTANCE_ID);
 	float t = clock * motion;
-	float u = VERTEX.x;
-	float ribbon_edge = VERTEX.y;
-	float v = shape == 0 ? VERTEX.y : 0.5;
-	float object = shape == 0 ? id : mod(id, float(object_count));
-	if (shape == 2 && immersive_style == 1) { object = floor(id / 8.0); }
-	float channel = mod(object, 2.0);
-	float pitch = hash(object + 11.0);
-	float age = shape == 2 ? floor(id / float(object_count)) * 0.12 : 0.0;
-	float signal = energy(pitch, channel, age);
-	bool closed = immersive_style != 2 && immersive_style != 4 && immersive_style != 8;
-	float wave = closed ? loop_sample(wave_texture, u, (channel + 0.5) * 0.5, 256.0) : textureLod(wave_texture, vec2(mix(0.5 / 256.0, 255.5 / 256.0, u), (channel + 0.5) * 0.5), 0.0).r;
-	surface_uv = vec2(u, v);
-	tint = colour(pitch, channel);
-	light = 0.004 + signal * 1.15 + impulse * 0.32 + dot(transients, vec3(0.08));
 	local_point = vec3(0.0);
 	if (shape == 1) {
 		float seed = hash(id + 5.0);
 		float az = hash(id + 7.0) * TAU;
 		float phase = fract(seed + t * 0.025);
-		signal = energy(seed, mod(id, 2.0), 0.0);
+		float ch = mod(id, 2.0);
+		float signal = energy(seed, ch, 0.0);
 		vec3 p = vec3(cos(az) * (7.0 + seed * 16.0), (phase - 0.5) * 22.0, sin(az) * (7.0 + seed * 16.0));
 		VERTEX = p + VERTEX * (0.012 + signal * 0.025 + treble * 0.012);
-		tint = colour(seed, mod(id, 2.0));
+		surface_uv = vec2(VERTEX.x, 0.5);
+		tint = colour(seed, ch);
 		light = signal * (0.1 + treble * 0.4) * sin(phase * PI);
-	} else if (shape == 2) {
-		float trail = floor(id / float(object_count));
-		v = mod(trail, 2.0) < 0.5 ? 0.015 : 0.985;
-		if (immersive_style == 2 || immersive_style == 9) { v = trail / max(1.0, floor(float(instance_count) / float(object_count))); }
-		if (immersive_style == 7) { v = 0.4 + trail * 0.19; }
-		vec3 p;
-		vec3 tangent;
-		if (immersive_style == 1) {
-			p = tentacle(u, id, signal, wave, t);
-			tangent = tentacle(u + 0.001, id, signal, wave, t) - tentacle(u - 0.001, id, signal, wave, t);
-		} else {
-			float phase = immersive_style == 5 ? u * 2.0 : u;
-			if (immersive_style == 5) { v = 0.985; }
-			p = surface(phase, v, object, signal, wave, t - age);
-			tangent = surface(phase + 0.001, v, object, signal, wave, t - age) - surface(phase - 0.001, v, object, signal, wave, t - age);
-		}
-		vec3 across = cross(tangent, normalize(-p + vec3(0.0001)));
-		across /= max(length(across), 0.00001);
-		VERTEX = p + across * VERTEX.y * (0.018 + signal * 0.026 + impulse * 0.016);
-		surface_uv = vec2(u, ribbon_edge);
-		local_point.x = ribbon_edge;
-		light *= exp(-trail * 0.3);
 	} else {
-		VERTEX = surface(u, v, object, signal, wave, t);
-		local_point = vec3(cos(u * TAU), sin(u * TAU), 0.0) * v * (3.3 + bass * 0.3);
+		float u = VERTEX.x;
+		float ribbon_edge = VERTEX.y;
+		float v = shape == 0 ? VERTEX.y : 0.5;
+		float object = shape == 0 ? id : mod(id, float(object_count));
+		if (shape == 2 && immersive_style == 1) { object = floor(id / 8.0); }
+		float channel = mod(object, 2.0);
+		float pitch = immersive_style == 1 ? (floor(object / 6.0) * 0.5 + mod(object, 6.0) / 12.0 + 0.04) : hash(object + 11.0);
+		bool paired_edges = immersive_style == 0 || immersive_style == 1 || immersive_style == 3 || immersive_style == 4 || immersive_style == 6 || immersive_style == 8;
+		float trail_step = (shape == 2 && !paired_edges) ? floor(id / float(object_count)) : 0.0;
+		float age = trail_step * 0.12;
+		float signal = energy(pitch, channel, age);
+		bool closed = (immersive_style != 1 || shape == 0) && immersive_style != 2 && immersive_style != 4 && immersive_style != 8;
+		float wave = closed ? loop_sample(wave_texture, u, (channel + 0.5) * 0.5, 256.0) : textureLod(wave_texture, vec2(mix(0.5 / 256.0, 255.5 / 256.0, u), (channel + 0.5) * 0.5), 0.0).r;
+		surface_uv = vec2(u, v);
+		tint = colour(pitch, channel);
+		light = 0.004 + signal * 1.15 + max(beat_pulse, impulse) * 0.42 + transients.y * 0.2 + bar_pulse * 0.14 + drop_pulse * 0.28 + dot(transients, vec3(0.06));
+		if (shape == 2) {
+			float trail = floor(id / float(object_count));
+			v = mod(trail, 2.0) < 0.5 ? 0.015 : (immersive_style == 6 ? 0.52 : 0.985);
+			if (immersive_style == 2 || immersive_style == 9) { v = trail / max(1.0, floor(float(instance_count) / float(object_count))); }
+			if (immersive_style == 7) { v = 0.4 + trail * 0.19; }
+			vec3 p;
+			vec3 tangent;
+			if (immersive_style == 1) {
+				float rim_u = mod(id, 8.0) / 8.0;
+				float root_wave = loop_sample(wave_texture, rim_u, (channel + 0.5) * 0.5, 256.0);
+				p = tentacle(u, id, signal, wave, root_wave, t);
+				tangent = tentacle(u + 0.001, id, signal, wave, root_wave, t) - p;
+			} else {
+				float phase = immersive_style == 5 ? u * 2.0 : u;
+				if (immersive_style == 5) { v = 0.985; }
+				p = surface(phase, v, object, signal, wave, t - age);
+				tangent = surface(phase + 0.001, v, object, signal, wave, t - age) - p;
+			}
+			vec3 across = cross(tangent, normalize(-p + vec3(0.0001)));
+			across /= max(length(across), 0.00001);
+			VERTEX = p + across * VERTEX.y * (0.018 + signal * 0.026 + impulse * 0.016);
+			surface_uv = vec2(u, ribbon_edge);
+			local_point.x = ribbon_edge;
+			light *= exp(-trail_step * 0.3);
+		} else {
+			VERTEX = surface(u, v, object, signal, wave, t);
+			if (immersive_style == 7) {
+				local_point = vec3(cos(u * TAU), sin(u * TAU), 0.0) * v * (3.3 + bass * 0.3);
+			}
+		}
 	}
+	light *= intensity * dim;
 }
 
 void fragment() {
@@ -248,54 +274,64 @@ void fragment() {
 	vec3 pigment = tint;
 	if (shape == 0) {
 		float edge = min(uv.y, 1.0 - uv.y);
-		float rim = exp(-edge * 65.0);
+		float rim = exp2(-edge * 93.775175);
 		ink = 0.025 + rim * 0.7;
 		if (immersive_style == 0) {
-			float spoke = pow(0.5 + 0.5 * cos(uv.x * TAU * 8.0), 18.0);
+			float c0 = 0.5 + 0.5 * cos(uv.x * TAU * 8.0);
+			float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4; float spoke = c8 * c8 * c2;
 			ink = 0.08 + rim * 0.8 + spoke * 0.2;
 			pigment *= 0.6 + 0.4 * sin(uv.y * PI);
 		} else if (immersive_style == 1) {
-			float rib = pow(0.5 + 0.5 * cos(uv.x * TAU * 12.0), 22.0);
+			float c0 = 0.5 + 0.5 * cos(uv.x * TAU * 12.0);
+			float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4; float rib = c8 * c8 * c4 * c2;
 			ink = 0.035 + rib * 0.28 + rim * 0.4;
 		} else if (immersive_style == 2) {
-			float rib = pow(0.5 + 0.5 * sin(uv.x * 160.0), 8.0);
+			float r0 = 0.5 + 0.5 * sin(uv.x * 160.0); float r2 = r0 * r0; float r4 = r2 * r2; float rib = r4 * r4;
+			float s0 = 0.5 + 0.5 * sin(uv.y * TAU); float s2 = s0 * s0; float s4 = s2 * s2;
 			ink = (0.08 + rib * 0.42) * sin(uv.x * PI);
-			pigment = mix(tint, vec3(0.6, 0.8, 1.0), pow(0.5 + 0.5 * sin(uv.y * TAU), 8.0) * 0.7);
+			pigment = mix(tint, vec3(0.6, 0.8, 1.0), (s4 * s4) * 0.7);
 		} else if (immersive_style == 3) {
-			ink = 0.035 + rim * 0.8 + pow(0.5 + 0.5 * cos(uv.x * TAU * 6.0), 40.0) * 0.2;
+			float c0 = 0.5 + 0.5 * cos(uv.x * TAU * 6.0);
+			float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4; float c16 = c8 * c8;
+			ink = 0.035 + rim * 0.8 + (c16 * c16 * c8) * 0.2;
 		} else if (immersive_style == 4) {
 			vec2 eye = vec2((uv.x - 0.78) * 12.0, (uv.y - 0.5) * 2.5);
 			float radius = length(eye);
-			float iris = exp(-pow((radius - 0.45) * 10.0, 2.0));
-			float gold = exp(-pow((radius - 0.8) * 10.0, 2.0));
-			float vane = pow(0.5 + 0.5 * cos(uv.x * 200.0 + abs(uv.y - 0.5) * 24.0), 12.0);
-			ink = 0.04 + vane * 0.2 + iris * 0.8 + gold * 0.8 + exp(-abs(uv.y - 0.5) * 90.0) * 0.35;
+			float di = (radius - 0.45) * 10.0;
+			float dg = (radius - 0.8) * 10.0;
+			float iris = exp2(-(di * di) * 1.442695);
+			float gold = exp2(-(dg * dg) * 1.442695);
+			float v0 = 0.5 + 0.5 * cos(uv.x * 200.0 + abs(uv.y - 0.5) * 24.0);
+			float v2 = v0 * v0; float v4 = v2 * v2; float vane = v4 * v4 * v4;
+			ink = 0.04 + vane * 0.2 + iris * 0.8 + gold * 0.8 + exp2(-abs(uv.y - 0.5) * 129.84255) * 0.35;
 			pigment = mix(tint, vec3(0.05, 0.2, 1.0), iris);
 			pigment = mix(pigment, vec3(1.0, 0.7, 0.08), gold);
 		} else if (immersive_style == 5) {
-			ink = 0.06 + rim * 0.6 + pow(0.5 + 0.5 * cos(uv.y * 26.0 + uv.x * TAU * 4.0), 14.0) * 0.24;
-			pigment = mix(tint, vec3(0.55, 0.8, 1.0), pow(sin(uv.y * PI), 8.0) * 0.4);
+			float c0 = 0.5 + 0.5 * cos(uv.y * 26.0 + uv.x * TAU * 4.0);
+			float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4;
+			float sy = sin(uv.y * PI); float sy2 = sy * sy; float sy4 = sy2 * sy2;
+			ink = 0.06 + rim * 0.6 + (c8 * c4 * c2) * 0.24;
+			pigment = mix(tint, vec3(0.55, 0.8, 1.0), (sy4 * sy4) * 0.4);
 		} else if (immersive_style == 6) {
 			float side = min(fract(uv.x * 3.0), 1.0 - fract(uv.x * 3.0));
-			ink = 0.045 + rim * 0.35 + exp(-side * 65.0) * 0.55;
+			ink = 0.045 + rim * 0.35 + exp2(-side * 93.775175) * 0.55;
 		} else if (immersive_style == 7) {
 			vec2 p = local_point.xy;
 			float nodes = sin(p.x * 2.2) * sin(p.y * 3.3) - sin(p.x * 3.3) * sin(p.y * 2.2);
 			float aa = max(fwidth(nodes), 0.025);
 			float line = 1.0 - smoothstep(0.0, aa * 1.5, abs(nodes));
-			ink = 0.015 + line * 0.55 + exp(-(1.0 - uv.y) * 80.0) * 0.5;
+			ink = 0.015 + line * 0.55 + exp2(-(1.0 - uv.y) * 115.4156) * 0.5;
 			pigment = mix(tint, vec3(1.0, 0.72, 0.12), line * 0.8);
 		} else if (immersive_style == 8) {
-			ink = 0.07 + rim * 0.7 + exp(-abs(uv.y - 0.5) * 75.0) * 0.5;
+			ink = 0.07 + rim * 0.7 + exp2(-abs(uv.y - 0.5) * 108.20213) * 0.5;
 			pigment *= uv.y < 0.5 ? vec3(0.45, 0.7, 1.0) : vec3(1.0, 0.65, 0.7);
 		} else {
-			ink = 0.12 + pow(0.5 + 0.5 * sin(uv.y * TAU), 6.0) * 0.8;
+			float s0 = 0.5 + 0.5 * sin(uv.y * TAU); float s2 = s0 * s0;
+			ink = 0.12 + (s2 * s2 * s2) * 0.8;
 		}
 	} else if (shape == 2) {
-		ink = pow(max(0.0, 1.0 - abs(local_point.x)), 1.5);
+		float fe = max(0.0, 1.0 - abs(local_point.x));
+		ink = fe * sqrt(fe);
 	}
-	vec3 c = pigment * light * ink * intensity * dim;
-	ALBEDO = c;
-	EMISSION = c * 0.3;
-	ALPHA = 1.0;
+	ALBEDO = pigment * (light * ink);
 }

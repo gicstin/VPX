@@ -4,6 +4,8 @@ extends "res://packaging/checks/studio_visualizers.gd"
 func run() -> void:
 	create_timer(90.0).timeout.connect(func() -> void: quit(2))
 	root.size = Vector2i(640, 360)
+	for _w in 4:
+		await process_frame
 	var settings := root.get_node("Settings")
 	settings.set_process(false)
 	settings.visualizer_auto_change = false

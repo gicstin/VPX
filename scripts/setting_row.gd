@@ -11,6 +11,8 @@ const COMPACT_BUTTON_WIDTH := 60
 @export var setting: StringName
 @export var compact := false
 
+static var _pad_boxes := {}
+
 var stale := false
 var title_label: Label
 
@@ -53,9 +55,12 @@ func _apply_label_padding() -> void:
 	if title_label == null:
 		return
 	var pad_v := 6 if VpxTheme.is_vr() else 4
-	var box := StyleBoxEmpty.new()
-	box.content_margin_top = pad_v
-	box.content_margin_bottom = pad_v
+	var box: StyleBoxEmpty = _pad_boxes.get(pad_v)
+	if box == null:
+		box = StyleBoxEmpty.new()
+		box.content_margin_top = pad_v
+		box.content_margin_bottom = pad_v
+		_pad_boxes[pad_v] = box
 	title_label.add_theme_stylebox_override("normal", box)
 
 

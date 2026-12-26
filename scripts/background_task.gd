@@ -87,10 +87,10 @@ func _process(_delta: float) -> void:
 		if not delivered:
 			_finish(work.result)
 	elif not process.is_empty():
-		_drain()
+		_drain(false)
 		if OS.is_process_running(process["pid"]):
 			return
-		_drain()
+		_drain(true)
 		if not delivered:
 			var code := OS.get_process_exit_code(process["pid"])
 			_finish({"ok": code == 0, "code": code, "output": output.get_string_from_utf8(), "error": errors.get_string_from_utf8()})
@@ -99,15 +99,24 @@ func _process(_delta: float) -> void:
 		queue_free()
 
 
-func _drain() -> void:
-	var stream: FileAccess = process["stdio"]
-	var chunk := stream.get_buffer(65536)
-	if output.size() < OUTPUT_LIMIT:
-		output.append_array(chunk.slice(0, OUTPUT_LIMIT - output.size()))
-	stream = process["stderr"]
-	chunk = stream.get_buffer(65536)
-	if errors.size() < OUTPUT_LIMIT:
-		errors.append_array(chunk.slice(0, OUTPUT_LIMIT - errors.size()))
+func _drain(to_eof := false) -> void:
+	var max_reads := 1024 if to_eof else 8
+	for pair in [["stdio", true], ["stderr", false]]:
+		var stream: FileAccess = process.get(pair[0])
+		if stream == null:
+			continue
+		for _i in max_reads:
+			var chunk := stream.get_buffer(65536)
+			if chunk.is_empty():
+				break
+			if pair[1]:
+				if output.size() < OUTPUT_LIMIT:
+					output.append_array(chunk.slice(0, OUTPUT_LIMIT - output.size()))
+			else:
+				if errors.size() < OUTPUT_LIMIT:
+					errors.append_array(chunk.slice(0, OUTPUT_LIMIT - errors.size()))
+			if chunk.size() < 65536:
+				break
 
 
 func _finish(result: Dictionary) -> void:
@@ -126,8 +135,9 @@ func _close_pipes() -> void:
 func _exit_tree() -> void:
 	if work != null:
 		work.cancel()
-	if task_id >= 0 and WorkerThreadPool.is_task_completed(task_id):
+	if task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(task_id)
+		task_id = -1
 	if not process.is_empty():
 		if OS.is_process_running(process["pid"]):
 			OS.kill(process["pid"])

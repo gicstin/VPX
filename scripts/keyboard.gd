@@ -12,7 +12,14 @@ const KEY_SIZE := Vector2(88, 72)
 const KEY_GAP := 8
 const LETTER_ROWS := ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
 const SYMBOL_ROWS := ["1234567890", "-_/:.@?&=%", "~+#!$()[]'", ",;*|\\\"<>^"]
+const LIVE_SCRIM := Color(0.04, 0.04, 0.04, 0.26)
+const FADE_RATE := 22.0
 
+var shade: ColorRect
+var dock: MarginContainer
+var stack: VBoxContainer
+var panel: PanelContainer
+var layout: VBoxContainer
 var title_label: Label
 var field: LineEdit
 var suggest_row: HBoxContainer
@@ -22,26 +29,49 @@ var shift := false
 var symbols := false
 var live := false
 var letter_buttons: Array[Button] = []
+var all_keys: Array[Button] = []
 var shift_button: Button
 var symbol_button: Button
+var previous_focus: WeakRef
+var _keys_built := false
+var _reveal := 1.0
 
 
 func _ready() -> void:
-	set_anchors_preset(PRESET_FULL_RECT)
+	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
+	set_process(false)
 	visible = false
-	var shade := ColorRect.new()
-	shade.color = VpxTheme.SCRIM
-	shade.set_anchors_preset(PRESET_FULL_RECT)
+	shade = ColorRect.new()
+	shade.color = VpxTheme.MODAL_SCRIM
+	shade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	shade.mouse_filter = MOUSE_FILTER_STOP
+	shade.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+			cancel()
+			get_viewport().set_input_as_handled())
 	add_child(shade)
-	var center := CenterContainer.new()
-	center.set_anchors_preset(PRESET_FULL_RECT)
-	add_child(center)
-	var panel := PanelContainer.new()
+	dock = MarginContainer.new()
+	dock.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	dock.mouse_filter = MOUSE_FILTER_IGNORE
+	dock.add_theme_constant_override("margin_left", 16)
+	dock.add_theme_constant_override("margin_right", 16)
+	dock.add_theme_constant_override("margin_top", 16)
+	dock.add_theme_constant_override("margin_bottom", 22)
+	stack = VBoxContainer.new()
+	stack.size_flags_horizontal = SIZE_EXPAND_FILL
+	stack.size_flags_vertical = SIZE_EXPAND_FILL
+	stack.alignment = BoxContainer.ALIGNMENT_END
+	stack.mouse_filter = MOUSE_FILTER_IGNORE
+	dock.add_child(stack)
+	panel = PanelContainer.new()
+	panel.size_flags_horizontal = SIZE_SHRINK_CENTER
+	panel.size_flags_vertical = SIZE_SHRINK_END
+	panel.mouse_filter = MOUSE_FILTER_STOP
 	panel.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, 26, 24, 20))
 	panel.custom_minimum_size.x = PANEL_WIDTH
-	center.add_child(panel)
-	var layout := VBoxContainer.new()
+	stack.add_child(panel)
+	layout = VBoxContainer.new()
 	layout.add_theme_constant_override("separation", 14)
 	panel.add_child(layout)
 	title_label = Label.new()
@@ -67,29 +97,66 @@ func _ready() -> void:
 	rows = VBoxContainer.new()
 	rows.add_theme_constant_override("separation", KEY_GAP)
 	layout.add_child(rows)
+	add_child(dock)
+	_keys_built = true
 	_build_keys()
 
 
+func _process(delta: float) -> void:
+	if not visible or _reveal >= 1.0:
+		set_process(false)
+		return
+	_reveal = lerpf(_reveal, 1.0, 1.0 - exp(-delta * FADE_RATE))
+	if 1.0 - _reveal < 0.01:
+		_reveal = 1.0
+	if shade != null:
+		shade.modulate.a = _reveal
+	if panel != null:
+		panel.modulate.a = _reveal
+	if _reveal >= 1.0:
+		set_process(false)
+
+
 func open(title: String, text := "", placeholder := "", p_live := false, p_suggestions := PackedStringArray()) -> void:
-	size = get_viewport().get_visible_rect().size
+	if not _keys_built:
+		_keys_built = true
+		_build_keys()
+	var focus := get_viewport().gui_get_focus_owner()
+	if focus != null and not is_ancestor_of(focus):
+		previous_focus = weakref(focus)
+	_fit_viewport()
 	title_label.text = title
 	field.text = text
 	field.placeholder_text = placeholder
 	field.caret_column = text.length()
 	live = p_live
+	if shade != null:
+		shade.color = LIVE_SCRIM if live else VpxTheme.MODAL_SCRIM
 	shift = false
 	symbols = false
 	suggestions = p_suggestions
 	_relabel()
 	_refresh_suggestions()
 	move_to_front()
+	_reveal = 0.0
+	if shade != null:
+		shade.modulate.a = 0.0
+	if panel != null:
+		panel.modulate.a = 0.0
 	visible = true
+	set_process(true)
 	field.grab_focus()
 
 
-func close() -> void:
+func close(restore_focus := false) -> void:
+	set_process(false)
 	visible = false
 	field.release_focus()
+	if restore_focus and previous_focus != null:
+		var prev := previous_focus.get_ref() as Control
+		if is_instance_valid(prev) and prev.is_visible_in_tree():
+			prev.grab_focus()
+	previous_focus = null
 
 
 func _build_keys() -> void:
@@ -135,11 +202,47 @@ func _key(text: String, action: Callable, width := 1.0) -> Button:
 	if not tip.is_empty():
 		Tooltips.set_text(key, tip)
 	key.focus_mode = FOCUS_NONE
+	key.set_meta("width", width)
 	key.custom_minimum_size = Vector2(KEY_SIZE.x * width + KEY_GAP * (width - 1.0), KEY_SIZE.y)
 	key.add_theme_font_size_override("font_size", 28)
 	if action.is_valid():
 		key.pressed.connect(action)
+	all_keys.append(key)
 	return key
+
+
+func _fit_viewport() -> void:
+	var vp := get_viewport()
+	if panel == null or vp == null:
+		return
+	var sub := vp as SubViewport
+	var view := Vector2(sub.size_2d_override) if sub != null and sub.size_2d_override != Vector2i.ZERO else Vector2(vp.get_visible_rect().size)
+	if view.x <= 0.0:
+		return
+	var fit_x := (view.x - 32.0) / float(PANEL_WIDTH)
+	var target_h := clampf(view.y * 0.60, 310.0, 520.0)
+	var fit_y := clampf((target_h - 310.0) / 210.0, 0.0, 1.0)
+	var fit := clampf(minf(fit_x, lerpf(0.55, 1.0, fit_y)), 0.48, 1.0)
+	var gap := roundf(KEY_GAP * fit)
+	panel.custom_minimum_size.x = minf(float(PANEL_WIDTH), maxf(view.x - 32.0, 320.0))
+	var pad_v := int(roundf(lerpf(10.0, 20.0, fit_y)))
+	var pad_h := int(roundf(lerpf(14.0, 24.0, fit)))
+	panel.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, 20 if fit_y < 0.5 else 26, pad_h, pad_v))
+	if layout != null:
+		layout.add_theme_constant_override("separation", int(roundf(lerpf(6.0, 14.0, fit_y))))
+	field.custom_minimum_size.y = roundf(lerpf(42.0, 64.0, fit_y))
+	var key_font := int(roundf(lerpf(19.0, 28.0, fit_y)))
+	title_label.add_theme_font_size_override("font_size", int(roundf(lerpf(19.0, 26.0, fit_y))))
+	field.add_theme_font_size_override("font_size", key_font)
+	rows.add_theme_constant_override("separation", int(gap))
+	for row in rows.get_children():
+		row.add_theme_constant_override("separation", int(gap))
+	var key_h := roundf(clampf((target_h - 132.0) / 5.3, 38.0, KEY_SIZE.y))
+	for key in all_keys:
+		var width: float = key.get_meta("width", 1.0)
+		key.custom_minimum_size = Vector2(roundf(KEY_SIZE.x * width * fit + gap * (width - 1.0)), key_h)
+		key.add_theme_font_size_override("font_size", key_font)
+	panel.reset_size()
 
 
 func _relabel() -> void:
@@ -250,7 +353,7 @@ func _submit() -> void:
 
 
 func cancel() -> void:
-	close()
+	close(true)
 	cancelled.emit()
 
 

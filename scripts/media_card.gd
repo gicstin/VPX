@@ -31,6 +31,7 @@ const PLACEHOLDER_SIZE := 30
 const HOVER_ZOOM := 1.045
 const HOVER_ANIM_RATE := 14.0
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
+const MediaCardHelpers := preload("res://scripts/media_card_helpers.gd")
 const RoundedShader := preload("res://shaders/rounded.gdshader")
 const RoundedArtworkShader := preload("res://shaders/rounded_artwork.gdshader")
 
@@ -52,6 +53,8 @@ class EqualizerBars extends Control:
 		set_process(is_visible_in_tree())
 
 	func _process(delta: float) -> void:
+		if PerfHelpers.viewport_disabled(self):
+			return
 		phase += delta * 5.2
 		queue_redraw()
 
@@ -92,29 +95,51 @@ var row_box: HBoxContainer
 var row_text: VBoxContainer
 var row_folder_holder: CenterContainer
 var row_folder_icon: TextureRect
-var format_badge: PanelContainer
+var _format_badge: PanelContainer
+var format_badge: PanelContainer:
+	get:
+		return MediaCardHelpers.ensure_format_badge(self)
 var format_label: Label
 var res_badge: PanelContainer
 var res_label: Label
-var duration_badge: PanelContainer
+var _duration_badge: PanelContainer
+var duration_badge: PanelContainer:
+	get:
+		return MediaCardHelpers.ensure_duration_badge(self)
 var duration_label: Label
-var watched_badge: PanelContainer
+var _watched_badge: PanelContainer
+var watched_badge: PanelContainer:
+	get:
+		return MediaCardHelpers.ensure_watched_badge(self)
 var watched_label: Label
-var rating_badge: Button
+var _rating_badge: Button
+var rating_badge: Button:
+	get:
+		return _rating_badge
 var playing_badge: PanelContainer
-var progress: ProgressBar
+var _progress: ProgressBar
+var progress: ProgressBar:
+	get:
+		return MediaCardHelpers.ensure_progress(self)
 var title_label: Label
 var meta_label: Label
 var side_label: Label
 var star: Button
-var hover_sheen: TextureRect
-static var _sheen_tex: GradientTexture2D
+var _hover_sheen: TextureRect
+var hover_sheen: TextureRect:
+	get:
+		return MediaCardHelpers.ensure_sheen(self)
 static var _thumb_materials := {}
 static var _thumb_bg_styles := {}
 static var _star_style_key := ""
 static var _star_styles := {}
 var _hover_thumb_mat: ShaderMaterial
-var scrub_bar: Panel
+var _last_ph_key := ""
+var _scrub_bar: Panel
+var scrub_bar: Panel:
+	get:
+		MediaCardHelpers.ensure_scrub(self)
+		return _scrub_bar
 var scrub_fill: Panel
 var scrub_badge: PanelContainer
 var scrub_label: Label
@@ -165,16 +190,24 @@ func set_cover(p_cover: Dictionary) -> void:
 		child.queue_free()
 	frame = null
 	thumb_bg = null
-	hover_sheen = null
-	scrub_bar = null
+	_hover_sheen = null
+	_scrub_bar = null
 	scrub_fill = null
 	scrub_badge = null
 	scrub_label = null
 	playing_badge = null
-	watched_badge = null
+	_watched_badge = null
 	watched_label = null
+	_rating_badge = null
+	_format_badge = null
+	format_label = null
+	_duration_badge = null
+	duration_label = null
+	res_badge = null
+	res_label = null
 	thumb = null
 	placeholder = null
+	_last_ph_key = ""
 	chip_inset = null
 	chip_icon = null
 	row_inset = null
@@ -182,7 +215,7 @@ func set_cover(p_cover: Dictionary) -> void:
 	row_text = null
 	row_folder_holder = null
 	row_folder_icon = null
-	progress = null
+	_progress = null
 	meta_label = null
 	side_label = null
 	_build()
@@ -199,74 +232,47 @@ func _build() -> void:
 			_build_row()
 		Layout.CHIP:
 			_build_chip()
-	if not is_dir:
-		_build_watched_badge()
-	_build_rating_badge()
 
 
-func _build_rating_badge() -> void:
-	rating_badge = Button.new()
-	rating_badge.focus_mode = FOCUS_NONE
-	rating_badge.mouse_default_cursor_shape = CURSOR_POINTING_HAND
-	rating_badge.add_theme_font_size_override("font_size", VpxTheme.font_caption())
-	rating_badge.add_theme_color_override("font_color", VpxTheme.FAVORITE)
-	rating_badge.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
-	rating_badge.add_theme_color_override("font_pressed_color", VpxTheme.TEXT)
-	rating_badge.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.88), Color(VpxTheme.FAVORITE, 0.55), 1, 999, 9, 3))
-	rating_badge.add_theme_stylebox_override("hover", VpxTheme.outlined(Color(VpxTheme.FAVORITE, 0.28), VpxTheme.FAVORITE, 1, 999, 9, 3))
-	rating_badge.add_theme_stylebox_override("pressed", VpxTheme.outlined(Color(VpxTheme.FAVORITE, 0.36), VpxTheme.FAVORITE, 1, 999, 9, 3))
-	VpxTheme.apply_tabular_numerals(rating_badge)
-	rating_badge.pressed.connect(func() -> void:
-		if guard.is_valid() and not guard.call():
-			return
-		var target := path if is_dir and not single else media_path()
-		if target.is_empty():
-			target = path
-		rate_requested.emit(target, rating_badge.get_global_rect()))
-	if layout == Layout.CARD:
-		frame.add_child(rating_badge)
-		_pin(rating_badge, Vector2(-BADGE_MARGIN, BADGE_MARGIN), true, false)
-	else:
-		var parent := star.get_parent()
-		parent.add_child(rating_badge)
-		parent.move_child(rating_badge, star.get_index())
-		rating_badge.size_flags_vertical = SIZE_SHRINK_CENTER
-	rating_badge.visible = false
+func rebind_card(p_path: String, p_title := "", p_context := "", p_icon := "") -> void:
+	MediaCardHelpers.rebind(self, p_path, p_title, p_context, p_icon)
 
 
-func _build_watched_badge() -> void:
-	watched_badge = PanelContainer.new()
-	watched_badge.theme_type_variation = &"Badge"
-	watched_badge.mouse_filter = MOUSE_FILTER_IGNORE
-	var row := HBoxContainer.new()
-	row.mouse_filter = MOUSE_FILTER_IGNORE
-	row.add_theme_constant_override("separation", 4)
-	var check_icon := _icon_rect("check", 18, VpxTheme.ACCENT_HOVER)
-	check_icon.size_flags_vertical = SIZE_SHRINK_CENTER
-	row.add_child(check_icon)
-	watched_label = _label(&"Caption")
-	watched_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	row.add_child(watched_label)
-	watched_badge.add_child(row)
-	if layout == Layout.CARD:
-		frame.add_child(watched_badge)
-		_pin(watched_badge, Vector2(BADGE_MARGIN, -BADGE_BOTTOM), false, true)
-	else:
-		var parent := star.get_parent()
-		parent.add_child(watched_badge)
-		parent.move_child(watched_badge, star.get_index())
-		watched_badge.size_flags_vertical = SIZE_SHRINK_CENTER
-	watched_badge.visible = false
+func _on_rating_pressed() -> void:
+	if guard.is_valid() and not guard.call():
+		return
+	var target := path if is_dir and not single else media_path()
+	if target.is_empty():
+		target = path
+	rate_requested.emit(target, _rating_badge.get_global_rect())
+
+
+static var _lib_cache: Node
+var _star_state := -1
 
 
 static func pretty_name(file_path: String) -> String:
-	var saved: Variant = Library.get_pref(file_path, "title")
-	if saved is String and not saved.is_empty():
-		return saved
-	var name := file_path.get_slice("?", 0).get_file().get_basename().uri_decode()
-	for separator in ["_", "."]:
-		name = name.replace(separator, " ")
-	while name.contains("  "):
+	if not is_instance_valid(_lib_cache):
+		var tree := Engine.get_main_loop() as SceneTree
+		_lib_cache = tree.root.get_node_or_null("Library") if tree != null and tree.root != null else null
+	if _lib_cache != null:
+		var entry: Variant = _lib_cache.entries.get(file_path)
+		if entry is Dictionary:
+			var saved: Variant = (entry as Dictionary).get("title")
+			if saved is String and not saved.is_empty():
+				return saved
+	var base := file_path
+	var q := base.find("?")
+	if q >= 0:
+		base = base.substr(0, q)
+	var name := base.get_file().get_basename()
+	if "%" in name:
+		name = name.uri_decode()
+	if "_" in name:
+		name = name.replace("_", " ")
+	if "." in name:
+		name = name.replace(".", " ")
+	while "  " in name:
 		name = name.replace("  ", " ")
 	return name.strip_edges()
 
@@ -304,10 +310,13 @@ func set_playing(active: bool) -> void:
 		playing_badge.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SCRIM, VpxTheme.ACCENT, 1, VpxTheme.radius_sm(), 0, 0))
 		playing_badge.add_child(EqualizerBars.new())
 		frame.add_child(playing_badge)
-	else:
+	elif active:
 		playing_badge.custom_minimum_size = Vector2(hit, hit)
 		playing_badge.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SCRIM, VpxTheme.ACCENT, 1, VpxTheme.radius_sm(), 0, 0))
-	_position_playing_badge()
+	elif not playing_badge.visible:
+		return
+	if active:
+		_position_playing_badge()
 	playing_badge.visible = active
 
 
@@ -315,8 +324,8 @@ func _position_playing_badge() -> void:
 	if playing_badge == null:
 		return
 	var offset_y := -BADGE_BOTTOM
-	if watched_badge != null and watched_badge.visible:
-		var watched_h := maxf(watched_badge.get_combined_minimum_size().y, 26.0 * VpxTheme.text_size)
+	if _watched_badge != null and _watched_badge.visible:
+		var watched_h := maxf(_watched_badge.get_combined_minimum_size().y, 26.0 * VpxTheme.text_size)
 		offset_y = -(BADGE_BOTTOM + watched_h + BADGE_GAP)
 	_pin(playing_badge, Vector2(BADGE_MARGIN, offset_y), false, true)
 
@@ -339,6 +348,7 @@ func _on_hover_entered() -> void:
 	if layout != Layout.CARD:
 		return
 	is_hovered = true
+	MediaCardHelpers.ensure_sheen(self)
 	set_process(true)
 
 
@@ -359,9 +369,9 @@ func _process(delta: float) -> void:
 		thumb.pivot_offset = thumb.size * 0.5
 		thumb.scale = Vector2.ONE * zoom
 		_sync_thumb_material(zoom)
-	if hover_sheen != null:
-		hover_sheen.visible = hover_amount > 0.001
-		hover_sheen.modulate.a = hover_amount * 0.22
+	if _hover_sheen != null:
+		_hover_sheen.visible = hover_amount > 0.001
+		_hover_sheen.modulate.a = hover_amount * 0.22
 	if is_equal_approx(hover_amount, target):
 		set_process(false)
 
@@ -390,13 +400,14 @@ func _update_hover_scrub(local_pos: Vector2) -> void:
 		return
 	scrub_fraction = frac
 	scrubbing_preview = true
+	MediaCardHelpers.ensure_scrub(self)
 	var t := frac * duration
 	var preview_tex: Texture2D = previews_source.frame(t, self)
 	if preview_tex != null and thumb != null:
 		thumb.texture = preview_tex
 		thumb.visible = true
-	if scrub_bar != null and scrub_fill != null:
-		scrub_bar.visible = true
+	if _scrub_bar != null and scrub_fill != null:
+		_scrub_bar.visible = true
 		scrub_fill.anchor_right = frac
 	if scrub_badge != null and scrub_label != null:
 		scrub_label.text = MediaInfo.duration_text(t)
@@ -410,10 +421,13 @@ func _clear_hover_scrub() -> void:
 	scrub_fraction = -1.0
 	if previews_source != null:
 		previews_source.stop(self)
-	if thumb != null and base_thumbnail != null:
+	if thumb != null:
 		thumb.texture = base_thumbnail
-	if scrub_bar != null:
-		scrub_bar.visible = false
+		thumb.visible = base_thumbnail != null
+		if placeholder != null:
+			placeholder.visible = base_thumbnail == null
+	if _scrub_bar != null:
+		_scrub_bar.visible = false
 	if scrub_badge != null:
 		scrub_badge.visible = false
 
@@ -449,21 +463,10 @@ func _build_card() -> void:
 	custom_minimum_size = Vector2(0, _card_height(cw))
 	size_flags_horizontal = SIZE_EXPAND_FILL
 	var inset := _margin(INSET, INSET, INSET, INSET)
-	add_child(inset)
 	var column := _vbox(0)
 	inset.add_child(column)
 	frame = _thumb_frame(Vector2(cw - INSET * 2, (cw - INSET * 2) / THUMB_ASPECT), 52 if VpxTheme.is_vr() else 40)
 	column.add_child(frame)
-	format_badge = _badge(&"AccentBadge")
-	format_label = format_badge.get_child(0)
-	_pin(format_badge, Vector2(BADGE_MARGIN, BADGE_MARGIN), false, false)
-	res_badge = _badge(&"Badge")
-	res_label = res_badge.get_child(0)
-	_pin(res_badge, Vector2(-BADGE_MARGIN, BADGE_MARGIN), true, false)
-	duration_badge = _badge(&"Badge")
-	duration_label = duration_badge.get_child(0)
-	VpxTheme.apply_tabular_numerals(duration_label)
-	_pin(duration_badge, Vector2(-BADGE_MARGIN, -BADGE_BOTTOM), true, true)
 	var info := _margin(10, 8, 8, 8)
 	column.add_child(info)
 	var rows := _vbox(4 if VpxTheme.is_vr() else 2)
@@ -475,6 +478,7 @@ func _build_card() -> void:
 	title_label = _label(&"CardTitle")
 	title_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title_label.max_lines_visible = 2
+	title_label.clip_text = true
 	title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	title_label.size_flags_horizontal = SIZE_EXPAND_FILL
 	title_label.custom_minimum_size.y = _title_height()
@@ -487,6 +491,7 @@ func _build_card() -> void:
 	meta_label.clip_text = true
 	meta_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	rows.add_child(meta_label)
+	add_child(inset)
 	if not resized.is_connected(_fit_thumb):
 		resized.connect(_fit_thumb)
 
@@ -509,7 +514,6 @@ func _build_row() -> void:
 	size_flags_horizontal = SIZE_EXPAND_FILL
 	var pad := _row_inset()
 	row_inset = _margin(pad, pad, pad, pad)
-	add_child(row_inset)
 	row_box = HBoxContainer.new()
 	row_box.mouse_filter = MOUSE_FILTER_IGNORE
 	row_box.size_flags_vertical = SIZE_EXPAND_FILL
@@ -556,6 +560,7 @@ func _build_row() -> void:
 	star = _star()
 	star.size_flags_vertical = SIZE_SHRINK_CENTER
 	row_box.add_child(star)
+	add_child(row_inset)
 
 
 func _build_chip() -> void:
@@ -567,7 +572,6 @@ func _build_chip() -> void:
 	var pad_l := 14 if VpxTheme.is_vr() else 12
 	var pad_r := 8 if VpxTheme.is_vr() else 6
 	chip_inset = _margin(pad_l, pad_v, pad_r, pad_v)
-	add_child(chip_inset)
 	var row := HBoxContainer.new()
 	row.mouse_filter = MOUSE_FILTER_IGNORE
 	row.size_flags_vertical = SIZE_EXPAND_FILL
@@ -595,86 +599,11 @@ func _build_chip() -> void:
 	star = _star()
 	star.size_flags_vertical = SIZE_SHRINK_CENTER
 	row.add_child(star)
+	add_child(chip_inset)
 
 
 func refresh() -> void:
-	title_label.text = title
-	star.set_pressed_no_signal(Library.is_favorite(path))
-	star.visible = not plain
-	_show_star()
-	_refresh_rating_badge()
-	if is_dir and cover.is_empty():
-		if meta_label != null:
-			meta_label.text = context
-			_sync_meta()
-		if side_label != null:
-			side_label.text = ""
-			side_label.visible = false
-		return
-	var media := media_path()
-	var info: Dictionary = MediaInfo.info(media)
-	var texture: Texture2D = MediaInfo.thumbnail(media)
-	_apply_thumbnail(texture, media)
-	var image := PanoramaFiles.is_image(media)
-	var width := int(info.get("width", 0))
-	var height := int(info.get("height", 0))
-	var duration := float(info.get("duration", 0.0))
-	var resume_at := float(Library.get_pref(media, "position", 0.0))
-	var format := _format_text(media, info, image)
-	var resolution := VPXPlayer.resolution_label(width, height) if width > 0 else ""
-	var length := MediaInfo.duration_text(duration) if duration > 0.0 else ""
-	if length.is_empty() and image and media.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS:
-		length = media.get_extension().to_upper()
-	var status := _status_text(media, duration, resume_at)
-	if watched_badge != null:
-		var listens := int(Library.get_pref(media, "listen_count", 0))
-		var audio := listens > 0 or _is_audio(media)
-		var count := listens if audio else int(Library.get_pref(media, "view_count", 0))
-		watched_badge.visible = count > 0 and not image
-		watched_label.text = "%d %s%s" % [count, "listen" if audio else "view", "" if count == 1 else "s"]
-		watched_badge.tooltip_text = "%s — playback reached 90%% of the duration" % ("Listened" if audio else "Watched")
-		_position_playing_badge()
-	var quality := _quality_text(media)
-	if is_dir and not single:
-		format = "%d items" % cover_count
-		resolution = ""
-		length = ""
-		status = ""
-	if layout == Layout.CARD:
-		_set_badge(format_badge, format_label, format)
-		_set_badge(res_badge, res_label, "")
-		_set_badge(duration_badge, duration_label, length)
-		var parts := PackedStringArray()
-		var detail := quality if not quality.is_empty() else resolution
-		if not detail.is_empty():
-			parts.append(detail)
-		if not status.is_empty():
-			parts.append(status)
-		elif not context.is_empty():
-			parts.append(context)
-		else:
-			var size_str := "Folder" if is_dir and not single else _size_text(media)
-			if not size_str.is_empty():
-				parts.append(size_str)
-		meta_label.text = " · ".join(parts)
-	else:
-		if res_badge != null:
-			_set_badge(res_badge, res_label, quality)
-		var parts := PackedStringArray()
-		for part in [context, format, resolution, status if not status.is_empty() else ("" if is_dir and not single else _size_text(media))]:
-			if not part.is_empty():
-				parts.append(part)
-		if meta_label != null:
-			meta_label.text = "  ·  ".join(parts)
-			_sync_meta()
-		if side_label != null:
-			side_label.text = length
-			side_label.visible = not length.is_empty()
-	if progress != null:
-		progress.visible = resume_at > 0.0 and duration > 0.0
-		progress.value = clampf(resume_at / maxf(duration, 1.0), 0.0, 1.0)
-	if info.has("failed") and thumb != null:
-		placeholder.modulate = Color(VpxTheme.FAINT, 0.6)
+	MediaCardHelpers.refresh(self)
 
 
 func _sync_meta() -> void:
@@ -703,20 +632,19 @@ func _format_text(media: String, info: Dictionary, image: bool) -> String:
 		return "360°"
 	var saved: Variant = Library.get_pref(media, "format")
 	var label := ""
+	var alpha := false
 	if saved is Dictionary:
 		label = VPXPlayer.format_label(int(saved.get("projection", 0)), int(saved.get("stereo", 0)))
+		alpha = int(saved.get("alpha_mask", 0)) != 0 or VPXPlayer.tags_from_name(media)["alpha"]
 	else:
 		var height := float(info.get("height", 0))
 		var aspect := float(info.get("width", 0)) / height if height > 0.0 else 0.0
 		var guess := VPXPlayer.guess_format(media, aspect, info.get("meta", {}))
 		if guess["tagged"] or (image and guess["projection"] != Settings.ProjectionMode.FLAT):
 			label = VPXPlayer.format_label(guess["projection"], guess["stereo"])
-	var alpha: bool = VPXPlayer.tags_from_name(media)["alpha"] or int(Library.get_pref(media, VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0
-	if saved is Dictionary and int(saved.get("alpha_mask", 0)) != 0:
-		alpha = true
-	if alpha:
-		label = "Passthrough" if label.is_empty() else label + "  α"
-	return label
+		alpha = int(guess.get("alpha", 0)) != 0
+	alpha = alpha or int(Library.get_pref(media, VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0
+	return ("Passthrough" if label.is_empty() else label + "  α") if alpha else label
 
 
 func _status_text(media: String, duration: float, resume_at: float) -> String:
@@ -773,19 +701,20 @@ func _apply_thumbnail(texture: Texture2D, media: String) -> void:
 	if thumb == null:
 		return
 	base_thumbnail = texture
-	if not scrubbing_preview:
+	if not scrubbing_preview and thumb.texture != texture:
 		thumb.texture = texture
-	thumb.visible = thumb.texture != null
-	if placeholder != null:
-		placeholder.visible = thumb.texture == null
+	var has_tex := thumb.texture != null
+	if thumb.visible != has_tex:
+		thumb.visible = has_tex
+	if placeholder != null and placeholder.visible == has_tex:
+		placeholder.visible = not has_tex
 	if texture == null:
 		return
 	var tex_size := texture.get_size()
 	var tex_aspect := tex_size.x / tex_size.y if tex_size.y > 0.0 else THUMB_ASPECT
-	if _is_audio(media) or tex_aspect <= 1.05 or absf(tex_aspect - THUMB_ASPECT) > 0.35:
-		thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	else:
-		thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	var want_mode := TextureRect.STRETCH_KEEP_ASPECT_CENTERED if (_is_audio(media) or tex_aspect <= 1.05 or absf(tex_aspect - THUMB_ASPECT) > 0.35) else TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	if thumb.stretch_mode != want_mode:
+		thumb.stretch_mode = want_mode
 	_sync_thumb_material()
 
 
@@ -798,7 +727,7 @@ static func _media_icon(media: String) -> String:
 
 
 static func _is_audio(media: String) -> bool:
-	return media.get_slice("?", 0).get_slice("#", 0).get_extension().to_lower() in VPXPlayer.AUDIO_EXTENSIONS
+	return MediaCardHelpers.is_audio_ext(media)
 
 
 func _thumb_frame(frame_size: Vector2, icon_size: int) -> Control:
@@ -812,6 +741,7 @@ func _thumb_frame(frame_size: Vector2, icon_size: int) -> Control:
 	thumb_bg.set_anchors_preset(PRESET_FULL_RECT)
 	box.add_child(thumb_bg)
 	var placeholder_icon := icon_name if icon_name != "folder" else "folder" if is_dir and not single else _media_icon(media_path())
+	_last_ph_key = "%s:%d" % [placeholder_icon, icon_size]
 	placeholder = _icon_rect(placeholder_icon, icon_size, VpxTheme.FAINT)
 	placeholder.set_anchors_preset(PRESET_CENTER)
 	placeholder.offset_left = -icon_size * 0.5
@@ -826,66 +756,6 @@ func _thumb_frame(frame_size: Vector2, icon_size: int) -> Control:
 	thumb.set_anchors_preset(PRESET_FULL_RECT)
 	thumb.resized.connect(_sync_thumb_material)
 	thumb_bg.add_child(thumb)
-	if layout == Layout.CARD:
-		if _sheen_tex == null:
-			var g := Gradient.new()
-			g.offsets = PackedFloat32Array([0.0, 0.36, 1.0])
-			g.colors = PackedColorArray([Color(0.88, 0.95, 1.0, 0.55), Color(0.88, 0.95, 1.0, 0.0), Color(0.88, 0.95, 1.0, 0.0)])
-			_sheen_tex = GradientTexture2D.new()
-			_sheen_tex.gradient = g
-			_sheen_tex.fill_from = Vector2(0.0, 0.0)
-			_sheen_tex.fill_to = Vector2(0.0, 1.0)
-			_sheen_tex.width = 4
-			_sheen_tex.height = 96
-		hover_sheen = TextureRect.new()
-		hover_sheen.mouse_filter = MOUSE_FILTER_IGNORE
-		hover_sheen.texture = _sheen_tex
-		hover_sheen.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		hover_sheen.stretch_mode = TextureRect.STRETCH_SCALE
-		hover_sheen.set_anchors_preset(PRESET_FULL_RECT)
-		hover_sheen.modulate.a = 0.0
-		hover_sheen.visible = false
-		thumb_bg.add_child(hover_sheen)
-		scrub_bar = Panel.new()
-		scrub_bar.mouse_filter = MOUSE_FILTER_IGNORE
-		scrub_bar.set_anchors_preset(PRESET_BOTTOM_WIDE)
-		scrub_bar.offset_left = 8
-		scrub_bar.offset_right = -8
-		scrub_bar.offset_top = -10
-		scrub_bar.offset_bottom = -5
-		scrub_bar.add_theme_stylebox_override("panel", VpxTheme.flat(Color(0.0, 0.0, 0.0, 0.6), 3, 0, 0))
-		scrub_bar.visible = false
-		thumb_bg.add_child(scrub_bar)
-		scrub_fill = Panel.new()
-		scrub_fill.mouse_filter = MOUSE_FILTER_IGNORE
-		scrub_fill.anchor_left = 0.0
-		scrub_fill.anchor_top = 0.0
-		scrub_fill.anchor_bottom = 1.0
-		scrub_fill.anchor_right = 0.0
-		scrub_fill.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.ACCENT_HOVER, 3, 0, 0))
-		scrub_bar.add_child(scrub_fill)
-		scrub_badge = PanelContainer.new()
-		scrub_badge.theme_type_variation = &"Badge"
-		scrub_badge.mouse_filter = MOUSE_FILTER_IGNORE
-		scrub_label = _label(&"BadgeLabel")
-		VpxTheme.apply_tabular_numerals(scrub_label)
-		scrub_badge.add_child(scrub_label)
-		scrub_badge.visible = false
-		box.add_child(scrub_badge)
-		_pin(scrub_badge, Vector2(BADGE_MARGIN, -BADGE_BOTTOM), false, true)
-	progress = ProgressBar.new()
-	progress.theme_type_variation = &"ResumeBar"
-	progress.mouse_filter = MOUSE_FILTER_IGNORE
-	progress.show_percentage = false
-	progress.max_value = 1.0
-	progress.step = 0.0
-	progress.set_anchors_preset(PRESET_BOTTOM_WIDE)
-	progress.offset_top = -9
-	progress.offset_left = 8
-	progress.offset_right = -8
-	progress.offset_bottom = -5
-	progress.visible = false
-	thumb_bg.add_child(progress)
 	_sync_thumb_material()
 	return box
 
@@ -915,8 +785,11 @@ func _pin(control: Control, offset: Vector2, right: bool, bottom: bool) -> void:
 
 
 func _set_badge(badge: PanelContainer, label: Label, text: String) -> void:
-	label.text = text
-	badge.visible = not text.is_empty()
+	if label.text != text:
+		label.text = text
+	var want := not text.is_empty()
+	if badge.visible != want:
+		badge.visible = want
 
 
 func _star() -> Button:
@@ -966,10 +839,10 @@ func _sync_thumb_material(zoom := -1.0) -> void:
 	if full_bounds.x < 1.0 or full_bounds.y < 1.0:
 		full_bounds = frame.custom_minimum_size if frame != null and frame.custom_minimum_size.x >= 1.0 else Vector2(card_width() - INSET * 2, (card_width() - INSET * 2) / THUMB_ASPECT)
 	var radius := _thumb_radius()
-	if hover_sheen != null:
+	if _hover_sheen != null:
 		var sheen_mat := _shared_thumb_material(full_bounds, radius)
-		if hover_sheen.material != sheen_mat:
-			hover_sheen.material = sheen_mat
+		if _hover_sheen.material != sheen_mat:
+			_hover_sheen.material = sheen_mat
 	var bounds := full_bounds
 	var offset := Vector2.ZERO
 	if thumb.stretch_mode == TextureRect.STRETCH_KEEP_ASPECT_CENTERED and thumb.texture != null:
@@ -1018,21 +891,12 @@ func _style_star(button: Button) -> void:
 	button.add_theme_stylebox_override("hover_pressed", _star_styles["hover_pressed"])
 
 
-func _refresh_rating_badge() -> void:
-	if rating_badge == null:
-		return
-	var target := path if is_dir and not single else media_path()
-	if target.is_empty():
-		target = path
-	var r := 0 if plain or target.is_empty() else Library.rating(target)
-	rating_badge.visible = r > 0
-	if r > 0:
-		rating_badge.text = "★ %d" % r
-		Tooltips.set_text(rating_badge, "Rated %s (%d / 5) · Click to change rating" % [Library.rating_stars(r), r])
-
-
 func _show_star() -> void:
 	var icon_sz := 24 if VpxTheme.is_vr() else 20
+	var state := (1 if star.button_pressed else 0) | (icon_sz << 1)
+	if state == _star_state:
+		return
+	_star_state = state
 	star.icon = VpxTheme.icon("star" if star.button_pressed else "star_outline", icon_sz)
 	Tooltips.set_text(star, "Remove from favourites" if star.button_pressed else "Add to favourites")
 	var color := VpxTheme.FAVORITE if star.button_pressed else VpxTheme.FAINT
@@ -1137,3 +1001,7 @@ func refresh_profile() -> void:
 	apply_text_size()
 	if layout == Layout.CARD:
 		_fit_thumb()
+
+
+func _exit_tree() -> void:
+	_clear_hover_scrub()

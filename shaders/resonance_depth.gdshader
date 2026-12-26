@@ -13,6 +13,11 @@ uniform float intensity = 0.75;
 uniform float sensitivity = 1.75;
 uniform float motion = 0.6;
 uniform float dim = 1.0;
+uniform float sub = 0.0;
+uniform float beat_pulse = 0.0;
+uniform float bar_pulse = 0.0;
+uniform float drop_pulse = 0.0;
+uniform vec3 transients = vec3(0.0);
 
 varying float response;
 varying float edge;
@@ -75,7 +80,7 @@ void vertex() {
 	float progress = shape == 0 ? VERTEX.x : VERTEX.y;
 	float delay = progress * 3.8;
 	float left = spectral_at(frequency, delay, 0.0);
-	float right = spectral_at(frequency, delay, spectral_channel_count == 1 ? 0.0 : 1.0);
+	float right = spectral_channel_count == 1 ? left : spectral_at(frequency, delay, 1.0);
 	float value = channel == 0.0 ? left : right;
 	float merge = 1.0 - smoothstep(0.0, 0.16, frequency);
 	if (depth_style == 2) {
@@ -85,9 +90,10 @@ void vertex() {
 	}
 	value = mix(value, (left + right) * 0.5, merge);
 	response = 1.0 - exp(-pow(max(0.0, value), 1.35) * sensitivity * 1.5);
-	float height = response * (0.9 + motion * 1.7) * intensity;
+	float pulse = max(beat_pulse, transients.x * 0.85);
+	float height = response * (0.9 + motion * 1.7) * intensity + sub * 0.25 * (1.0 - frequency) * intensity + pulse * 0.18 * (1.0 - progress) * intensity;
 	vec3 point = depth_point(frequency, progress, side, height);
-	float width = 0.014 + response * 0.025 * intensity;
+	float width = 0.014 + response * 0.025 * intensity + transients.y * 0.008;
 	vec3 normal = vec3(1.0, 0.0, 0.0);
 	if (shape == 0) {
 		vec3 before = depth_point(max(0.0, frequency - 0.002), progress, side, height);
@@ -101,20 +107,23 @@ void vertex() {
 	VERTEX = point;
 	frequency_colour = frequency;
 	channel_colour = mix(channel, 0.5, merge);
-	fade = smoothstep(0.0, 0.045, progress) * (1.0 - smoothstep(0.88, 1.0, progress));
+	fade = smoothstep(0.0, 0.045, progress) * (1.0 - smoothstep(0.88, 1.0, progress)) * dim;
 }
 
 void fragment() {
 	vec3 colour = mix(vec3(0.025, 0.56, 0.95), vec3(0.52, 0.16, 0.95), channel_colour);
 	colour = mix(colour, vec3(0.85, 0.5, 0.18), smoothstep(0.75, 1.0, frequency_colour) * 0.3);
-	float aa = max(fwidth(edge), 0.001);
-	float core = (1.0 - smoothstep(max(0.0, 0.2 - aa), 0.2 + aa, abs(edge))) * min(1.0, 0.4 / aa);
-	float halo = pow(max(0.0, 1.0 - abs(edge)), 2.5);
-	float light = (halo * 0.16 + core * 0.85) * (0.012 + response * 2.0 * intensity) * fade * dim;
+	float light;
 	if (shape == 2) {
-		light = (0.002 + pow(response, 1.3) * 0.32 * intensity) * fade * dim;
+		float rp = response > 0.0001 ? exp2(log2(response) * 1.3) : 0.0;
+		light = (0.002 + rp * 0.32 * intensity) * fade;
+	} else {
+		float aa = max(fwidth(edge), 0.001);
+		float ae = abs(edge);
+		float core = (1.0 - smoothstep(max(0.0, 0.2 - aa), 0.2 + aa, ae)) * min(1.0, 0.4 / aa);
+		float fe = max(0.0, 1.0 - ae);
+		float halo = fe * fe * sqrt(fe);
+		light = (halo * 0.16 + core * 0.85) * (0.012 + response * 2.0 * intensity + max(beat_pulse, transients.x * 0.85) * 0.22 * response + bar_pulse * 0.08 * response + drop_pulse * 0.18 * response) * fade;
 	}
 	ALBEDO = colour * light;
-	EMISSION = colour * light * 0.6;
-	ALPHA = 1.0;
 }

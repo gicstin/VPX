@@ -344,31 +344,11 @@ title = "Alpha mask"
 setting = &"alpha_mask"
 options = PackedStringArray("None", "DeoVR corners", "Below picture")
 
-[node name="PhotoTitle" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format"]
-layout_mode = 2
-theme_type_variation = &"SectionTitle"
-text = "360° PHOTOS"
-
-[node name="PhotoGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format"]
-layout_mode = 2
-theme_type_variation = &"SectionCard"
-
-[node name="Rows" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/PhotoGroup"]
-layout_mode = 2
-theme_override_constants/separation = 8
-
-[node name="PanoramaSource" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format/PhotoGroup/Rows"]
-layout_mode = 2
-script = ExtResource("3")
-title = "Load from"
-setting = &"panorama_source"
-options = PackedStringArray("Single 360 image", "Cube faces")
-
 [node name="FormatHint" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Format"]
 unique_name_in_owner = true
 layout_mode = 2
 theme_type_variation = &"Hint"
-text = "Auto-detect reads the format from the filename and the alpha mask from the picture. A format you pick by hand is remembered for that video. Load from switches a 360° photo only when the folder has both one image and six cube faces."
+text = "Auto-detect reads the format from the filename and the alpha mask from the picture. A format you pick by hand is remembered for that video."
 autowrap_mode = 3
 
 [node name="Picture" type="VBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack"]
@@ -481,7 +461,7 @@ options = PackedStringArray("Off", "Low", "Med", "High", "Extra", "Max")
 [node name="QualityTitle" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture"]
 layout_mode = 2
 theme_type_variation = &"SectionTitle"
-text = "EDGES & PHOTOS"
+text = "EDGES & QUALITY"
 
 [node name="QualityGroup" type="PanelContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture"]
 layout_mode = 2
@@ -502,12 +482,6 @@ step = 0.01
 fast_step = 0.05
 display_scale = 100.0
 suffix = "%"
-
-[node name="PhotoSupersampling" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture/QualityGroup/Rows"]
-layout_mode = 2
-script = ExtResource("4")
-title = "Photo supersampling"
-setting = &"photo_supersampling"
 
 [node name="PictureFooter" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/Picture"]
 layout_mode = 2
@@ -941,12 +915,6 @@ script = ExtResource("4")
 title = "Resume where you left off"
 setting = &"resume_playback"
 
-[node name="SeekPreviews" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/PlaybackGroup/Rows"]
-layout_mode = 2
-script = ExtResource("4")
-title = "Show frames while seeking"
-setting = &"seek_previews"
-
 [node name="Shuffle" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/PlaybackGroup/Rows"]
 layout_mode = 2
 script = ExtResource("4")
@@ -999,7 +967,7 @@ setting = &"menu_follow"
 [node name="VideoFollow" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup/Rows"]
 layout_mode = 2
 script = ExtResource("4")
-title = "Screen recenters when you look away"
+title = "Flat screen recenters when you look away"
 setting = &"video_follow"
 
 [node name="HoverHaptics" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup/Rows"]
@@ -1007,12 +975,6 @@ layout_mode = 2
 script = ExtResource("4")
 title = "Buzz when pointing at a button"
 setting = &"hover_haptics"
-
-[node name="ShowClock" type="HBoxContainer" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup/Rows"]
-layout_mode = 2
-script = ExtResource("4")
-title = "Show clock on library page"
-setting = &"show_clock"
 
 [node name="HoverHapticsHint" type="Label" parent="Sheet/Margin/Layout/Body/PageContent/PageScroll/PageStack/System/MenuGroup/Rows"]
 unique_name_in_owner = true
@@ -1281,7 +1243,7 @@ layout_mode = 2
 custom_minimum_size = Vector2(44, 44)
 size_flags_vertical = 4
 focus_mode = 0
-theme_type_variation = &"FlatIcon"
+theme_type_variation = &"FavoriteIcon"
 toggle_mode = true
 icon_alignment = 1
 

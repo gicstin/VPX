@@ -2,8 +2,19 @@ extends Dropdown
 
 signal scene_selected
 
-const THUMBNAILS := preload("res://assets/visualizer_previews.png")
 const TILE_SIZE := Vector2(160, 90)
+static var _gallery_builder_script: GDScript
+static var _thumbnails_tex: Texture2D
+
+static func _gb() -> GDScript:
+	if _gallery_builder_script == null:
+		_gallery_builder_script = load("res://scripts/visualizer_gallery.gd")
+	return _gallery_builder_script
+
+static func _thumbs() -> Texture2D:
+	if _thumbnails_tex == null:
+		_thumbnails_tex = load("res://assets/visualizer_previews.png")
+	return _thumbnails_tex
 
 var external_button: Button
 var selected: Button
@@ -23,6 +34,12 @@ var tuning: VBoxContainer:
 var adjustments: Dictionary:
 	get:
 		_ensure_gallery()
+		var gb := _gb()
+		gb.ensure_tuning(self)
+		gb.ensure_mix(self)
+		if _controls_dirty:
+			_controls_dirty = false
+			gb.pull_controls(self)
 		return _adjustments
 var gallery: ScrollContainer:
 	get:
@@ -31,10 +48,12 @@ var gallery: ScrollContainer:
 var tiles: Array[Button]:
 	get:
 		_ensure_gallery()
+		_flush_tiles()
 		return _tiles
 var favorite_buttons: Array[Button]:
 	get:
 		_ensure_gallery()
+		_flush_tiles()
 		return _favorite_buttons
 var empty_favorites: Label:
 	get:
@@ -43,6 +62,11 @@ var empty_favorites: Label:
 var mix_controls: VBoxContainer:
 	get:
 		_ensure_gallery()
+		var gb := _gb()
+		gb.ensure_mix(self)
+		if _controls_dirty:
+			_controls_dirty = false
+			gb.pull_controls(self)
 		return _mix_controls
 var column: VBoxContainer
 var actions: HBoxContainer
@@ -55,20 +79,47 @@ var _tuning: VBoxContainer
 var _adjustments: Dictionary = {}
 var _adjustment_rows: Array[Dictionary] = []
 var _option_rows: Array[Dictionary] = []
-var _toggle_rows: Array[CheckButton] = []
+var _toggle_rows: Array[Dictionary] = []
 var _tile_parts: Array[Dictionary] = []
+var _tile_starred := PackedInt32Array()
+var _last_tile_pw := -1.0
+var _last_tile_h := -1.0
+var _tile_ph := 0.0
+var _tile_w := 160
+var _tuning_built := false
+var _mix_built := false
+var _controls_dirty := true
 var _gallery: ScrollContainer
 var _tiles: Array[Button] = []
 var _favorite_buttons: Array[Button] = []
 var _empty_favorites: Label
 var _mix_controls: VBoxContainer
+var _preview_material: ShaderMaterial
+var _caption_box: StyleBoxFlat
+static var _thumb_cache: Dictionary = {}
 
 
 func _ready() -> void:
+	set_process(false)
 	super._ready()
 	if external_button != null:
 		custom_minimum_size.y = 0
 		hide()
+
+
+func _process(_delta: float) -> void:
+	if not gallery_built or _tiles.size() >= options.size():
+		set_process(false)
+		return
+	if _gb().build_tile_chunk(self, SceneTile, 24, 2200):
+		set_process(false)
+
+
+func _flush_tiles() -> void:
+	if not gallery_built or _tiles.size() >= options.size():
+		return
+	_gb().build_tile_chunk(self, SceneTile, 0, 0)
+	set_process(false)
 
 
 func _build() -> void:
@@ -115,7 +166,13 @@ func _build() -> void:
 	controls_button.toggle_mode = true
 	Tooltips.set_text(controls_button, "Adjust visualizer response and display")
 	controls_button.toggled.connect(func(on: bool) -> void:
+		if on:
+			_ensure_gallery()
+			_gb().ensure_tuning(self)
 		tuning.visible = on
+		if on and _controls_dirty:
+			_controls_dirty = false
+			_gb().pull_controls(self)
 		controls_button.text = "Controls ▴" if on else "Controls ▾"
 		_scroll_gallery_top())
 	actions.add_child(controls_button)
@@ -130,6 +187,49 @@ func _build() -> void:
 			Settings.apply("immersive_music_visualizer", true)
 		_scroll_gallery_top())
 	menu.add_child(overlay_toggle)
+	_apply_clean_action_styles()
+
+
+func _apply_clean_action_styles() -> void:
+	var r := VpxTheme.radius_sm()
+	var text_pad := 14 if VpxTheme.is_vr() else 12
+	for button: Button in [disabled_button, controls_button]:
+		if button == null:
+			continue
+		button.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.SURFACE_2, 0.92), VpxTheme.RIM_BORDER, 1, r, text_pad, 0))
+		button.add_theme_stylebox_override("hover", VpxTheme.outlined(VpxTheme.SURFACE_3, VpxTheme.BORDER_STRONG, 1, r, text_pad, 0))
+		button.add_theme_stylebox_override("pressed", VpxTheme.outlined(Color(VpxTheme.ACCENT, 0.16), Color(VpxTheme.ACCENT, 0.48), 1, r, text_pad, 0))
+		button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(Color(VpxTheme.ACCENT, 0.24), Color(VpxTheme.ACCENT_HOVER, 0.68), 1, r, text_pad, 0))
+		button.add_theme_stylebox_override("disabled", VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.60), Color(1.0, 1.0, 1.0, 0.06), 1, r, text_pad, 0))
+		button.add_theme_color_override("font_color", VpxTheme.TEXT)
+		button.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
+		button.add_theme_color_override("font_pressed_color", VpxTheme.ACCENT_HOVER)
+		button.add_theme_color_override("font_hover_pressed_color", VpxTheme.ACCENT_HOVER)
+	for pair in [[starred_filter, true], [random_button, false]]:
+		var btn: Button = pair[0]
+		if btn == null:
+			continue
+		var fav_tint: bool = pair[1]
+		var on_col := VpxTheme.FAVORITE if fav_tint else VpxTheme.ACCENT
+		var on_fg := VpxTheme.FAVORITE if fav_tint else VpxTheme.ACCENT_HOVER
+		btn.add_theme_stylebox_override("normal", VpxTheme.outlined(Color(VpxTheme.SURFACE_2, 0.92), VpxTheme.RIM_BORDER, 1, r, 0, 0))
+		btn.add_theme_stylebox_override("hover", VpxTheme.outlined(VpxTheme.SURFACE_3, VpxTheme.BORDER_STRONG, 1, r, 0, 0))
+		btn.add_theme_stylebox_override("pressed", VpxTheme.outlined(Color(on_col, 0.16), Color(on_col, 0.48), 1, r, 0, 0))
+		btn.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(Color(on_col, 0.24), Color(on_fg, 0.70), 1, r, 0, 0))
+		btn.add_theme_stylebox_override("disabled", VpxTheme.outlined(Color(VpxTheme.SURFACE_1, 0.60), Color(1.0, 1.0, 1.0, 0.06), 1, r, 0, 0))
+		btn.add_theme_color_override("icon_normal_color", VpxTheme.MUTED)
+		btn.add_theme_color_override("icon_hover_color", on_fg if fav_tint else VpxTheme.TEXT)
+		btn.add_theme_color_override("icon_pressed_color", on_fg)
+		btn.add_theme_color_override("icon_hover_pressed_color", on_fg)
+		btn.add_theme_color_override("icon_disabled_color", VpxTheme.FAINT)
+	if overlay_toggle != null:
+		var row_bg := VpxTheme.outlined(Color(VpxTheme.SURFACE_0, 0.72), Color(1.0, 1.0, 1.0, 0.08), 1, r, 12, 4)
+		var row_hover := VpxTheme.outlined(Color(VpxTheme.SURFACE_2, 0.85), VpxTheme.RIM_BORDER, 1, r, 12, 4)
+		overlay_toggle.add_theme_stylebox_override("normal", row_bg)
+		overlay_toggle.add_theme_stylebox_override("pressed", row_bg)
+		overlay_toggle.add_theme_stylebox_override("disabled", row_bg)
+		overlay_toggle.add_theme_stylebox_override("hover", row_hover)
+		overlay_toggle.add_theme_stylebox_override("hover_pressed", row_hover)
 
 
 func _icon_action_button(icon_name: String) -> Button:
@@ -201,14 +301,17 @@ func _on_profile_changed() -> void:
 		random_button.icon = VpxTheme.icon("dice", icon_sz)
 	if overlay_toggle != null:
 		overlay_toggle.custom_minimum_size.y = hit
+	_apply_clean_action_styles()
 	if external_button != null:
 		custom_minimum_size.y = 0
 	if not gallery_built:
 		return
 	_gallery.custom_minimum_size.y = 560 if VpxTheme.is_vr() else 420
 	_scene_list.add_theme_constant_override("separation", VpxTheme.gap_group())
-	_mix_body.add_theme_constant_override("separation", gap_t)
-	_tuning_body.add_theme_constant_override("separation", gap_t)
+	if _mix_body != null:
+		_mix_body.add_theme_constant_override("separation", gap_t)
+	if _tuning_body != null:
+		_tuning_body.add_theme_constant_override("separation", gap_t)
 	if _mixes != null and _mixes.has_method("refresh_profile"):
 		_mixes.call("refresh_profile")
 	_grid.add_theme_constant_override("h_separation", gap_i)
@@ -245,38 +348,43 @@ func _on_profile_changed() -> void:
 				choice.custom_minimum_size.y = seg_h
 		elif entry.has("option"):
 			(entry["option"] as OptionButton).custom_minimum_size.y = hit
-	for toggle in _toggle_rows:
-		toggle.custom_minimum_size.y = hit
+	for entry in _toggle_rows:
+		(entry["toggle"] as CheckButton).custom_minimum_size.y = hit
 	var inner_r := VpxTheme.radius_sm()
 	var pad := VpxTheme.segment_padding()
+	var sep_y := maxi(2, gap_t / 2)
 	var star_sz := _star_size()
 	var star_icon := _star_icon_size()
 	var star_inset := pad + 4
 	var tile_w := 200 if VpxTheme.is_vr() else 160
+	_tile_w = tile_w
+	var caption_box := VpxTheme.flat(Color(VpxTheme.SURFACE_0, 0.92), inner_r, 10, 5)
+	_caption_box = caption_box
+	if _preview_material != null:
+		_preview_material.set_shader_parameter("corner_radius", float(inner_r))
+	var fav_set := {}
+	for fav in Settings.visualizer_favorites:
+		fav_set[fav] = true
+	var star_on := VpxTheme.icon("star", star_icon)
+	var star_off := VpxTheme.icon("star_outline", star_icon)
 	for i in _tile_parts.size():
 		var part: Dictionary = _tile_parts[i]
 		var tile: Button = _tiles[i]
 		var contents: VBoxContainer = part["contents"]
-		var preview: TextureRect = part["preview"]
 		var caption: PanelContainer = part["caption"]
 		var favorite: Button = _favorite_buttons[i]
 		tile.custom_minimum_size.x = tile_w
-		contents.offset_left = pad
-		contents.offset_right = -pad
-		contents.offset_top = pad
-		contents.offset_bottom = -pad
-		contents.add_theme_constant_override("separation", maxi(2, gap_t / 2))
-		(preview.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
-		caption.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.SURFACE_1, inner_r, 10, 5))
-		favorite.offset_left = -(star_sz + star_inset)
-		favorite.offset_right = -star_inset
-		favorite.offset_top = star_inset
-		favorite.offset_bottom = star_sz + star_inset
+		contents.offset_left = pad; contents.offset_right = -pad; contents.offset_top = pad; contents.offset_bottom = -pad
+		contents.add_theme_constant_override("separation", sep_y)
+		caption.add_theme_stylebox_override("panel", caption_box)
+		favorite.offset_left = -(star_sz + star_inset); favorite.offset_right = -star_inset; favorite.offset_top = star_inset; favorite.offset_bottom = star_sz + star_inset
 		favorite.custom_minimum_size = Vector2(star_sz, star_sz)
 		favorite.add_theme_constant_override("icon_max_width", star_icon)
-		var starred: bool = options[i] in Settings.visualizer_favorites
-		favorite.icon = VpxTheme.icon("star" if starred else "star_outline", star_icon)
-		tile.custom_minimum_size.y = contents.get_combined_minimum_size().y + float(pad * 2)
+		var starred := fav_set.has(options[i])
+		favorite.icon = star_on if starred else star_off
+		_tile_starred[i] = 1 if starred else 0
+	_last_tile_pw = -1.0
+	_sync_tile_sizes()
 
 
 func _on_shown_page() -> bool:
@@ -284,315 +392,74 @@ func _on_shown_page() -> bool:
 
 
 func _scroll_gallery_top() -> void:
-	if gallery_built:
-		_gallery.set_deferred("scroll_vertical", 0)
+	if gallery_built and is_instance_valid(_gallery):
+		_gallery.scroll_vertical = 0
 
 
 func _ensure_gallery() -> void:
 	if gallery_built:
 		return
 	gallery_built = true
-	_build_gallery()
-	pulled_state = []
+	_gb().build_gallery(self, SceneTile)
+	pulled_state.clear()
 	_pull()
 
 
-func _build_gallery() -> void:
-	_tuning = VBoxContainer.new()
-	_tuning.visible = false
-	var tuning_card := PanelContainer.new()
-	tuning_card.theme_type_variation = &"SectionCard"
-	_tuning.add_child(tuning_card)
-	_tuning_body = VBoxContainer.new()
-	_tuning_body.add_theme_constant_override("separation", VpxTheme.gap_tight())
-	tuning_card.add_child(_tuning_body)
-	var tuning_title := Label.new()
-	tuning_title.text = "VISUALIZER CONTROLS"
-	tuning_title.theme_type_variation = &"SectionTitle"
-	_tuning_body.add_child(tuning_title)
-	_adjustment(_tuning_body, "Intensity", &"visualizer_intensity", 0.0, 1.5, 0.05, 100.0, "%")
-	_adjustment(_tuning_body, "Sensitivity", &"visualizer_sensitivity", 0.5, 4.0, 0.05, 100.0, "%")
-	_adjustment(_tuning_body, "Motion", &"visualizer_motion", 0.0, 1.0, 0.05, 100.0, "%")
-	_adjustment(_tuning_body, "Zoom", &"visualizer_zoom", Settings.VISUALIZER_ZOOM_MIN, Settings.VISUALIZER_ZOOM_MAX, 0.05, 100.0, "%")
-	_gallery = ScrollContainer.new()
-	_gallery.custom_minimum_size.y = 560 if VpxTheme.is_vr() else 420
-	_gallery.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_gallery.visible = false
-	menu.add_child(_gallery)
-	_grid = GridContainer.new()
-	_grid.columns = 2
-	_grid.size_flags_horizontal = SIZE_EXPAND_FILL
-	_grid.add_theme_constant_override("h_separation", VpxTheme.gap_inner())
-	_grid.add_theme_constant_override("v_separation", VpxTheme.gap_inner())
-	_scene_list = VBoxContainer.new()
-	_scene_list.size_flags_horizontal = SIZE_EXPAND_FILL
-	_scene_list.add_theme_constant_override("separation", VpxTheme.gap_group())
-	_gallery.add_child(_scene_list)
-	_mix_controls = VBoxContainer.new()
-	_scene_list.add_child(_mix_controls)
-	var mix_card := PanelContainer.new()
-	mix_card.theme_type_variation = &"SectionCard"
-	_mix_controls.add_child(mix_card)
-	_mix_body = VBoxContainer.new()
-	_mix_body.add_theme_constant_override("separation", VpxTheme.gap_tight())
-	mix_card.add_child(_mix_body)
-	var mix_title := Label.new()
-	mix_title.text = "MEDIA MIX"
-	mix_title.theme_type_variation = &"SectionTitle"
-	_mix_body.add_child(mix_title)
-	_mixes = preload("res://scripts/visualizer_mix.gd").new()
-	_mix_body.add_child(_mixes)
-	_adjustment(_mix_body, "Visual opacity", &"visualizer_overlay_opacity", 0.0, 1.0, 0.01, 100.0, "%")
-	_adjustment(_mix_body, "Backdrop dim", &"visualizer_background_dim", 0.0, 1.0, 0.01, 100.0, "%")
-	_adjustment(_mix_body, "Atmosphere", &"visualizer_atmosphere", 0.0, 1.0, 0.01, 100.0, "%")
-	Tooltips.set_text(_adjustments[&"visualizer_overlay_opacity"], "0% hides the visual layer; 100% gives full-strength visuals")
-	Tooltips.set_text(_adjustments[&"visualizer_background_dim"], "Darken media behind the visuals without changing picture settings")
-	Tooltips.set_text(_adjustments[&"visualizer_atmosphere"], "Blend the scene's sky into the backdrop; 0% keeps the media clear")
-	_scene_list.add_child(_tuning)
-	_option(_tuning_body, "Quality", &"visualizer_quality", PackedStringArray(["Automatic", "Performance", "Balanced", "High"]))
-	_adjustment(_tuning_body, "Timing", &"visualizer_sync", -0.25, Settings.visualizer_advance_limit(), 0.005, 1000.0, " ms")
-	_option(_tuning_body, "Grab moves", &"visualizer_grab_mode", PackedStringArray(["Default", "Scene + audio", "Audio only"]), PackedInt32Array(), true)
-	_toggle(_tuning_body, "Auto scene change", &"visualizer_auto_change")
-	_toggle(_tuning_body, "Compact visualizer", &"music_visualizer")
-	_option(_tuning_body, "Compact display", &"music_visualizer_mode", PackedStringArray(["Spectrum", "Oscilloscope"]), PackedInt32Array([0, 2]), true)
-	_empty_favorites = Label.new()
-	_empty_favorites.text = "No starred presets.\nTurn off Starred only, then star your favorites."
-	_empty_favorites.theme_type_variation = &"Hint"
-	_empty_favorites.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_empty_favorites.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_scene_list.add_child(_empty_favorites)
-	_scene_list.add_child(_grid)
-	var pad := VpxTheme.segment_padding()
-	var inner_r := VpxTheme.radius_sm()
-	var star_sz := _star_size()
-	var star_icon := _star_icon_size()
-	var star_inset := pad + 4
-	var tile_w := 200 if VpxTheme.is_vr() else 160
-	for index in options.size():
-		var tile := SceneTile.new()
-		tile.theme_type_variation = &"Card"
-		tile.custom_minimum_size = Vector2(tile_w, 0)
-		tile.size_flags_horizontal = SIZE_EXPAND_FILL
-		Tooltips.set_text(tile, options[index])
-		if index >= Settings.VISUALIZER_STUDIO_START:
-			Tooltips.set_text(tile, Tooltips.get_text(tile) + "\n" + Settings.VISUALIZER_STUDIO_GUIDES[index - Settings.VISUALIZER_STUDIO_START])
-		var contents := VBoxContainer.new()
-		contents.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		contents.offset_left = pad
-		contents.offset_right = -pad
-		contents.offset_top = pad
-		contents.offset_bottom = -pad
-		contents.add_theme_constant_override("separation", maxi(2, VpxTheme.gap_tight() / 2))
-		contents.mouse_filter = MOUSE_FILTER_IGNORE
-		tile.add_child(contents)
-		var preview := TextureRect.new()
-		preview.texture = thumbnail(index)
-		preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		preview.custom_minimum_size.y = 108
-		preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
-		preview.clip_contents = true
-		preview.mouse_filter = MOUSE_FILTER_IGNORE
-		var preview_mat := ShaderMaterial.new()
-		preview_mat.shader = preload("res://shaders/rounded_artwork.gdshader")
-		preview_mat.set_shader_parameter("corner_radius", float(inner_r))
-		preview.material = preview_mat
-		preview.resized.connect(func() -> void: preview_mat.set_shader_parameter("bounds", preview.size))
-		contents.resized.connect(func() -> void:
-			preview.custom_minimum_size.y = contents.size.x * TILE_SIZE.y / TILE_SIZE.x)
-		contents.add_child(preview)
-		var caption := PanelContainer.new()
-		caption.mouse_filter = MOUSE_FILTER_IGNORE
-		caption.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.SURFACE_1, inner_r, 10, 5))
-		contents.add_child(caption)
-		var label := Label.new()
-		label.text = options[index]
-		label.theme_type_variation = &"CardTitle"
-		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		caption.add_child(label)
-		contents.minimum_size_changed.connect(func() -> void:
-			tile.custom_minimum_size.y = contents.get_combined_minimum_size().y + float(VpxTheme.segment_padding() * 2))
-		tile.focus_mode = FOCUS_NONE
-		tile.toggle_mode = true
-		tile.pressed.connect(func() -> void:
-			scene_selected.emit()
-			write(index)
-			Settings.apply("immersive_music_visualizer", true)
-			_pull())
-		_grid.add_child(tile)
-		_tiles.append(tile)
-		var favorite := Button.new()
-		favorite.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
-		favorite.offset_left = -(star_sz + star_inset)
-		favorite.offset_right = -star_inset
-		favorite.offset_top = star_inset
-		favorite.offset_bottom = star_sz + star_inset
-		favorite.custom_minimum_size = Vector2(star_sz, star_sz)
-		favorite.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-		favorite.focus_mode = FOCUS_NONE
-		favorite.mouse_filter = MOUSE_FILTER_STOP
-		favorite.toggle_mode = true
-		favorite.theme_type_variation = &"TileStar"
-		favorite.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		favorite.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
-		favorite.add_theme_constant_override("h_separation", 0)
-		favorite.add_theme_constant_override("icon_max_width", star_icon)
-		favorite.expand_icon = false
-		favorite.pressed.connect(func() -> void: Settings.toggle_visualizer_favorite(index))
-		tile.add_child(favorite)
-		_favorite_buttons.append(favorite)
-		_tile_parts.append({"contents": contents, "preview": preview, "caption": caption})
+func _on_tile_pressed(index: int) -> void:
+	scene_selected.emit()
+	write(index)
+	Settings.apply("immersive_music_visualizer", true)
+	_pull()
 
 
-func _adjustment(parent: VBoxContainer, title: String, key: StringName, low: float, high: float, increment: float, display_scale: float, suffix: String) -> void:
-	var hit := _hit_size()
-	var icon_sz := VpxTheme.icon_size()
-	var row := HBoxContainer.new()
-	row.custom_minimum_size.y = hit
-	row.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	parent.add_child(row)
-	var label := Label.new()
-	label.text = title
-	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	label.custom_minimum_size.x = _field_label_width()
-	_apply_label_font(label, VpxTheme.font_small())
-	label.add_theme_color_override("font_color", VpxTheme.TEXT)
-	row.add_child(label)
-	var slider := HSlider.new()
-	slider.min_value = low
-	slider.max_value = high
-	slider.step = increment
-	slider.size_flags_horizontal = SIZE_EXPAND_FILL
-	slider.custom_minimum_size.x = 100
-	slider.size_flags_vertical = SIZE_SHRINK_CENTER
-	Tooltips.set_text(slider, "Positive timing advances visuals up to the available audio output latency" if key == &"visualizer_sync" else title)
-	row.add_child(slider)
-	var value := Label.new()
-	value.custom_minimum_size.x = _value_label_width()
-	value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	value.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_apply_label_font(value, VpxTheme.font_small())
-	value.add_theme_color_override("font_color", VpxTheme.MUTED)
-	VpxTheme.apply_tabular_numerals(value)
-	row.add_child(value)
-	var reset := Button.new()
-	reset.custom_minimum_size = Vector2(hit, hit)
-	reset.size_flags_vertical = SIZE_SHRINK_CENTER
-	reset.theme_type_variation = &"FlatIcon"
-	reset.icon = VpxTheme.icon("reset", icon_sz)
-	reset.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	reset.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
-	reset.add_theme_constant_override("h_separation", 0)
-	reset.add_theme_constant_override("icon_max_width", icon_sz)
-	reset.focus_mode = FOCUS_NONE
-	Tooltips.set_text(reset, "Reset " + title.to_lower() + " to default")
-	reset.pressed.connect(func() -> void: Settings.reset(PackedStringArray([key])))
-	row.add_child(reset)
-	var pull := func() -> void:
-		if key == &"visualizer_sync":
-			slider.max_value = Settings.visualizer_advance_limit()
-		slider.set_value_no_signal(float(Settings.get(key)))
-		value.text = "%d%s" % [roundi(slider.value * display_scale), suffix]
-	Settings.changed.connect(pull)
-	slider.value_changed.connect(func(amount: float) -> void: Settings.apply(key, amount))
-	pull.call()
-	_adjustments[key] = slider
-	_adjustment_rows.append({"row": row, "label": label, "value": value, "reset": reset})
+func _on_favorite_pressed(index: int) -> void:
+	Settings.toggle_visualizer_favorite(index)
 
 
-func _option(parent: VBoxContainer, title: String, key: StringName, labels: PackedStringArray, values := PackedInt32Array(), inline_choices := false) -> void:
-	var hit := _hit_size()
-	var row := HBoxContainer.new()
-	row.custom_minimum_size.y = hit
-	row.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	parent.add_child(row)
-	var label := Label.new()
-	label.text = title
-	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	label.custom_minimum_size.x = _field_label_width()
-	_apply_label_font(label, VpxTheme.font_small())
-	label.add_theme_color_override("font_color", VpxTheme.TEXT)
-	row.add_child(label)
-	if inline_choices:
-		var segment := PanelContainer.new()
-		segment.theme_type_variation = &"Segment"
-		segment.size_flags_horizontal = SIZE_EXPAND_FILL
-		segment.size_flags_vertical = SIZE_SHRINK_CENTER
-		row.add_child(segment)
-		var segment_row := HBoxContainer.new()
-		segment_row.add_theme_constant_override("separation", VpxTheme.gap_tight())
-		segment.add_child(segment_row)
-		var group := ButtonGroup.new()
-		var choice_buttons: Array[Button] = []
-		var seg_h := _segment_button_height()
-		for index in labels.size():
-			var choice := Button.new()
-			choice.text = labels[index]
-			choice.theme_type_variation = &"Chip"
-			Tooltips.set_text(choice, title + ": " + labels[index])
-			if key == &"visualizer_grab_mode" and index == Settings.VisualizerGrab.DEFAULT:
-				Tooltips.set_text(choice, "Scene + audio on desktop; audio only in VR")
-			choice.custom_minimum_size.y = seg_h
-			choice.size_flags_horizontal = SIZE_EXPAND_FILL
-			choice.focus_mode = FOCUS_NONE
-			choice.toggle_mode = true
-			choice.button_group = group
-			segment_row.add_child(choice)
-			choice_buttons.append(choice)
-			var value := values[index] if not values.is_empty() else index
-			choice.pressed.connect(func() -> void: Settings.apply(key, value))
-			var pull := func() -> void: choice.set_pressed_no_signal(int(Settings.get(key)) == value)
-			Settings.changed.connect(pull)
-			pull.call()
-		_option_rows.append({"row": row, "label": label, "segment_row": segment_row, "choices": choice_buttons})
+func _sync_tile_sizes() -> void:
+	if _grid == null or _tile_parts.is_empty():
 		return
-	var choice := OptionButton.new()
-	Tooltips.set_text(choice, "Choose " + title.to_lower())
-	choice.custom_minimum_size.y = hit
-	choice.size_flags_horizontal = SIZE_EXPAND_FILL
-	choice.size_flags_vertical = SIZE_SHRINK_CENTER
-	choice.focus_mode = FOCUS_NONE
-	for text in labels:
-		choice.add_item(text)
-	row.add_child(choice)
-	choice.item_selected.connect(func(index: int) -> void: Settings.apply(key, values[index] if not values.is_empty() else index))
-	var pull := func() -> void:
-		var index := values.find(int(Settings.get(key))) if not values.is_empty() else int(Settings.get(key))
-		choice.select(clampi(index, 0, labels.size() - 1))
-	Settings.changed.connect(pull)
-	pull.call()
-	_option_rows.append({"row": row, "label": label, "option": choice})
-
-
-func _toggle(parent: VBoxContainer, title: String, key: StringName) -> void:
-	var toggle := CheckButton.new()
-	toggle.text = title
-	Tooltips.set_text(toggle, {&"visualizer_auto_change": "Change immersive scene automatically during music playback", &"music_visualizer": "Show the compact spectrum or oscilloscope in the music player"}.get(key, title))
-	toggle.custom_minimum_size.y = _hit_size()
-	toggle.focus_mode = FOCUS_NONE
-	parent.add_child(toggle)
-	toggle.toggled.connect(func(on: bool) -> void: Settings.apply(key, on))
-	var pull := func() -> void: toggle.set_pressed_no_signal(bool(Settings.get(key)))
-	Settings.changed.connect(pull)
-	pull.call()
-	_toggle_rows.append(toggle)
+	var pad := VpxTheme.segment_padding()
+	var cols := maxi(_grid.columns, 1)
+	var gap := _grid.get_theme_constant("h_separation")
+	var cell_w := (_grid.size.x - float(gap * (cols - 1))) / float(cols) if _grid.size.x > 0.0 else float(200 if VpxTheme.is_vr() else 160)
+	var pw := maxf(cell_w - float(pad * 2), 64.0)
+	var ph := pw * TILE_SIZE.y / TILE_SIZE.x
+	var tile_h := ph + float(pad * 2 + maxi(2, VpxTheme.gap_tight() / 2)) + maxf(38.0, float(VpxTheme.font_caption() * 2 + 12))
+	if absf(pw - _last_tile_pw) < 0.5 and absf(tile_h - _last_tile_h) < 0.5:
+		return
+	_last_tile_pw = pw
+	_tile_ph = ph
+	_last_tile_h = tile_h
+	if _preview_material != null:
+		_preview_material.set_shader_parameter("bounds", Vector2(pw, ph))
+	for i in _tile_parts.size():
+		var part: Dictionary = _tile_parts[i]
+		(part["preview"] as TextureRect).custom_minimum_size.y = ph
+		_tiles[i].custom_minimum_size.y = tile_h
 
 
 func _pull() -> void:
+	if gallery_built:
+		if menu.visible and (_tuning_built or _mix_built):
+			_gb().pull_controls(self)
+			_controls_dirty = false
+		else:
+			_controls_dirty = true
 	var index := clampi(int(read()), 0, options.size() - 1)
 	var enabled := Settings.immersive_music_visualizer
-	var state := [index, enabled, Settings.visualizer_overlay, Settings.visualizer_starred_only, Settings.visualizer_shuffle]
+	var state := [index, enabled, Settings.visualizer_overlay, Settings.visualizer_starred_only, Settings.visualizer_shuffle, VpxTheme.ACCENT]
 	var label := options[index] if enabled else "Disabled"
 	selected.set_pressed_no_signal(menu.visible)
 	if external_button == null:
 		selected.text = label + (" ▴" if menu.visible else " ▾")
 	Tooltips.set_text(selected, ("Hide" if menu.visible else "Show") + " immersive visualizer list · " + label + (" · Overlay on media" if Settings.visualizer_overlay else ""))
 	if state == pulled_state and pulled_favorites == Settings.visualizer_favorites:
-		if gallery_built:
+		if gallery_built and index < _tiles.size():
 			_tiles[index].set_pressed_no_signal(enabled)
 		return
 	pulled_state = state
+	_apply_clean_action_styles()
 	pulled_favorites = Settings.visualizer_favorites.duplicate()
 	overlay_toggle.set_pressed_no_signal(Settings.visualizer_overlay)
 	disabled_button.set_pressed_no_signal(not enabled)
@@ -604,16 +471,31 @@ func _pull() -> void:
 	random_button.disabled = Settings.visualizer_starred_only and Settings.visualizer_favorites.size() < 2
 	if not gallery_built:
 		return
+	if Settings.visualizer_overlay and not _mix_built:
+		_gb().ensure_mix(self)
+		_gb().pull_controls(self)
+		_controls_dirty = false
 	_mix_controls.visible = Settings.visualizer_overlay
 	_empty_favorites.visible = Settings.visualizer_starred_only and Settings.visualizer_favorites.is_empty()
+	var fav_set := {}
+	for fav in Settings.visualizer_favorites:
+		fav_set[fav] = true
 	var star_icon := _star_icon_size()
+	var star_on := VpxTheme.icon("star", star_icon)
+	var star_off := VpxTheme.icon("star_outline", star_icon)
+	var starred_only := Settings.visualizer_starred_only
 	for i in _tiles.size():
-		var starred: bool = options[i] in Settings.visualizer_favorites
-		_tiles[i].visible = not Settings.visualizer_starred_only or starred
+		var starred := fav_set.has(options[i])
+		var want_vis := not starred_only or starred
+		if _tiles[i].visible != want_vis:
+			_tiles[i].visible = want_vis
 		_tiles[i].set_pressed_no_signal(enabled and i == index)
-		_favorite_buttons[i].icon = VpxTheme.icon("star" if starred else "star_outline", star_icon)
-		_favorite_buttons[i].set_pressed_no_signal(starred)
-		Tooltips.set_text(_favorite_buttons[i], ("Unstar " if starred else "Star ") + options[i])
+		var star_flag := 1 if starred else 0
+		if _tile_starred[i] != star_flag:
+			_tile_starred[i] = star_flag
+			_favorite_buttons[i].icon = star_on if starred else star_off
+			_favorite_buttons[i].set_pressed_no_signal(starred)
+			Tooltips.set_text(_favorite_buttons[i], ("Unstar " if starred else "Star ") + options[i])
 
 
 func close() -> void:
@@ -632,23 +514,36 @@ func _toggle_gallery() -> void:
 		return
 	show()
 	menu.show()
+	var was_built := gallery_built
 	gallery.show()
-	_pull()
+	if was_built:
+		_pull()
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if is_instance_valid(gallery) and gallery.visible:
-		var tile := tiles[clampi(int(read()), 0, tiles.size() - 1)]
-		if Settings.immersive_music_visualizer and tile.visible and not Settings.visualizer_overlay:
-			gallery.ensure_control_visible(tile)
+	if is_instance_valid(_gallery) and _gallery.visible:
+		var idx := clampi(int(read()), 0, options.size() - 1)
+		if Settings.immersive_music_visualizer and not Settings.visualizer_overlay:
+			if idx >= _tiles.size():
+				_gb().build_tile_chunk(self, SceneTile, idx - _tiles.size() + 2, 0)
+				if _tiles.size() < options.size():
+					set_process(true)
+			var tile := _tiles[idx]
+			if tile.visible:
+				_gallery.ensure_control_visible(tile)
+			else:
+				_gallery.scroll_vertical = 0
 		else:
-			gallery.scroll_vertical = 0
+			_gallery.scroll_vertical = 0
 
 
 static func thumbnail(index: int) -> AtlasTexture:
+	if _thumb_cache.has(index):
+		return _thumb_cache[index]
 	var texture := AtlasTexture.new()
-	texture.atlas = THUMBNAILS
+	texture.atlas = _thumbs()
 	texture.filter_clip = true
 	texture.region = Rect2(Vector2(index % 8, index / 8) * TILE_SIZE, TILE_SIZE)
+	_thumb_cache[index] = texture
 	return texture
 
 

@@ -91,6 +91,8 @@ const SHAPES := {
 	"chevron_right": "<path d=\"M9.5 6l6 6-6 6\"/>",
 	"chevron_left": "<path d=\"M14.5 6l-6 6 6 6\"/>",
 	"info": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 11v5.5\"/><circle cx=\"12\" cy=\"7.8\" r=\"1.1\" fill=\"#ffffff\" stroke=\"none\"/>",
+	"alert": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 7.5v5.5\"/><circle cx=\"12\" cy=\"16.2\" r=\"1.1\" fill=\"#ffffff\" stroke=\"none\"/>",
+	"loading": "<path d=\"M12 3.5a8.5 8.5 0 1 1-6.5 3\"/>",
 	"logo": "<path d=\"M3.5 8.5A2.5 2.5 0 0 1 6 6h12a2.5 2.5 0 0 1 2.5 2.5v6.2a2.5 2.5 0 0 1-2.5 2.5h-3.1l-1.7-2.2h-2.4l-1.7 2.2H6a2.5 2.5 0 0 1-2.5-2.5z M10.5 9.4v3.8l3.2-1.9z\" fill=\"#ffffff\" fill-rule=\"evenodd\" stroke=\"none\"/>",
 	"fmt_2d_flat": "<rect x=\"3\" y=\"6\" width=\"18\" height=\"12\" rx=\"2\"/>",
 	"fmt_3d_sbs": "<rect x=\"2.5\" y=\"6\" width=\"8\" height=\"12\" rx=\"1.6\"/><rect x=\"13.5\" y=\"6\" width=\"8\" height=\"12\" rx=\"1.6\"/>",
@@ -112,9 +114,23 @@ const COLORED := {
 }
 
 static var cache := {}
+static var _plain_cache := {}
 
 
 static func texture(name: String, size: int, colors: Dictionary = {}) -> Texture2D:
+	if colors.is_empty():
+		var sized: Dictionary = _plain_cache.get(name, {})
+		if sized.has(size):
+			return sized[size]
+		var image := Image.new()
+		if image.load_svg_from_string(_svg(name, colors), size / GRID) != OK:
+			return null
+		var result := ImageTexture.create_from_image(image)
+		if not _plain_cache.has(name):
+			_plain_cache[name] = {size: result}
+		else:
+			_plain_cache[name][size] = result
+		return result
 	var key := "%s@%d:%s" % [name, size, str(colors)]
 	if cache.has(key):
 		return cache[key]

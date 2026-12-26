@@ -9,8 +9,10 @@ uniform float opacity = 1.0;
 void fragment() {
 	vec4 source = textureLod(screen_texture, SCREEN_UV, 0.0);
 	vec2 position = SCREEN_UV * bounds;
-	vec2 edge = abs(position - bounds * 0.5) - bounds * 0.5 + corner_radius;
-	float distance = length(max(edge, vec2(0.0))) + min(max(edge.x, edge.y), 0.0) - corner_radius;
-	float coverage = (1.0 - smoothstep(-0.75, 0.75, distance)) * opacity;
+	float radius = min(corner_radius, min(bounds.x, bounds.y) * 0.5);
+	vec2 edge = abs(position - bounds * 0.5) - bounds * 0.5 + radius;
+	float distance = length(max(edge, vec2(0.0))) + min(max(edge.x, edge.y), 0.0) - radius;
+	float aa = max(fwidth(distance) * 0.75, 0.5);
+	float coverage = (1.0 - smoothstep(-aa, aa, distance)) * opacity;
 	COLOR = source * coverage;
 }

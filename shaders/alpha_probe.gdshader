@@ -6,6 +6,8 @@ render_mode blend_disabled;
 uniform vec2 jitter = vec2(0.0);
 
 const int GRID = 40;
+const int TILES = 20;
+const int TILE_STEP = 2;
 
 vec2 packed_alpha_uv(vec2 uv)
 {
@@ -15,7 +17,8 @@ vec2 packed_alpha_uv(vec2 uv)
 
 vec3 classify(vec2 uv)
 {
-	vec3 rgb = yuv_to_rgb_gamma(sample_yuva_lod(uv, 1.0).xyz);
+	vec4 yuva = sample_yuva_lod(uv, 1.0);
+	vec3 rgb = packed_rgb ? yuva.xyz : yuv_to_rgb_gamma(yuva.xyz);
 	float lo = min(rgb.r, min(rgb.g, rgb.b));
 	float hi = max(rgb.r, max(rgb.g, rgb.b));
 	bool black = hi < 0.15;
@@ -27,35 +30,40 @@ vec3 classify(vec2 uv)
 
 void fragment()
 {
-	int column = int(UV.x * 4.0);
-	vec3 left = vec3(0.0);
-	vec3 right = vec3(0.0);
-	float both = 0.0;
-	float either = 0.0;
-	float count = 0.0;
-	for (int j = 0; j < GRID; j++)
+	int tx = clamp(int(UV.x * float(TILES)), 0, TILES - 1);
+	int ty = clamp(int(UV.y * float(TILES)), 0, TILES - 1);
+	int l_mask = 0;
+	int l_other = 0;
+	int r_mask = 0;
+	int r_other = 0;
+	int both = 0;
+	int either = 0;
+	int count = 0;
+	for (int dy = 0; dy < TILE_STEP; dy++)
 	{
-		for (int i = 0; i < GRID; i++)
+		for (int dx = 0; dx < TILE_STEP; dx++)
 		{
+			int i = tx * TILE_STEP + dx;
+			int j = ty * TILE_STEP + dy;
 			vec2 eye = (vec2(float(i), float(j)) + 0.5 + jitter) / float(GRID);
 			vec2 g = eye * 2.0 - 1.0;
 			if (dot(g, g) > 1.0)
 				continue;
 			vec3 l = classify(packed_alpha_uv(vec2(eye.x * 0.5, eye.y)));
 			vec3 r = classify(packed_alpha_uv(vec2(0.5 + eye.x * 0.5, eye.y)));
-			left += l;
-			right += r;
-			both += l.x * r.x;
-			either += max(l.x, r.x);
-			count += 1.0;
+			l_mask += int(l.x > 0.5);
+			l_other += int(l.z > 0.5);
+			r_mask += int(r.x > 0.5);
+			r_other += int(r.z > 0.5);
+			both += int(l.x > 0.5 && r.x > 0.5);
+			either += int(l.x > 0.5 || r.x > 0.5);
+			count += 1;
 		}
 	}
-	vec4 result;
-	if (column == 0)
-		result = vec4(left / count, 1.0);
-	else if (column == 1)
-		result = vec4(right / count, 1.0);
-	else
-		result = vec4(both / max(either, 1.0), either / count, both / count, 1.0);
-	COLOR = clamp(result, 0.0, 1.0);
+	COLOR = vec4(
+		float(count * 25 + l_mask * 5 + l_other) / 255.0,
+		float(r_mask * 5 + r_other) / 255.0,
+		float(both * 5 + either) / 255.0,
+		1.0
+	);
 }

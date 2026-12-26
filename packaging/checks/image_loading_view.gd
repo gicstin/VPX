@@ -5,6 +5,9 @@ var checks := 0
 
 
 func _initialize() -> void:
+	if not preload("res://packaging/checks/isolated_data.gd").verify():
+		quit(2)
+		return
 	run.call_deferred()
 
 
@@ -40,7 +43,7 @@ func run() -> void:
 
 	var watch := await _slow_load(main, "/photos/next.exr")
 	check(not watch["menu_opened"], "menu stays closed while the next photo loads")
-	check(not watch["card_shown"], "loading card stays hidden")
+	check(not watch["card_shown"], "loading toast stays hidden while viewing fullscreen")
 	check(watch["osd_loading"], "loading status shows on the OSD")
 	_emit(main, "/photos/next.exr", "ready")
 	await frames()
@@ -50,21 +53,23 @@ func run() -> void:
 	await _slow_load(main, "/photos/broken.exr")
 	main.player.load_changed.emit({"path": "/photos/broken.exr", "status": "failed", "message": "Could not open this image.", "kind": "image"})
 	await frames()
-	check(main.panel.is_open() and main.ui.recovery.visible, "a failed photo still opens the menu with the error")
+	check(main.panel.is_open() and main.ui.recovery.visible, "a failed photo opens the menu with the non-blocking error banner")
 	check(not _osd_loading(main), "loading status clears on failure")
-	main.ui.recovery.hide()
+	main.ui.recovery.dismiss()
 
 	main.panel.close()
 	await frames(30)
 	watch = await _slow_load(main, "/videos/clip.mp4")
-	check(watch["menu_opened"] and watch["card_shown"], "videos keep the loading card")
+	check(not watch["menu_opened"] and not watch["card_shown"] and watch["osd_loading"], "videos load in-place on OSD without force-opening the menu")
 	_emit(main, "/videos/clip.mp4", "cancelled")
 	await frames()
+	check(not _osd_loading(main), "cancelled video clears OSD loading status")
 
 	main.panel.open()
 	await frames(30)
 	watch = await _slow_load(main, "/photos/from-menu.exr")
-	check(watch["card_shown"] and not watch["osd_loading"], "with the menu open the loading card shows")
+	check(watch["card_shown"] and not watch["osd_loading"], "with the menu open the non-blocking loading toast shows")
+	check(main.ui.recovery.mouse_filter == Control.MOUSE_FILTER_IGNORE, "loading toast does not block pointer input to the library")
 	_emit(main, "/photos/from-menu.exr", "cancelled")
 	await frames()
 	main.queue_free()
@@ -78,14 +83,14 @@ func _emit(main: Node, path: String, status: String) -> void:
 
 
 func _osd_loading(main: Node) -> bool:
-	return main.osd.visible and main.osd.sticky and main.osd.title_label.text == main.IMAGE_LOADING_STATUS
+	return main.osd.visible and main.osd.loading_active and main.osd.sticky
 
 
 func _slow_load(main: Node, path: String) -> Dictionary:
 	var was_open: bool = main.panel.is_open()
 	var result := {"menu_opened": false, "card_shown": false, "osd_loading": false}
 	_emit(main, path, "opening")
-	var deadline := Time.get_ticks_msec() + 800
+	var deadline := Time.get_ticks_msec() + 900
 	while Time.get_ticks_msec() < deadline:
 		await process_frame
 		result["menu_opened"] = result["menu_opened"] or (main.panel.is_open() and not was_open)

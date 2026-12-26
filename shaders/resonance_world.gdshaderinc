@@ -9,6 +9,8 @@ uniform float dim = 1.0;
 uniform float bass = 0.0;
 uniform float mids = 0.0;
 uniform float treble = 0.0;
+uniform float sub = 0.0;
+uniform float beat_period = 0.5;
 uniform vec3 transients = vec3(0.0);
 uniform float beat_age = 4.0;
 uniform float beat_phase = 0.0;
@@ -116,7 +118,8 @@ float burst_glow(int i) {
 }
 
 float beat_glow() {
-	return exp(-beat_age * 6.0);
+	float rate = clamp(4.5 / max(beat_period, 0.25), 3.0, 18.0);
+	return max(beat_pulse, max(transients.x * 0.85, exp(-beat_age * rate)));
 }
 
 float energy_level() {

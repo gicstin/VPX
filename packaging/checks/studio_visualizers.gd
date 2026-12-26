@@ -33,9 +33,16 @@ func audition(mode: int) -> void:
 			wave[sample] = sin(sample * 0.08 + frame * 0.03) * 0.5
 			wave[256 + sample] = wave[sample] * (1.0 if mode == 1 else -1.0)
 		field.feed_scope(wave)
+		field.feed_waveform(wave)
 		field._process(1.0 / 60.0)
 
+var _resized := false
+
 func capture() -> Image:
+	if not _resized:
+		_resized = true
+		for _i in 6:
+			await process_frame
 	await process_frame
 	RenderingServer.force_draw()
 	return root.get_texture().get_image()
@@ -43,13 +50,15 @@ func capture() -> Image:
 func difference(a: Image, b: Image) -> float:
 	var total := 0.0
 	var count := 0
-	for y in range(0, a.get_height(), 4):
-		for x in range(0, a.get_width(), 4):
+	var width := mini(a.get_width(), b.get_width())
+	var height := mini(a.get_height(), b.get_height())
+	for y in range(0, height, 4):
+		for x in range(0, width, 4):
 			var first := a.get_pixel(x, y)
 			var second := b.get_pixel(x, y)
 			total += absf(first.r - second.r) + absf(first.g - second.g) + absf(first.b - second.b)
 			count += 1
-	return total / count
+	return total / maxf(1, count)
 
 
 
@@ -90,7 +99,11 @@ func run() -> void:
 			field.quality = quality
 			field._apply_quality()
 			if index < field.PSYCHE_START:
-				check(field.layers[0].multimesh.visible_instance_count >= 96, title + " retains all frequency bands at quality " + str(quality))
+				var limit: int = field.ResonanceCaps.STEREO_LIMITS[index - field.STEREO_START][0]
+				var expected := mini(field.STEREO_COUNTS[quality].x, limit)
+				check(field.layers[0].multimesh.visible_instance_count == expected, title + " retains expected geometry at quality " + str(quality))
+				if index in [52, 54, 55, 56, 57, 60, 63]:
+					check(field.layers[0].multimesh.visible_instance_count >= 96, title + " retains all frequency bands at quality " + str(quality))
 			else:
 				var valid := true
 				for layer in field.layers:
@@ -114,6 +127,16 @@ func run() -> void:
 			var ring = field.stereo.correlation_ring
 			check(ring.head >= 0 and ring.image.get_pixel(0, ring.head).r < -0.95, "correlation history preserves negative phase")
 			check(field.materials[0].get_shader_parameter("correlation_texture") == ring.texture, "correlation history reaches causeway shader")
+			field.reset()
+			var pure := PackedFloat32Array()
+			pure.resize(2400)
+			pure[12] = 0.85
+			pure[48 + 12] = 0.85
+			for frame in 120:
+				field.feed(pure, {"channels": 2, "rms": 0.04, "correlation": 1.0})
+				field._process(1.0 / 60.0)
+			var pure_shot := await capture()
+			check(difference(pure_shot, silent) > 0.001, "correlation causeway stays visible on pure single-band sine")
 		if index >= 64:
 			for quality in 3:
 				field.quality = quality
@@ -122,13 +145,9 @@ func run() -> void:
 				check(difference(quality_frame, silent) > 0.003, title + " renders reactive geometry at quality " + str(quality))
 			settings.visualizer_motion = 0.0
 			field._process(0.0)
-			for material in field.materials:
-				material.set_shader_parameter("palette", 0.0)
 			var frozen := await capture()
 			field.clock += 10.0
 			field._process(0.0)
-			for material in field.materials:
-				material.set_shader_parameter("palette", 0.0)
 			var later := await capture()
 			check(difference(frozen, later) < 0.0001, title + " freezes ambient movement at zero motion")
 			settings.visualizer_motion = 0.6

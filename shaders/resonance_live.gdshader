@@ -12,6 +12,7 @@ uniform float spectral_history_fraction = 0.0;
 uniform float spectral_history_valid = 0.0;
 uniform int spectral_channel_count = 2;
 uniform float history_head = 0.0;
+uniform float history_fraction = 0.0;
 uniform int live_style = 0;
 uniform int shape = 0;
 uniform int instance_count = 72;
@@ -21,6 +22,13 @@ uniform float spin = 0.0;
 uniform float bass = 0.0;
 uniform float mids = 0.0;
 uniform float treble = 0.0;
+uniform float sub = 0.0;
+uniform float beat_pulse = 0.0;
+uniform float bar_pulse = 0.0;
+uniform float drop_pulse = 0.0;
+uniform float beat_phase = 0.0;
+uniform float bar_phase = 0.0;
+uniform float beat_period = 0.5;
 uniform float impulse = 0.0;
 uniform vec3 transients = vec3(0.0);
 uniform float beat_age = 4.0;
@@ -42,7 +50,10 @@ float hash(float n) {
 }
 
 float gate(float value) {
-	return 1.0 - exp(-pow(max(0.0, value - 0.12) / 0.88, 2.1) * sensitivity * 1.8);
+	if (value <= 0.12) {
+		return 0.0;
+	}
+	return 1.0 - exp2(-pow((value - 0.12) * (1.0 / 0.88), 2.1) * sensitivity * 2.596851);
 }
 
 float energy(float u, float channel, float delay) {
@@ -51,15 +62,30 @@ float energy(float u, float channel, float delay) {
 		return gate(textureLod(spectrum_texture, vec2(x, (channel + 0.5) / 50.0), 0.0).r);
 	}
 	float index = float(spectral_history_head) + min(0.0, spectral_history_fraction - delay * 45.0);
-	float row = spectral_channel_count == 1 ? 0.0 : channel * 192.0;
 	float first = mod(floor(index), 192.0);
-	float second = mod(first + 1.0, 192.0);
-	float value = mix(textureLod(spectral_history_texture, vec2(x, (row + first + 0.5) / 384.0), 0.0).r, textureLod(spectral_history_texture, vec2(x, (row + second + 0.5) / 384.0), 0.0).r, fract(index));
+	float f = fract(index);
+	float left;
+	if (first < 191.0) {
+		left = textureLod(spectral_history_texture, vec2(x, (first + f + 0.5) * (1.0 / 384.0)), 0.0).r;
+	} else {
+		left = mix(textureLod(spectral_history_texture, vec2(x, 191.5 * (1.0 / 384.0)), 0.0).r, textureLod(spectral_history_texture, vec2(x, 0.5 * (1.0 / 384.0)), 0.0).r, f);
+	}
+	float value = left;
+	if (spectral_channel_count != 1 && channel > 0.001) {
+		float right;
+		if (first < 191.0) {
+			right = textureLod(spectral_history_texture, vec2(x, (192.0 + first + f + 0.5) * (1.0 / 384.0)), 0.0).r;
+		} else {
+			right = mix(textureLod(spectral_history_texture, vec2(x, 383.5 * (1.0 / 384.0)), 0.0).r, textureLod(spectral_history_texture, vec2(x, 192.5 * (1.0 / 384.0)), 0.0).r, f);
+		}
+		value = mix(left, right, clamp(channel, 0.0, 1.0));
+	}
 	return gate(value) * (1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.08, delay));
 }
 
 vec3 history(float delay, float channel) {
-	return textureLod(history_texture, vec2(fract(history_head - delay * 90.0 / 192.0), (channel + 0.5) * 0.5), 0.0).rgb;
+	float pos = history_head + (min(0.0, history_fraction - delay * 90.0) + 0.5) * (1.0 / 192.0);
+	return textureLod(history_texture, vec2(pos, (channel + 0.5) * 0.5), 0.0).rgb;
 }
 
 float wave(float u, float channel) {
@@ -160,7 +186,8 @@ void vertex() {
 	float lane = (id + 0.5) / max(float(instance_count), 1.0);
 	float u = VERTEX.x;
 	float t = clock * motion;
-	float hit = exp(-beat_age * 7.0) * min(1.0, bass * 1.5) + impulse * 0.3 + release * 0.8;
+	float rate = clamp(4.5 / max(beat_period, 0.25), 3.0, 18.0);
+	float hit = max(beat_pulse, exp(-beat_age * rate) * min(1.0, bass * 1.5)) + impulse * 0.2 + max(release, drop_pulse) * 0.8;
 	bool closed = shape == 2 || (shape == 0 && (live_style == 0 || live_style == 1)) || (shape == 3 && (live_style == 0 || live_style == 3 || live_style == 5));
 	edge = VERTEX.y;
 	mote_uv = vec2(0.0);
@@ -168,13 +195,14 @@ void vertex() {
 		u = fract(hash(id + 7.0) + travel * (0.012 + hash(id + 3.0) * 0.018));
 		lane = hash(id + 19.0);
 	}
-	vec3 rest = stream(u, lane, 0.0, t, 0.0);
+	vec3 rest;
 	if (shape == 2 || (shape == 3 && closed)) {
 		float radius = shape == 2 ? 1.1 + lane * 25.0 : 4.5 + floor(id * 0.5) * 1.4;
-		rest = vec3(cos(u * TAU) * radius, sin(u * TAU) * radius, -8.0 - lane * 15.0);
-		if (shape == 2 && (live_style == 1 || live_style == 4)) {
-			rest = vec3(cos(u * TAU) * radius, -2.5, sin(u * TAU) * radius - 7.0);
-		}
+		rest = (shape == 2 && (live_style == 1 || live_style == 4))
+			? vec3(cos(u * TAU) * radius, -2.5, sin(u * TAU) * radius - 7.0)
+			: vec3(cos(u * TAU) * radius, sin(u * TAU) * radius, -8.0 - lane * 15.0);
+	} else {
+		rest = stream(u, lane, 0.0, t, 0.0);
 	}
 	float channel = smoothstep(-0.3, 0.3, rest.x);
 	float frequency = clamp((rest.y + 7.0) / 14.0, 0.0, 1.0);
@@ -183,20 +211,21 @@ void vertex() {
 	}
 	float delay = shape == 0 ? lane * 0.65 : 0.0;
 	float fresh = energy(frequency, channel, 0.0);
-	float signal = mix(energy(frequency, channel, delay), fresh, 0.7);
+	float signal = delay < 0.001 ? fresh : mix(energy(frequency, channel, delay), fresh, 0.7);
 	float pulse = max(transients.x, max(transients.y * 0.75, transients.z * 0.5));
 	tint = palette(frequency, channel, t);
 	float power = clamp(bass * 0.55 + mids * 0.3 + treble * 0.15, 0.0, 1.0);
-	light = (0.002 + power * 0.08 + signal * (0.55 + fresh * 0.35)) * (0.85 + min(1.0, bass) * 0.3) * (1.0 + hit * 0.85);
-	vec3 p = stream(u, lane, signal, t, hit);
+	light = (0.002 + power * 0.08 + signal * (0.55 + fresh * 0.35)) * (0.85 + min(1.0, bass + sub * 0.4) * 0.3) * (1.0 + hit * 0.85 + transients.y * 0.25 + bar_pulse * 0.18);
+	vec3 p;
 	if (shape == 1) {
+		p = stream(u, lane, signal, t, hit);
 		vec2 uv = VERTEX.xy;
 		fresh = max(fresh, power * 0.35);
 		float spread = 0.2 + u * u * (2.0 + pulse * 3.0);
 		p += vec3(hash(id + 29.0) - 0.5, hash(id + 43.0) - 0.5, hash(id + 59.0) - 0.5) * spread;
 		float size = (0.016 + fresh * 0.055 + transients.z * hash(id) * 0.065) * (0.5 + hash(id + 83.0));
 		if (live_style == 3) {
-			size = 0.06 + fresh * (0.5 + hash(id + 83.0) * 1.4);
+			size = 0.05 + fresh * (0.28 + hash(id + 83.0) * 0.55);
 		} else if (live_style == 2) {
 			size = 0.025 + fresh * 0.18 + transients.z * 0.12;
 		}
@@ -228,12 +257,14 @@ void vertex() {
 		} else if (live_style == 3) {
 			p = rotate_y(p, sin(age * 2.0 + spin * 0.1) * 0.7);
 		}
-		vec3 across = normalize(p + vec3(0.0, 0.0, 8.0) + vec3(0.00001));
+		vec3 across = (live_style == 1 || live_style == 4) ? vec3(cos(angle), 0.0, sin(angle)) : normalize(p + vec3(0.0, 0.0, 8.0) + vec3(0.00001));
 		VERTEX = p + across * VERTEX.y * (0.04 + old_hit * 0.16);
 		light = old_hit * exp(-age * 1.2) * 0.22;
 		tint = palette(lane, smoothstep(-0.3, 0.3, p.x), t);
 	} else if (shape == 3) {
 		channel = mod(id, 2.0);
+		float wave_pitch = closed ? 0.5 - 0.5 * cos(u * TAU) : u;
+		fresh = energy(wave_pitch, channel, 0.0);
 		float radius = 4.5 + floor(id * 0.5) * 1.4;
 		float angle = u * TAU;
 		float sample = closed ? loop_sample(wave_texture, u, (channel + 0.5) * 0.5, 256.0) : wave(u, channel);
@@ -250,9 +281,27 @@ void vertex() {
 		}
 		VERTEX = p + across * VERTEX.y * (0.045 + fresh * 0.11);
 		light = (fresh + abs(sample) * 0.6) * 0.22;
-		tint = palette(closed ? 0.5 - 0.5 * cos(u * TAU) : u, channel, t);
+		tint = palette(wave_pitch, channel, t);
 	} else {
-		vec3 tangent = stream(u + 0.0007, lane, signal, t, hit) - stream(u - 0.0007, lane, signal, t, hit);
+		vec3 tangent;
+		if (live_style == 1) {
+			float radius = 5.0 + lane * 20.0;
+			float a = u * TAU + lane * 1.9 + t * 0.075;
+			float flow = travel * 0.23;
+			float a2 = a * 2.0 + flow + lane * 8.0;
+			float a5 = a * 5.0 - flow * 0.7;
+			float a3 = a * 3.0 - beat_age * 7.0;
+			float amp = 0.8 + mids * 2.2 + signal * 1.8;
+			float sa = sin(a);
+			float ca = cos(a);
+			float y = sin(lane * 15.0) * 3.5 + (sin(a2) + 0.45 * sin(a5)) * amp + sin(a3) * hit * 1.3;
+			p = vec3(ca * radius, y, sa * radius);
+			float dy = (2.0 * cos(a2) + 2.25 * cos(a5)) * amp + 3.0 * cos(a3) * hit * 1.3;
+			tangent = vec3(-sa * radius, dy, ca * radius);
+		} else {
+			p = stream(u, lane, signal, t, hit);
+			tangent = stream(u + 0.0007, lane, signal, t, hit) - stream(u - 0.0007, lane, signal, t, hit);
+		}
 		vec3 across = cross(tangent, normalize(p + vec3(0.00001)));
 		across /= max(length(across), 0.00001);
 		float width = live_style == 1 ? 0.22 + signal * 1.1 + power * 0.25 : live_style == 4 ? 0.16 + signal * 0.65 : live_style == 2 ? 0.055 + signal * 0.24 : 0.045 + signal * 0.14;
@@ -261,24 +310,26 @@ void vertex() {
 		p.y += sample * (0.35 + signal * 1.2) * (live_style == 4 ? 0.8 : 0.5);
 		VERTEX = p;
 	}
+	float budget = shape == 0 ? 48.0 : shape == 1 ? 900.0 : shape == 2 ? 12.0 : 4.0;
+	tint *= 0.85;
+	light *= intensity * dim * (budget / max(1.0, float(instance_count))) * 2.596851;
 }
 
 void fragment() {
 	float profile;
 	if (shape == 1) {
 		float r = dot(mote_uv, mote_uv);
-		profile = exp(-r * 4.5) * 0.65 + exp(-r * 24.0) * 0.35;
+		profile = exp2(-r * 6.492128) * 0.65 + (r < 0.4 ? exp2(-r * 34.62468) * 0.35 : 0.0);
 		if (live_style == 2) {
 			profile *= max(0.0, 1.0 - abs(mote_uv.x) - abs(mote_uv.y));
 		}
 	} else {
 		float aa = max(fwidth(edge), 0.002);
-		float core = 1.0 - smoothstep(max(0.0, 0.09 - aa), 0.09 + aa, abs(edge));
-		profile = core * 0.35 + pow(max(0.0, 1.0 - abs(edge)), 2.0) * 0.65;
+		float ae = abs(edge);
+		float core = 1.0 - smoothstep(max(0.0, 0.09 - aa), 0.09 + aa, ae);
+		float fe = max(0.0, 1.0 - ae);
+		profile = core * 0.35 + (fe * fe) * 0.65;
 	}
-	float budget = shape == 0 ? 48.0 : shape == 1 ? 900.0 : shape == 2 ? 12.0 : 4.0;
-	float density = budget / max(1.0, float(instance_count));
-	float absorption = light * profile * intensity * dim * density * 1.8;
-	ALBEDO = tint * 0.85;
-	ALPHA = 1.0 - exp(-absorption);
+	ALBEDO = tint;
+	ALPHA = 1.0 - exp2(-light * profile);
 }

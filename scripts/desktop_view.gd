@@ -1,6 +1,5 @@
 extends CanvasLayer
 
-const SeekPreviews := preload("res://scripts/seek_previews.gd")
 const TitleBar := preload("res://scripts/title_bar.gd")
 const DesktopGlassShader := preload("res://shaders/desktop_glass.gdshader")
 const MENU_FILL := 0.97
@@ -16,7 +15,7 @@ const LOOK_SPEED := 0.003
 const CLICK_SLOP := 6.0
 const CURSOR_IDLE_SECONDS := 2.0
 const OSD_REFRESH_SECONDS := 0.25
-const SEEK_INTERVAL_SECONDS := 0.08
+const SEEK_INTERVAL_SECONDS := 0.025
 const SEEK_BAR_REACH := 28.0
 const SPHERE_FOV := 75.0
 const FOV_RANGE := Vector2(30.0, 110.0)
@@ -30,7 +29,10 @@ var ui_viewport: SubViewport
 var osd: FloatPanel
 var player: VPXPlayer
 
-var mini_player: Control
+var _mini_player: Control
+var mini_player: Control:
+	get:
+		return _get_mini_player()
 var mini_button: Button
 var title_bar: TitleBar
 var backdrop: ColorRect
@@ -41,13 +43,17 @@ var radial_rect: TextureRect
 var menu_glass: ShaderMaterial
 var osd_glass: ShaderMaterial
 var radial_glass: ShaderMaterial
-var menu_pointer_uv := Vector2(-1.0, -1.0)
-var menu_pointer_glow := 0.0
+var _menu_glass_strength := -1.0
 var preview_panel: PanelContainer
 var preview_image: TextureRect
 var preview_label: Label
-var previews: SeekPreviews
+var _previews: Node
+var previews: Node:
+	get: return PerfHelpers.ensure_desktop_previews(self)
+	set(v): _previews = v
 var preview_time := -1.0
+var preview_snapped := -1.0
+var preview_generation := -1
 var menu_pressed := false
 var menu_hovered := false
 var press_position := Vector2.ZERO
@@ -66,6 +72,7 @@ var sphere_fov := SPHERE_FOV
 var resync_frames := 0
 var last_canvas := Vector2i.ZERO
 var last_backing := Vector2i.ZERO
+var glass_copy: BackBufferCopy
 
 
 func _ready() -> void:
@@ -76,29 +83,22 @@ func _ready() -> void:
 	menu_rect = _texture_rect(ui_viewport.get_texture())
 	menu_glass = _make_glass_material(10.0, 0.28, 0.14)
 	menu_rect.material = menu_glass
-	osd_glass = _make_glass_material(8.0, 0.32, 0.18)
+	osd_glass = _make_glass_material(8.0, 0.32, 0.10)
 	osd_rect.material = osd_glass
 	Settings.changed.connect(_sync_glass_accent)
-	for control: Control in [backdrop, osd_rect, menu_rect]:
+	backdrop.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	backdrop.visible = false
+	add_child(backdrop)
+	glass_copy = PerfHelpers.add_glass_copy(self)
+	for control: Control in [osd_rect, menu_rect]:
 		control.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		control.visible = false
 		add_child(control)
-	if main.radial_menu != null:
-		main.radial_menu.quad.visible = false
-		radial_rect = _texture_rect(main.radial_menu.viewport.get_texture())
-		radial_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		radial_rect.visible = false
-		radial_glass = _make_glass_material(10.0, 0.22, 0.14)
-		radial_rect.material = radial_glass
-		add_child(radial_rect)
-	previews = ui_viewport.get_node("UI").get("previews") as SeekPreviews
-	previews.ready_for.connect(func(path: String) -> void:
-		if previews.request_owner == self and preview_panel.visible and path == player.current_path:
-			_show_preview_frame())
+	PerfHelpers.bind_desktop_radial(self, main.get("_radial_menu"))
 	_build_seek_preview()
 	get_window().mouse_exited.connect(func() -> void: _set_menu_hover(false))
 	get_window().files_dropped.connect(func(files: PackedStringArray) -> void:
-		if main.ui.open_dropped(files) == "folder" and not mini_player.active:
+		if main.ui.open_dropped(files) == "folder" and not is_mini_active():
 			main._open_menu())
 	Settings.changed.connect(func() -> void:
 		if not Settings.seek_previews:
@@ -121,9 +121,6 @@ func _ready() -> void:
 	opaque.material.shader = preload("res://shaders/opaque_window.gdshader")
 	opaque_layer.add_child(opaque)
 	add_child(opaque_layer)
-	mini_player = preload("res://scripts/mini_player.gd").new()
-	mini_player.desktop = self
-	add_child(mini_player)
 	title_bar = TitleBar.new()
 	title_bar.desktop = self
 	title_bar.main = main
@@ -143,7 +140,7 @@ func _ready() -> void:
 	mini_button.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
 	mini_button.add_theme_constant_override("h_separation", 0)
 	Tooltips.set_text(mini_button, "Mini player · Ctrl+Shift+M")
-	mini_button.pressed.connect(mini_player.enter)
+	mini_button.pressed.connect(func() -> void: mini_player.enter())
 	var controls: Node = main.ui.get_node("%VolumeLabel").get_parent()
 	controls.add_child(mini_button)
 	controls.move_child(mini_button, main.ui.get_node("%VolumeLabel").get_index() + 1)
@@ -153,23 +150,29 @@ func _ready() -> void:
 func _build_seek_preview() -> void:
 	preview_panel = PanelContainer.new()
 	preview_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	preview_panel.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.OVERLAY, 12, 8, 8))
+	preview_panel.add_theme_stylebox_override("panel", preload("res://scripts/theme_accent.gd").floating_surface(14, 10, 10, VpxTheme.RIM_BORDER, 0.96, 16))
 	preview_panel.visible = false
 	add_child(preview_panel)
 	var column := VBoxContainer.new()
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	column.add_theme_constant_override("separation", 4)
+	column.add_theme_constant_override("separation", 6)
 	preview_panel.add_child(column)
 	preview_image = TextureRect.new()
-	preview_image.custom_minimum_size = Vector2(SeekPreviews.FRAME_SIZE)
+	preview_image.custom_minimum_size = Vector2(352, 198)
 	preview_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	preview_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var preview_mat := ShaderMaterial.new()
+	preview_mat.shader = preload("res://shaders/rounded_artwork.gdshader")
+	preview_mat.set_shader_parameter("corner_radius", 8.0)
+	preview_image.material = preview_mat
+	preview_image.resized.connect(func() -> void: preview_mat.set_shader_parameter("bounds", preview_image.size))
 	column.add_child(preview_image)
 	preview_label = Label.new()
 	preview_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	preview_label.add_theme_color_override("font_color", VpxTheme.TEXT)
-	preview_label.add_theme_font_size_override("font_size", 20)
+	preview_label.add_theme_font_size_override("font_size", 18)
+	VpxTheme.apply_tabular_numerals(preview_label)
 	preview_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	column.add_child(preview_label)
 
@@ -217,32 +220,45 @@ func _process(delta: float) -> void:
 			get_window().size = actual
 	else:
 		resync_frames = 0
-	mini_button.visible = main.desktop_mode and not mini_player.active and not mini_player.busy
-	opaque_layer.visible = not mini_player.active and not mini_player.busy
-	if mini_player.active or mini_player.busy:
+	var mini_on := is_mini_active()
+	mini_button.visible = main.desktop_mode and not mini_on
+	opaque_layer.visible = not mini_on
+	if mini_on:
 		menu_rect.visible = false
 		backdrop.visible = false
 		osd_rect.visible = false
+		if radial_rect != null:
+			radial_rect.visible = false
+		if preview_panel.visible:
+			_hide_seek_preview()
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		_fit_camera(window)
 		return
-	if menu_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+	if not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		menu_pressed = false
-	if video_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		video_pressed = false
-	_layout_menu(window, delta)
+		seeking = false
+	if menu_click_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+		menu_click_pressed = false
+	_layout_menu(window)
 	if not panel.visible:
 		_set_menu_hover(false)
 	_layout_osd(window)
 	_layout_radial(window)
+	PerfHelpers.sync_glass_copy(glass_copy, menu_rect, osd_rect, radial_rect)
 	_fit_camera(window)
 	_update_cursor(delta)
 	osd_cooldown -= delta
-	var radial_open: bool = main.radial_menu != null and main.radial_menu.active
-	if osd.visible and not panel.visible and not radial_open and not preview_panel.visible and Settings.seek_previews:
+	var rm: Node3D = main.get("_radial_menu")
+	var radial_open: bool = rm != null and rm.active
+	var show_preview_eligible := osd.visible and not panel.visible and not radial_open
+	var has_marks := false
+	if show_preview_eligible or preview_panel.visible:
+		has_marks = not player.bookmarks().is_empty() or not player.chapters.is_empty()
+	if show_preview_eligible and not preview_panel.visible and (Settings.seek_previews or has_marks):
 		_update_seek_preview(get_viewport().get_mouse_position())
 	if preview_panel.visible:
-		if not Settings.seek_previews or not osd.visible or panel.visible or radial_open or previews.path != player.current_path:
+		if (not Settings.seek_previews and not has_marks) or not show_preview_eligible or (Settings.seek_previews and (_previews == null or _previews.path != player.current_path)):
 			_hide_seek_preview()
 		else:
 			osd.remaining = maxf(osd.remaining, 0.5)
@@ -296,13 +312,12 @@ func ui_scale(window: Vector2) -> float:
 	return minf(fill.x / canvas.x, fill.y / canvas.y)
 
 
-func _layout_menu(window: Vector2, delta := 0.0) -> void:
+func _layout_menu(window: Vector2) -> void:
 	_sync_viewport(window)
 	var shown: bool = panel.visible
 	menu_rect.visible = shown
 	backdrop.visible = shown
 	if not shown:
-		menu_pointer_glow = 0.0
 		return
 	var top := title_bar_inset()
 	var area := Vector2(window.x, maxf(window.y - top, 1.0))
@@ -316,14 +331,10 @@ func _layout_menu(window: Vector2, delta := 0.0) -> void:
 	backdrop.size = area
 	backdrop.color.a = BACKDROP_ALPHA * reveal * (0.15 if panel.peeking else 1.0)
 	if menu_glass != null:
-		var target_glow := 1.0 if menu_hovered and menu_pointer_uv.x >= 0.0 else 0.0
-		menu_pointer_glow = lerpf(menu_pointer_glow, target_glow, 1.0 - exp(-maxf(delta, 0.016) * 12.0))
-		if absf(menu_pointer_glow - target_glow) < 0.004:
-			menu_pointer_glow = target_glow
-		menu_glass.set_shader_parameter("pointer_uv", menu_pointer_uv)
-		menu_glass.set_shader_parameter("pointer_glow", menu_pointer_glow)
-		menu_glass.set_shader_parameter("rect_aspect", Vector2(menu_rect.size.x / maxf(menu_rect.size.y, 1.0), 1.0))
-		menu_glass.set_shader_parameter("glass_strength", 0.35 if panel.peeking else 1.0)
+		var strength := 0.35 if panel.peeking else 1.0
+		if not is_equal_approx(strength, _menu_glass_strength):
+			_menu_glass_strength = strength
+			menu_glass.set_shader_parameter("glass_strength", strength)
 
 
 func _layout_osd(window: Vector2) -> void:
@@ -333,38 +344,48 @@ func _layout_osd(window: Vector2) -> void:
 	var osd_scale := clampf(minf(window.x / 1554.0, window.y / 960.0) * Settings.ui_size, 0.55, 1.25)
 	osd_rect.size = (Vector2(osd.viewport.size_2d_override) * osd_scale).round()
 	var top := title_bar_overlay_inset()
-	var y := top + clampf(window.y * OSD_TOP_MARGIN, 12.0, 28.0) if not osd.progress.visible else window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y
+	var y := top + clampf(window.y * OSD_TOP_MARGIN, 12.0, 28.0) if not osd.is_timeline_visible() else window.y * (1.0 - OSD_BOTTOM_MARGIN) - osd_rect.size.y
 	osd_rect.position = Vector2((window.x - osd_rect.size.x) * 0.5, y).round()
 	osd_rect.modulate.a = osd.opacity
 
 
+func bind_radial_menu(rm: Node3D) -> void:
+	PerfHelpers.bind_desktop_radial(self, rm)
+
+
+func _on_preview_ready(path: String) -> void:
+	if _previews != null and _previews.request_owner == self and preview_panel.visible and path == player.current_path:
+		_show_preview_frame(); preview_panel.reset_size(); _position_seek_preview()
+
+
 func _layout_radial(window: Vector2) -> void:
-	if radial_rect == null or main.radial_menu == null:
+	var rm: Node3D = main.get("_radial_menu")
+	if rm == null:
 		return
-	var shown: bool = main.radial_menu.visible
+	if radial_rect == null:
+		PerfHelpers.bind_desktop_radial(self, rm)
+	var shown: bool = rm.visible
 	radial_rect.visible = shown
 	if not shown:
 		return
 	var scale := clampf(minf(window.x / 1400.0, window.y / 860.0) * Settings.ui_size, 0.65, 1.15)
-	var px := roundf(main.radial_menu.CANVAS_SIZE * scale)
+	var px := roundf(rm.CANVAS_SIZE * scale)
 	var top := title_bar_inset()
 	var area := Vector2(window.x, maxf(window.y - top, 1.0))
 	radial_rect.size = Vector2(px, px)
 	radial_rect.position = Vector2((area.x - px) * 0.5, top + (area.y - px) * 0.5).round()
-	radial_rect.modulate.a = main.radial_menu.opacity
-	if radial_glass != null:
-		radial_glass.set_shader_parameter("rect_aspect", Vector2.ONE)
+	radial_rect.modulate.a = rm.opacity
 
 
 func _is_flat() -> bool:
-	if main.resonance_field != null and main.resonance_field.active and not player.is_visualizer_overlay_active():
+	if main._resonance_field != null and main._resonance_field.active and not player.is_visualizer_overlay_active():
 		return false
 	return Settings.projection == Settings.ProjectionMode.FLAT
 
 
 func _fit_camera(window: Vector2) -> void:
 	if not _is_flat():
-		var zoom: float = Settings.visualizer_zoom if main.resonance_field != null and main.resonance_field.active and not player.is_visualizer_overlay_active() else 1.0
+		var zoom: float = Settings.visualizer_zoom if main._resonance_field != null and main._resonance_field.active and not player.is_visualizer_overlay_active() else 1.0
 		camera.fov = rad_to_deg(2.0 * atan(tan(deg_to_rad(sphere_fov) * 0.5) / zoom))
 		return
 	var quad := screen.mesh as QuadMesh
@@ -379,7 +400,8 @@ func _fit_camera(window: Vector2) -> void:
 func _update_cursor(delta: float) -> void:
 	idle += delta
 	var over_title: bool = title_bar != null and title_bar.is_pointer_over_bar()
-	var radial_open: bool = main.radial_menu != null and main.radial_menu.active
+	var rm: Node3D = main.get("_radial_menu")
+	var radial_open: bool = rm != null and rm.active
 	var hide: bool = not over_title and not panel.visible and not radial_open and not player.is_image() and not player.is_music_mode() and not player.paused and player.is_playing() and idle > CURSOR_IDLE_SECONDS
 	var mode := Input.MOUSE_MODE_HIDDEN if hide else Input.MOUSE_MODE_VISIBLE
 	if Input.mouse_mode != mode:
@@ -402,8 +424,20 @@ func handle_key(event: InputEventKey) -> bool:
 	return false
 
 
+func is_mini_active() -> bool:
+	return _mini_player != null and (_mini_player.active or _mini_player.busy)
+
+
+func _get_mini_player() -> Control:
+	if _mini_player == null:
+		_mini_player = load("res://scripts/mini_player.gd").new()
+		_mini_player.desktop = self
+		add_child(_mini_player)
+	return _mini_player
+
+
 func handle_input(event: InputEvent) -> bool:
-	if mini_player.active or mini_player.busy:
+	if is_mini_active():
 		return event is InputEventMouse
 	var mouse := event as InputEventMouse
 	if mouse == null:
@@ -415,22 +449,19 @@ func handle_input(event: InputEvent) -> bool:
 		if side.pressed:
 			_side_button(side.button_index == MOUSE_BUTTON_XBUTTON1)
 		return true
-	if main.radial_menu != null and main.radial_menu.active and radial_rect != null:
+	var rm: Node3D = main.get("_radial_menu")
+	if rm != null and rm.active and radial_rect != null:
 		var center := radial_rect.position + radial_rect.size * 0.5
 		var radius := maxf(radial_rect.size.x * 0.405, 1.0)
 		var delta_v := (mouse.position - center) / radius
-		main.radial_menu.aim_from_2d(Vector2(delta_v.x, -delta_v.y))
+		rm.aim_from_2d(Vector2(delta_v.x, -delta_v.y))
 		var mb := mouse as InputEventMouseButton
 		if mb != null and mb.pressed:
-			if mb.button_index == MOUSE_BUTTON_LEFT:
-				main.radial_menu.trigger_selected()
+			if mb.button_index == MOUSE_BUTTON_LEFT: rm.trigger_selected()
 			elif mb.button_index == MOUSE_BUTTON_RIGHT:
-				if main.radial_menu.can_go_back():
-					main.radial_menu.go_back()
-				else:
-					main.radial_menu.cancel_wheel()
-			elif mb.button_index == MOUSE_BUTTON_MIDDLE:
-				main.radial_menu.grip_selected()
+				if rm.can_go_back(): rm.go_back()
+				else: rm.cancel_wheel()
+			elif mb.button_index == MOUSE_BUTTON_MIDDLE: rm.grip_selected()
 		return true
 	if panel.is_open() or menu_pressed:
 		return _menu_input(mouse)
@@ -458,7 +489,6 @@ func _menu_input(mouse: InputEventMouse) -> bool:
 	var rect := menu_rect.get_rect()
 	if rect.size.x < 1.0 or rect.size.y < 1.0:
 		return true
-	menu_pointer_uv = (mouse.position - rect.position) / rect.size if inside else Vector2(-1.0, -1.0)
 	var canvas := Vector2(ui_viewport.size_2d_override if ui_viewport.size_2d_override != Vector2i.ZERO else ui_viewport.size)
 	var forwarded := mouse.duplicate() as InputEventMouse
 	forwarded.position = (mouse.position - rect.position) / rect.size * canvas
@@ -513,7 +543,7 @@ func _video_input(mouse: InputEventMouse) -> bool:
 	if motion.button_mask & (MOUSE_BUTTON_MASK_LEFT | MOUSE_BUTTON_MASK_RIGHT):
 		if motion.position.distance_to(press_position) > CLICK_SLOP:
 			dragged = true
-		if dragged and _is_flat() and (player.is_image() or Settings.flat_video_pan) and motion.button_mask & MOUSE_BUTTON_MASK_LEFT:
+		if dragged and _is_flat() and motion.button_mask & MOUSE_BUTTON_MASK_LEFT:
 			if Settings.flat_pan_limit(Settings.pan_tiled) <= 0.0001:
 				if not pan_hint_shown:
 					pan_hint_shown = true
@@ -527,8 +557,8 @@ func _video_input(mouse: InputEventMouse) -> bool:
 			var previous := camera.global_basis.orthonormalized()
 			camera.rotate_y(-motion.relative.x * speed)
 			camera.rotate_object_local(Vector3.RIGHT, -motion.relative.y * speed)
-			if main.resonance_field != null and main.resonance_field.active and not main.music_grab_moves_scene():
-				main.resonance_field.rotate_scene(camera.global_basis.orthonormalized() * previous.inverse())
+			if main._resonance_field != null and main._resonance_field.active and not main.music_grab_moves_scene():
+				main._resonance_field.rotate_scene(camera.global_basis.orthonormalized() * previous.inverse())
 		return true
 	_reveal_osd()
 	_update_seek_preview(mouse.position)
@@ -566,7 +596,7 @@ func _video_button(button: InputEventMouseButton) -> void:
 			if video_pressed and not dragged and not skip_release:
 				main.toggle_pause()
 				click_toggled = true
-			elif video_pressed and dragged and _is_flat() and (player.is_image() or Settings.flat_video_pan):
+			elif video_pressed and dragged and _is_flat():
 				Settings.commit_photo_pan()
 			video_pressed = false
 			skip_release = false
@@ -584,7 +614,7 @@ func _video_button(button: InputEventMouseButton) -> void:
 				return
 			var direction := 1 if button.button_index == MOUSE_BUTTON_WHEEL_UP else -1
 			if button.ctrl_pressed:
-				if main.resonance_field != null and main.resonance_field.active and not player.is_visualizer_overlay_active():
+				if main._resonance_field != null and main._resonance_field.active and not player.is_visualizer_overlay_active():
 					main.adjust_visualizer_zoom(direction * 0.08)
 				elif _is_flat():
 					var old_zoom := Settings.picture_zoom
@@ -592,7 +622,7 @@ func _video_button(button: InputEventMouseButton) -> void:
 					if absf(next_zoom - 1.0) < 0.03 and ((direction < 0 and old_zoom > 1.0) or (direction > 0 and old_zoom < 1.0)):
 						next_zoom = 1.0
 					var delta_pan := Vector2.ZERO
-					if next_zoom > 1.0 and (player.is_image() or Settings.flat_video_pan):
+					if next_zoom > 1.0:
 						var rect := _flat_video_rect(get_viewport().get_visible_rect().size)
 						var cursor_uv := ((button.position - rect.position) / Vector2(maxf(rect.size.x, 1.0), maxf(rect.size.y, 1.0))) - Vector2(0.5, 0.5)
 						cursor_uv = cursor_uv.clamp(Vector2(-0.5, -0.5), Vector2(0.5, 0.5))
@@ -609,7 +639,7 @@ func _video_button(button: InputEventMouseButton) -> void:
 
 
 func _reveal_osd() -> void:
-	if osd_cooldown > 0.0 or player.current_path.is_empty() or panel.visible or player.is_music_mode():
+	if osd_cooldown > 0.0 or player.current_path.is_empty() or panel.visible or player.is_music_mode() or osd.loading_active:
 		return
 	osd_cooldown = OSD_REFRESH_SECONDS
 	if osd.visible and osd.target_opacity > 0.0:
@@ -624,17 +654,25 @@ func _over_osd(position: Vector2) -> bool:
 
 func _osd_local(position: Vector2) -> Vector2:
 	var rect := osd_rect.get_rect()
-	return (position - rect.position) / rect.size * Vector2(osd.viewport.size_2d_override)
+	return (position - rect.position) / Vector2(maxf(rect.size.x, 1.0), maxf(rect.size.y, 1.0)) * Vector2(osd.viewport.size_2d_override)
 
 
 func _near_seek_bar(position: Vector2) -> bool:
-	return player.playback != null and osd.progress.visible and _osd_local(position).y >= osd.progress.get_global_rect().position.y - SEEK_BAR_REACH
+	return player.playback != null and osd.is_timeline_visible() and _osd_local(position).y >= osd.progress.get_global_rect().position.y - SEEK_BAR_REACH
 
 
 func _seek_at(position: Vector2, force := false) -> void:
 	var bar: Rect2 = osd.progress.get_global_rect()
+	if bar.size.x <= 0.0:
+		return
+	var length := player.get_stream_length()
+	var local_x := _osd_local(position).x - bar.position.x
+	var target := clampf(local_x / bar.size.x, 0.0, 1.0) * length
+	if length > 0.0:
+		preview_snapped = PerfHelpers.snap_seek_mark(player.bookmarks(), player.chapters, local_x, bar.size.x, length, preview_snapped)
+		if preview_snapped >= 0.0:
+			target = preview_snapped
 	var now := Time.get_ticks_msec() / 1000.0
-	var target := clampf((_osd_local(position).x - bar.position.x) / bar.size.x, 0.0, 1.0) * player.get_stream_length()
 	if (force or now - last_seek >= SEEK_INTERVAL_SECONDS) and not is_equal_approx(target, last_seek_target):
 		last_seek = now
 		last_seek_target = target
@@ -658,30 +696,14 @@ func _update_seek_preview(position: Vector2) -> void:
 	var local_x := _osd_local(position).x - bar.position.x
 	var fraction := clampf(local_x / maxf(bar.size.x, 1.0), 0.0, 1.0)
 	preview_time = fraction * length
-	var snapped := -1.0
-	var best_px := 12.0
-	for mark: float in player.bookmarks():
-		var px := absf(local_x - clampf(mark / length, 0.0, 1.0) * bar.size.x)
-		if px < best_px:
-			best_px = px
-			snapped = mark
-	if snapped < 0.0:
-		for ch: Dictionary in player.chapters:
-			var st := float(ch["start"])
-			if st <= 0.5:
-				continue
-			var px := absf(local_x - clampf(st / length, 0.0, 1.0) * bar.size.x)
-			if px < best_px:
-				best_px = px
-				snapped = st
-	if snapped >= 0.0:
-		preview_time = snapped
+	preview_snapped = PerfHelpers.snap_seek_mark(player.bookmarks(), player.chapters, local_x, bar.size.x, length, preview_snapped)
+	if preview_snapped >= 0.0:
+		preview_time = preview_snapped
 	var total := int(preview_time)
 	var time_text := "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]
 	var mark_name := player.active_mark_name(preview_time)
 	preview_label.text = "%s  ·  %s" % [time_text, mark_name.left(28)] if not mark_name.is_empty() else time_text
 	if Settings.seek_previews and previews.path == player.current_path and not previews.path.is_empty():
-		preview_image.visible = true
 		_show_preview_frame()
 	else:
 		preview_image.visible = false
@@ -691,9 +713,13 @@ func _update_seek_preview(position: Vector2) -> void:
 
 
 func _show_preview_frame() -> void:
-	var frame := previews.frame(preview_time, self)
+	if preview_generation != previews.generation:
+		preview_generation = previews.generation
+		preview_image.texture = null
+	var frame: Texture2D = previews.frame(preview_time, self) if previews.path == player.current_path and not previews.path.is_empty() else null
 	if frame != null:
 		preview_image.texture = frame
+	preview_image.visible = Settings.seek_previews and preview_image.texture != null and previews.path == player.current_path
 
 
 func _position_seek_preview() -> void:
@@ -708,5 +734,7 @@ func _hide_seek_preview() -> void:
 	if preview_panel.visible:
 		preview_panel.visible = false
 		preview_image.texture = null
-		previews.stop(self)
+		if _previews != null:
+			_previews.stop(self)
 	preview_time = -1.0
+	preview_snapped = -1.0

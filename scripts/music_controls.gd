@@ -2,6 +2,7 @@ extends Control
 
 signal collapsed_changed
 
+const Style := preload("res://scripts/music_controls_style.gd")
 const WIDTH := 640.0
 const PREVIEW_SIZE := 128.0
 const IDLE_OPACITY := 0.3
@@ -11,9 +12,6 @@ var player: VPXPlayer
 var ui: Control
 var fade_group: CanvasGroup
 var panel: PanelContainer
-var album_glow: TextureRect
-var album_glow_tex: GradientTexture2D
-var album_glow_color := Color(0, 0, 0, 0)
 var rows: VBoxContainer
 var header: HBoxContainer
 var metadata: VBoxContainer
@@ -39,6 +37,9 @@ var immersive_button: Button
 var close_image_button: Button
 var previous_style_button: Button
 var next_style_button: Button
+var style_sep_left: ColorRect
+var style_sep_right: ColorRect
+var picker_divider: ColorRect
 var prev_track_button: Button
 var next_track_button: Button
 var scene_picker: Dropdown
@@ -54,6 +55,7 @@ var grabbed := false
 var adjusting_volume := false
 var favorite_state := -1
 var rating_state := -1
+var _styled_accent := Color(0, 0, 0, 0)
 
 
 func _init() -> void:
@@ -67,24 +69,6 @@ func _init() -> void:
 	theme_changed.connect(func() -> void: panel.theme = theme)
 	panel.minimum_size_changed.connect(update_minimum_size)
 	resized.connect(func() -> void: panel.size = size)
-	var glow_grad := Gradient.new()
-	glow_grad.colors = PackedColorArray([Color(1.0, 1.0, 1.0, 0.24), Color(1.0, 1.0, 1.0, 0.0)])
-	album_glow_tex = GradientTexture2D.new()
-	album_glow_tex.gradient = glow_grad
-	album_glow_tex.fill = GradientTexture2D.FILL_RADIAL
-	album_glow_tex.fill_from = Vector2(0.18, 0.12)
-	album_glow_tex.fill_to = Vector2(0.95, 0.85)
-	album_glow_tex.width = 64
-	album_glow_tex.height = 64
-	album_glow = TextureRect.new()
-	album_glow.texture = album_glow_tex
-	album_glow.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	album_glow.stretch_mode = TextureRect.STRETCH_SCALE
-	album_glow.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	album_glow.set_anchors_preset(Control.PRESET_FULL_RECT)
-	album_glow.modulate = Color(VpxTheme.ACCENT, 0.45)
-	_apply_rounded_mask(album_glow, VpxTheme.radius_sm())
-	panel.add_child(album_glow)
 	rows = VBoxContainer.new()
 	panel.add_child(rows)
 	header = HBoxContainer.new()
@@ -106,6 +90,7 @@ func _init() -> void:
 	details_label = Label.new()
 	details_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	details_label.add_theme_color_override("font_color", VpxTheme.MUTED)
+	details_label.visible = false
 	rows.add_child(details_label)
 	immersive_button = _icon_button(header, "format", Callable())
 	immersive_button.toggle_mode = true
@@ -115,9 +100,13 @@ func _init() -> void:
 	rate_button = _rate_button(header)
 	volume_button = _icon_button(header, "volume", func() -> void: volume_row.visible = not volume_row.visible)
 	volume_button.toggle_mode = true
-	volume_row = HBoxContainer.new()
+	volume_row = Style.InsetRow.new()
 	volume_row.visible = false
 	rows.add_child(volume_row)
+	var vol_pad_l := Control.new()
+	vol_pad_l.custom_minimum_size = Vector2(2, 0)
+	vol_pad_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	volume_row.add_child(vol_pad_l)
 	mute_button = _icon_button(volume_row, "volume", _toggle_mute)
 	mute_button.toggle_mode = true
 	volume_slider = HSlider.new()
@@ -140,6 +129,10 @@ func _init() -> void:
 	volume_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	volume_label.add_theme_color_override("font_color", VpxTheme.MUTED)
 	volume_row.add_child(volume_label)
+	var vol_pad_r := Control.new()
+	vol_pad_r.custom_minimum_size = Vector2(6, 0)
+	vol_pad_r.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	volume_row.add_child(vol_pad_r)
 	for control: Control in [volume_button, mute_button, volume_slider, volume_label]:
 		control.mouse_filter = Control.MOUSE_FILTER_STOP
 		control.gui_input.connect(_on_volume_nudge_input)
@@ -169,6 +162,8 @@ func _init() -> void:
 	previous_style_button = _icon_button(controls, "chevron_left", func() -> void: _cycle_style(-1))
 	Tooltips.set_text(previous_style_button, "Previous immersive visualizer style")
 	previous_style_button.visible = false
+	style_sep_left = Style.make_v_divider()
+	controls.add_child(style_sep_left)
 	prev_track_button = _icon_button(controls, "prev", func() -> void: track(-1))
 	Tooltips.set_text(prev_track_button, "Previous music track")
 	back_button = _icon_button(controls, "back", func() -> void: player.seek_relative(-10.0))
@@ -179,6 +174,8 @@ func _init() -> void:
 	Tooltips.set_text(forward_button, "Music forward 10 seconds")
 	next_track_button = _icon_button(controls, "next", func() -> void: track(1))
 	Tooltips.set_text(next_track_button, "Next music track")
+	style_sep_right = Style.make_v_divider()
+	controls.add_child(style_sep_right)
 	next_style_button = _icon_button(controls, "chevron_right", func() -> void: _cycle_style(1))
 	Tooltips.set_text(next_style_button, "Next immersive visualizer style")
 	next_style_button.visible = false
@@ -186,6 +183,8 @@ func _init() -> void:
 	quick_mix.activate_overlay = true
 	quick_mix.visible = false
 	rows.add_child(quick_mix)
+	picker_divider = Style.make_h_divider()
+	rows.add_child(picker_divider)
 	scene_picker = preload("res://scripts/visualizer_picker.gd").new()
 	scene_picker.scene_selected.connect(func() -> void: player.enter_immersive_music())
 	scene_picker.external_button = immersive_button
@@ -207,34 +206,31 @@ func _preview_size() -> float:
 
 
 func _cover_size() -> int:
-	return 76 if VpxTheme.is_vr() else 58
-
-
-func _cover_icon_size() -> int:
-	return 36 if VpxTheme.is_vr() else 28
-
-
-func _play_size() -> int:
 	return 72 if VpxTheme.is_vr() else 52
 
 
-func _play_icon_size() -> int:
+func _cover_icon_size() -> int:
 	return 34 if VpxTheme.is_vr() else 24
 
 
+func _play_size() -> int:
+	return 66 if VpxTheme.is_vr() else 46
+
+
+func _play_icon_size() -> int:
+	return 32 if VpxTheme.is_vr() else 22
+
+
 func _spectrum_height() -> int:
-	return 72 if VpxTheme.is_vr() else 56
+	return 70 if VpxTheme.is_vr() else 52
 
 
 func _outer_radius() -> int:
-	return VpxTheme.concentric(VpxTheme.radius_sm(), VpxTheme.island_padding())
+	return VpxTheme.concentric(VpxTheme.radius_sm(), 14 if VpxTheme.is_vr() else 12)
 
 
 func _panel_style(is_collapsed: bool) -> StyleBoxFlat:
-	var pad := 0 if is_collapsed else VpxTheme.island_padding()
-	var glow_accent := album_glow_color if album_glow_color.a > 0.5 else VpxTheme.ACCENT
-	var border := VpxTheme.RIM_BORDER.lerp(Color(glow_accent.r, glow_accent.g, glow_accent.b, 0.34), 0.32)
-	return VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), border, 1, _outer_radius(), pad, pad)
+	return Style.panel_style(is_collapsed, _outer_radius())
 
 
 func _apply_label_font(label: Label, font_size: int) -> void:
@@ -243,63 +239,58 @@ func _apply_label_font(label: Label, font_size: int) -> void:
 
 
 func refresh_profile() -> void:
+	_styled_accent = VpxTheme.ACCENT
 	var inner_r := VpxTheme.radius_sm()
 	var outer_r := _outer_radius()
 	var hit := VpxTheme.min_hit()
 	var icon_sz := VpxTheme.icon_size()
-	var slider_h := 36 if VpxTheme.is_vr() else 28
+	var vr := VpxTheme.is_vr()
 	panel.add_theme_stylebox_override("panel", _panel_style(collapsed))
-	rows.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	header.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	metadata.add_theme_constant_override("separation", maxi(2, VpxTheme.gap_tight() / 2))
-	volume_row.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	controls.add_theme_constant_override("separation", VpxTheme.gap_tight())
-	_apply_label_font(title_label, VpxTheme.font_body())
-	_apply_label_font(details_label, VpxTheme.font_small())
-	_apply_label_font(time_label, VpxTheme.font_small())
-	_apply_label_font(volume_label, VpxTheme.font_small())
+	rows.add_theme_constant_override("separation", 12 if vr else 10)
+	header.add_theme_constant_override("separation", 10 if vr else 8)
+	metadata.add_theme_constant_override("separation", 2)
+	volume_row.add_theme_constant_override("separation", 10 if vr else 8)
+	if volume_row is Style.InsetRow:
+		volume_row.corner_radius = inner_r
+		volume_row.queue_redraw()
+	controls.add_theme_constant_override("separation", 10 if vr else 8)
+	_apply_label_font(title_label, 24 if vr else 18)
+	_apply_label_font(details_label, VpxTheme.font_caption())
+	_apply_label_font(time_label, VpxTheme.font_caption())
+	_apply_label_font(volume_label, VpxTheme.font_caption())
 	VpxTheme.apply_tabular_numerals(time_label)
 	VpxTheme.apply_tabular_numerals(volume_label)
-	volume_label.custom_minimum_size.x = 64 if VpxTheme.is_vr() else 52
-	volume_slider.custom_minimum_size.y = slider_h
-	progress.custom_minimum_size.y = slider_h
-	spectrum_frame.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_0, VpxTheme.RIM_BORDER, 1, inner_r, 0, 0))
+	volume_label.custom_minimum_size.x = 60 if vr else 44
+	Style.style_slider(volume_slider)
+	Style.style_slider(progress)
+	spectrum_frame.add_theme_stylebox_override("panel", Style.spectrum_frame_style(inner_r))
 	spectrum_view.custom_minimum_size.y = _spectrum_height()
 	(spectrum_view.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
-	(album_glow.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
-	cover_button.custom_minimum_size = Vector2.ONE * _cover_size()
-	cover_button.add_theme_constant_override("icon_max_width", _cover_icon_size())
-	cover_button.add_theme_stylebox_override("normal", VpxTheme.outlined(VpxTheme.SURFACE_2, VpxTheme.RIM_BORDER, 1, inner_r, 0, 0))
-	cover_button.add_theme_stylebox_override("hover", VpxTheme.outlined(VpxTheme.SURFACE_3, VpxTheme.ACCENT_HOVER, 2, inner_r, 0, 0))
-	cover_button.add_theme_stylebox_override("pressed", VpxTheme.outlined(VpxTheme.ACCENT_SOFT, VpxTheme.ACCENT, 2, inner_r, 0, 0))
-	cover_button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(VpxTheme.ACCENT_SOFT, VpxTheme.ACCENT_HOVER, 2, inner_r, 0, 0))
-	cover_button.add_theme_stylebox_override("disabled", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, inner_r, 0, 0))
+	Style.style_cover_button(cover_button, _cover_size(), _cover_icon_size(), inner_r)
 	(cover_image.material as ShaderMaterial).set_shader_parameter("corner_radius", float(inner_r))
-	preview_button.custom_minimum_size = Vector2.ONE * _preview_size()
-	preview_button.add_theme_constant_override("icon_max_width", _cover_icon_size())
-	preview_button.add_theme_stylebox_override("normal", VpxTheme.flat(VpxTheme.TRANSPARENT, outer_r, 0, 0))
-	preview_button.add_theme_stylebox_override("hover", VpxTheme.outlined(Color(1.0, 1.0, 1.0, 0.06), VpxTheme.ACCENT_HOVER, 2, outer_r, 0, 0))
-	preview_button.add_theme_stylebox_override("pressed", VpxTheme.outlined(VpxTheme.ACCENT_SOFT, VpxTheme.ACCENT, 2, outer_r, 0, 0))
-	preview_button.add_theme_stylebox_override("hover_pressed", VpxTheme.outlined(VpxTheme.ACCENT_SOFT, VpxTheme.ACCENT_HOVER, 2, outer_r, 0, 0))
-	preview_button.add_theme_stylebox_override("disabled", VpxTheme.flat(VpxTheme.TRANSPARENT, outer_r, 0, 0))
+	Style.style_preview_button(preview_button, _preview_size(), _cover_icon_size(), outer_r)
 	(preview_image.material as ShaderMaterial).set_shader_parameter("corner_radius", float(outer_r))
-	var hit_vec := Vector2(hit, hit)
-	for button: Button in [immersive_button, close_image_button, favorite_button, volume_button, mute_button, previous_style_button, prev_track_button, back_button, forward_button, next_track_button, next_style_button]:
-		button.custom_minimum_size = hit_vec
-		button.add_theme_constant_override("icon_max_width", icon_sz)
+	for button: Button in [immersive_button, close_image_button, volume_button, mute_button]:
+		Style.style_action_button(button, hit, icon_sz, inner_r)
+	Style.style_favorite_button(favorite_button, hit, icon_sz, inner_r)
+	for button: Button in [prev_track_button, back_button, forward_button, next_track_button]:
+		Style.style_transport_button(button, hit, icon_sz, inner_r, false)
+	for button: Button in [previous_style_button, next_style_button]:
+		Style.style_transport_button(button, hit, icon_sz, inner_r, true)
+	var sep_h := 28 if vr else 20
+	style_sep_left.custom_minimum_size = Vector2(1, sep_h)
+	style_sep_right.custom_minimum_size = Vector2(1, sep_h)
 	immersive_button.icon = VpxTheme.icon("format", icon_sz)
 	close_image_button.icon = VpxTheme.icon("close", icon_sz)
 	prev_track_button.icon = VpxTheme.icon("prev", icon_sz)
 	back_button.icon = VpxTheme.icon("back", icon_sz)
 	forward_button.icon = VpxTheme.icon("forward", icon_sz)
 	next_track_button.icon = VpxTheme.icon("next", icon_sz)
-	play_button.custom_minimum_size = Vector2.ONE * _play_size()
-	play_button.add_theme_constant_override("icon_max_width", _play_icon_size())
+	Style.style_play_button(play_button, _play_size(), _play_icon_size())
 	favorite_state = -1
 	rating_state = -1
 	if rate_button != null:
-		rate_button.custom_minimum_size = Vector2(hit + 6, hit)
-		rate_button.add_theme_font_size_override("font_size", VpxTheme.font_small() if VpxTheme.is_vr() else VpxTheme.font_caption())
+		Style.style_rate_button(rate_button, 0, hit)
 	if quick_mix != null and quick_mix.has_method("refresh_profile"):
 		quick_mix.call("refresh_profile")
 	if scene_picker != null and scene_picker.has_method("refresh_profile"):
@@ -312,11 +303,11 @@ func _process(delta: float) -> void:
 		adjusting_volume = false
 		return
 	var hovered := get_viewport().gui_get_hovered_control()
-	var active: bool = grabbed or seeking or adjusting_volume or scene_picker.menu.visible or (hovered != null and (hovered == self or is_ancestor_of(hovered)))
-	var target := 1.0 if active else IDLE_OPACITY
-	fade_group.self_modulate.a = lerpf(fade_group.self_modulate.a, target, 1.0 - exp(-delta * OPACITY_RATE))
-	if absf(fade_group.self_modulate.a - target) < 0.004:
-		fade_group.self_modulate.a = target
+	var target := 1.0 if (grabbed or seeking or adjusting_volume or scene_picker.menu.visible or (hovered != null and (hovered == self or is_ancestor_of(hovered)))) else IDLE_OPACITY
+	var cur := fade_group.self_modulate.a
+	if cur != target:
+		var next := lerpf(cur, target, 1.0 - exp(-delta * OPACITY_RATE))
+		fade_group.self_modulate.a = target if absf(next - target) < 0.004 else next
 
 
 func _get_minimum_size() -> Vector2:
@@ -331,15 +322,49 @@ func wanted_size() -> Vector2:
 	return Vector2(width, get_combined_minimum_size().y)
 
 
+var _refresh_sig: Array = []
+var _last_time_sec := -1
+var _last_len_sec := -1
+var _layout_ver := 0
+
+
 func refresh() -> void:
-	title_label.text = ui.music_label() if ui != null and ui.has_method("music_label") else music_path().get_file().get_basename()
-	var radio_active := player.radio.path == music_path()
+	var path := music_path()
+	var r: Node = player._radio
+	var radio_active: bool = r != null and r.path == path
+	var rmeta: Dictionary = r.metadata if radio_active else {}
+	var pos_val := progress.value if seeking else player.stream_position
+	var len_val := player.get_stream_length()
+	var playing := not player.paused and player.is_playing()
+	var audio_playing := player._audio_only_playing()
+	var immersive := player.is_immersive_visualizer_active()
+	var tex: Texture2D = r.artwork if radio_active and r.artwork != null else MediaInfo.thumbnail(path)
+	var live := player.is_live()
+	var sig := [path, radio_active, rmeta.get("title", ""), rmeta.get("artist", ""), rmeta.get("album", ""), rmeta.get("station", ""), Settings.muted, Settings.volume, volume_row.visible, Settings.music_visualizer, Settings.visualizer_shuffle, Settings.visualizer_starred_only, Settings.visualizer_preset, Settings.immersive_music_visualizer, Settings.visualizer_overlay, player.is_image(), audio_playing, immersive, player.can_seek(), live, playing, collapsed, tex, Library.is_favorite(path), Library.rating(path), VpxTheme.ACCENT, VpxTheme.profile, VpxTheme.text_size, scene_picker.menu.visible]
+	if sig == _refresh_sig:
+		if not seeking and not is_equal_approx(progress.value, pos_val):
+			refreshing = true
+			progress.value = pos_val
+			refreshing = false
+		if int(pos_val) != _last_time_sec or int(len_val) != _last_len_sec:
+			_last_time_sec = int(pos_val)
+			_last_len_sec = int(len_val)
+			progress.max_value = maxf(len_val, 1.0)
+			time_label.text = "%s / %s" % [_format_time(pos_val), "LIVE" if live else _format_time(len_val)]
+		return
+	_refresh_sig = sig
+	_last_time_sec = int(pos_val)
+	_last_len_sec = int(len_val)
+	_layout_ver += 1
+	if not _styled_accent.is_equal_approx(VpxTheme.ACCENT):
+		refresh_profile()
+	title_label.text = ui.music_label() if ui != null and ui.has_method("music_label") else path.get_file().get_basename()
 	var details := PackedStringArray()
 	if radio_active:
-		if not str(player.radio.metadata.get("title", "")).is_empty():
-			title_label.text = str(player.radio.metadata["title"])
+		if not str(rmeta.get("title", "")).is_empty():
+			title_label.text = str(rmeta["title"])
 		for key in ["artist", "album", "station"]:
-			var value := str(player.radio.metadata.get(key, ""))
+			var value := str(rmeta.get(key, ""))
 			if not value.is_empty():
 				details.append(value)
 	Tooltips.set_text(title_label, title_label.text)
@@ -355,10 +380,12 @@ func refresh() -> void:
 		scene_picker.close()
 	immersive_button.visible = player._audio_only_playing()
 	close_image_button.visible = player.is_image() and player._audio_only_playing()
-	var immersive := player.is_immersive_visualizer_active()
 	scene_picker._pull()
+	picker_divider.visible = scene_picker.visible and scene_picker.menu.visible
 	previous_style_button.visible = immersive
 	next_style_button.visible = immersive
+	style_sep_left.visible = immersive
+	style_sep_right.visible = immersive
 	var random_mode := Settings.visualizer_shuffle
 	var icon_sz := VpxTheme.icon_size()
 	previous_style_button.icon = VpxTheme.icon("dice" if random_mode else "chevron_left", icon_sz)
@@ -376,7 +403,6 @@ func refresh() -> void:
 		progress.value = player.stream_position
 	refreshing = false
 	time_label.text = "%s / %s" % [_format_time(progress.value if seeking else player.stream_position), "LIVE" if player.is_live() else _format_time(length)]
-	var playing := not player.paused and player.is_playing()
 	play_button.icon = VpxTheme.icon("pause" if playing else "play", _play_icon_size())
 	Tooltips.set_text(play_button, "Pause music" if playing else "Play music")
 	_refresh_favorite()
@@ -395,8 +421,6 @@ func set_collapsed(value: bool) -> void:
 	if collapsed:
 		scene_picker.close()
 	rows.visible = not collapsed
-	if album_glow != null:
-		album_glow.visible = not collapsed
 	preview_button.visible = collapsed
 	panel.add_theme_stylebox_override("panel", _panel_style(collapsed))
 	custom_minimum_size = Vector2.ONE * _preview_size() if collapsed else Vector2(_panel_width(), 0.0)
@@ -417,15 +441,16 @@ func _refresh_artwork() -> void:
 	var path := music_path()
 	if preview_path != path:
 		preview_path = path
-		if not path.is_empty() and player.radio.path != path and not player.is_live() and not VPXPlayer._network_path(path):
+		var r: Node = player._radio
+		if not path.is_empty() and (r == null or r.path != path) and not player.is_live() and not VPXPlayer._network_path(path):
 			MediaInfo.request(path)
-	var texture := player.radio.artwork if player.radio.path == path else null
+	var r2: Node = player._radio
+	var texture: Texture2D = r2.artwork if r2 != null and r2.path == path else null
 	if texture == null:
 		texture = MediaInfo.thumbnail(path)
 	var fallback_icon := VpxTheme.icon("audio", _cover_icon_size())
 	cover_image.texture = texture
 	cover_button.icon = fallback_icon if texture == null else null
-	_update_album_glow(texture)
 	if not collapsed:
 		return
 	var using_spectrum := texture == null and Settings.music_visualizer
@@ -435,21 +460,6 @@ func _refresh_artwork() -> void:
 	preview_image.texture = texture
 	preview_button.icon = fallback_icon if texture == null else null
 	Tooltips.set_text(preview_button, "Expand music player · " + Tooltips.get_text(title_label))
-
-
-var _glow_source_tex: Texture2D
-
-
-func _update_album_glow(texture: Texture2D) -> void:
-	if texture == _glow_source_tex:
-		return
-	_glow_source_tex = texture
-	var extracted := VpxTheme.extract_accent(texture.get_image()) if texture != null else Color(0, 0, 0, 0)
-	album_glow_color = extracted
-	var tint := extracted if extracted.a > 0.5 else VpxTheme.ACCENT
-	if album_glow != null:
-		album_glow.modulate = Color(tint.r, tint.g, tint.b, 0.65 if extracted.a > 0.5 else 0.35)
-	panel.add_theme_stylebox_override("panel", _panel_style(collapsed))
 
 
 func _refresh_volume() -> void:
@@ -528,15 +538,10 @@ func _refresh_rating() -> void:
 	if rating_state == r:
 		return
 	rating_state = r
+	Style.style_rate_button(rate_button, r, VpxTheme.min_hit())
 	if r > 0:
-		rate_button.text = "★%d" % r
-		rate_button.add_theme_color_override("font_color", VpxTheme.FAVORITE)
-		rate_button.add_theme_color_override("font_hover_color", VpxTheme.TEXT)
 		Tooltips.set_text(rate_button, "Rated %s (%d / 5) · Click to step, right-click to clear" % [Library.rating_stars(r), r])
 	else:
-		rate_button.text = "☆"
-		rate_button.add_theme_color_override("font_color", VpxTheme.MUTED)
-		rate_button.add_theme_color_override("font_hover_color", VpxTheme.FAVORITE)
 		Tooltips.set_text(rate_button, "Rate music (click to step 1–5, right-click to clear)")
 
 

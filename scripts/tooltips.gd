@@ -31,10 +31,17 @@ func _node_added(node: Node) -> void:
 		_attach.call_deferred(node)
 
 
-func _attach(viewport: Viewport) -> void:
-	if not is_instance_valid(viewport) or not viewport.is_inside_tree() or viewport.has_meta("vpx_tooltips") or viewport.has_meta("vpx_text_size_exempt"):
+func _attach(viewport: Variant) -> void:
+	if not is_instance_valid(viewport) or not (viewport is Viewport):
 		return
-	viewport.set_meta("vpx_tooltips", true)
+	var vp: Viewport = viewport
+	if not vp.is_inside_tree() or vp.has_meta("vpx_tooltips") or vp.has_meta("vpx_text_size_exempt"):
+		return
+	if vp is SubViewport and vp.gui_disable_input:
+		return
+	if vp is Popup:
+		return
+	vp.set_meta("vpx_tooltips", true)
 	var overlay := Overlay.new()
 	overlay.name = "TooltipOverlay"
-	viewport.add_child(overlay)
+	vp.add_child(overlay)

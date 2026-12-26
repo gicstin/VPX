@@ -28,6 +28,12 @@ const Rows := preload("res://scripts/rows.gd")
 const Languages := preload("res://scripts/languages.gd")
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const MediaTracks := preload("res://scripts/media_tracks.gd")
+static var _helpers_script: GDScript
+
+static func _helpers() -> GDScript:
+	if _helpers_script == null:
+		_helpers_script = load("res://scripts/quick_panel_helpers.gd")
+	return _helpers_script
 
 var player: VPXPlayer
 var tab_group := ButtonGroup.new()
@@ -44,9 +50,19 @@ var subtitle_list: VBoxContainer
 var subtitle_import_status: Label
 var subtitle_query := ""
 var subtitle_settings: Control
-var preset_buttons: Array[Button] = []
+var _has_built_page := false
+var _preset_buttons: Array[Button] = []
+var preset_buttons: Array[Button]:
+	get:
+		_ensure_page(2)
+		return _preset_buttons
+var _page_builders: Array[Callable] = []
+var _page_built := PackedByteArray()
 var flat_rows: Array[Control] = []
+var vr_flat_rows: Array[Control] = []
 var immersive_rows: Array[Control] = []
+var vr_immersive_rows: Array[Control] = []
+var vr_only_rows: Array[Control] = []
 var hdr_rows: Array[Control] = []
 var screen_hint: Label
 var current_tab := 0
@@ -115,21 +131,36 @@ func _ready() -> void:
 	VpxTheme.bleed_scroll(scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
 	VpxTheme.scroll_fade(scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_1, BACKGROUND_ALPHA))
 	_setup_scroll_bar()
-	for builder in [_build_screen, _build_picture, _build_format, _build_audio, _build_subtitles, _build_marks]:
+	spirit_level = SpiritLevel.new()
+	_page_builders = [_build_screen, _build_picture, _build_format, _build_audio, _build_subtitles, _build_marks]
+	_page_built.resize(_page_builders.size())
+	_page_built.fill(0)
+	for _i in _page_builders.size():
 		var page := VBoxContainer.new()
 		page.add_theme_constant_override("separation", VpxTheme.gap_group())
+		page.visible = _i == 0
 		stack.add_child(page)
-		builder.call(page)
 		pages.append(page)
+		tab_buttons[_i].set_pressed_no_signal(_i == 0)
 	player.tracks.changed.connect(_rebuild_tracks)
 	player.marks_changed.connect(_rebuild_marks)
 	Settings.changed.connect(_sync)
 	player.opened.connect(func(_path: String) -> void: _sync())
 	player.music_changed.connect(_sync)
-	_rebuild_tracks()
-	_rebuild_marks()
-	_sync()
-	show_tab(0)
+
+
+func _ensure_page(index: int) -> void:
+	if index < 0 or index >= _page_built.size() or _page_built[index] != 0:
+		return
+	_has_built_page = true
+	_helpers().ensure_page(self, index)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and visible and not _page_builders.is_empty():
+		_ensure_page(current_tab)
+	elif what == NOTIFICATION_PREDELETE and is_instance_valid(spirit_level) and spirit_level.get_parent() == null:
+		spirit_level.free()
 
 
 func _setup_scroll_bar() -> void:
@@ -177,11 +208,11 @@ func refresh_profile() -> void:
 	for button in header_buttons:
 		button.custom_minimum_size = Vector2(hit, hit)
 	var preset_icon_sz := 22 if VpxTheme.is_vr() else 18
-	for i in preset_buttons.size():
-		preset_buttons[i].custom_minimum_size.y = hit
+	for i in _preset_buttons.size():
+		_preset_buttons[i].custom_minimum_size.y = hit
 		if i < FORMAT_PRESET_ICONS.size():
-			preset_buttons[i].icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], preset_icon_sz)
-			preset_buttons[i].add_theme_constant_override("icon_max_width", preset_icon_sz)
+			_preset_buttons[i].icon = VpxTheme.icon(FORMAT_PRESET_ICONS[i], preset_icon_sz)
+			_preset_buttons[i].add_theme_constant_override("icon_max_width", preset_icon_sz)
 	for button in action_buttons:
 		if is_instance_valid(button):
 			button.custom_minimum_size.y = hit
@@ -191,6 +222,7 @@ func refresh_profile() -> void:
 		bookmark_name_field.custom_minimum_size.y = row_h
 	if bookmark_presets != null:
 		bookmark_presets.custom_minimum_size.y = row_h
+	_sync()
 
 
 func _build_header() -> Control:
@@ -252,6 +284,7 @@ func _header_button(text: String, icon_name: String) -> Button:
 
 func show_tab(index: int) -> void:
 	current_tab = index
+	_ensure_page(index)
 	scroll.scroll_vertical = 0
 	for i in pages.size():
 		pages[i].visible = i == index
@@ -269,7 +302,6 @@ func _build_screen(page: VBoxContainer) -> void:
 	var reset := _action("Reset picture position", "reset")
 	reset.pressed.connect(reset_position_requested.emit)
 	actions.add_child(reset)
-	spirit_level = SpiritLevel.new()
 	page.add_child(spirit_level)
 	var level := _action("Reset to Level", "angles")
 	level_button = level
@@ -302,11 +334,10 @@ func _build_screen(page: VBoxContainer) -> void:
 	screen_hint = Rows.hint(rows, "Size, curve, rotation and mirror apply to flat videos. Saved per video.")
 	var view := Rows.section(page, "View")
 	Rows.stepper(view, "Edge fade", &"edge_fade", 0.0, 0.4, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%"})
-	flat_rows.append(Rows.toggle(view, "Pan flat videos with grip / mouse", &"flat_video_pan"))
-	Rows.toggle(view, "Lock horizon", &"lock_horizon")
-	Rows.toggle(view, "Show spirit level while dragging", &"show_level")
-	immersive_rows.append(Rows.stepper(view, "Look-around boost", &"look_gain", 1.0, 2.5, 0.25, {"decimals": 2, "suffix": "×", "resettable": true}))
-	Rows.toggle(view, "Recenter when opening media", &"face_on_open")
+	vr_flat_rows.append(Rows.toggle(view, "Pan flat videos with grip", &"flat_video_pan"))
+	vr_only_rows.append(Rows.toggle(view, "Lock horizon", &"lock_horizon"))
+	vr_immersive_rows.append(Rows.stepper(view, "Look-around boost", &"look_gain", 1.0, 2.5, 0.25, {"decimals": 2, "suffix": "×", "resettable": true}))
+	vr_only_rows.append(Rows.toggle(view, "Recenter when opening media", &"face_on_open"))
 
 
 func _build_picture(page: VBoxContainer) -> void:
@@ -352,7 +383,7 @@ func _build_format(page: VBoxContainer) -> void:
 		button.pressed.connect(func() -> void:
 			Settings.select_format(Settings.FORMAT_PRESETS[i][1], Settings.FORMAT_PRESETS[i][2]))
 		grid.add_child(button)
-		preset_buttons.append(button)
+		_preset_buttons.append(button)
 	Rows.toggle(rows, "Swap eyes", &"swap_eyes")
 	Rows.toggle(rows, "Detect format from file name", &"auto_detect")
 	Rows.view_adjust(page)
@@ -418,7 +449,7 @@ func _build_subtitles(page: VBoxContainer) -> void:
 	Rows.stepper(style, "Position", &"subtitle_offset", -0.4, 0.5, 0.02, {"scale": 100.0, "suffix": "%"})
 	Rows.choice(style, "Colour", &"subtitle_color", PackedStringArray(["White", "Yellow", "Grey"]))
 	Rows.toggle(style, "Background box", &"subtitle_box")
-	immersive_rows.append(Rows.stepper(style, "Distance (180 / 360)", &"subtitle_distance", 1.0, 8.0, 0.25, {"decimals": 2, "suffix": " m"}))
+	vr_immersive_rows.append(Rows.stepper(style, "Distance (180 / 360)", &"subtitle_distance", 1.0, 8.0, 0.25, {"decimals": 2, "suffix": " m"}))
 
 
 func _build_marks(page: VBoxContainer) -> void:
@@ -696,7 +727,7 @@ func _rebuild_chapters() -> void:
 
 
 func _process(delta: float) -> void:
-	if not is_visible_in_tree():
+	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self):
 		return
 	var bar := scroll.get_v_scroll_bar()
 	if bar != null and bar.is_visible_in_tree():
@@ -712,18 +743,21 @@ func _process(delta: float) -> void:
 			next_width = target
 		_style_scroll_bar(next_width)
 	spirit_level.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
-	level_button.visible = spirit_level.visible
+	if level_button != null: level_button.visible = spirit_level.visible
 	if current_tab == 5:
 		_rebuild_chapters()
 	if current_tab == 3 and sleep_hint != null:
 		var left := player.sleep_remaining()
 		sleep_hint.visible = true
+		var hint_text: String
 		if Settings.sleep_timer == Settings.SleepTimer.END_OF_VIDEO:
-			sleep_hint.text = "Pauses at the end of this video"
+			hint_text = "Pauses at the end of this video"
 		elif left > 0.0:
-			sleep_hint.text = "Pauses in %s" % MediaInfo.duration_text(left)
+			hint_text = "Pauses in %s" % MediaInfo.duration_text(left)
 		else:
-			sleep_hint.text = "Off. Shortest time is 15 minutes, and it pauses the sound too. A black picture while the sound keeps playing is not this timer."
+			hint_text = "Off. Shortest time is 15 minutes, and it pauses the sound too. A black picture while the sound keeps playing is not this timer."
+		if sleep_hint.text != hint_text:
+			sleep_hint.text = hint_text
 
 
 func _reset_button(text: String, properties: Array) -> Button:
@@ -740,25 +774,9 @@ func _reset_button(text: String, properties: Array) -> Button:
 
 
 func _rebuild_tracks() -> void:
-	var tracks := player.tracks
-	var audio := []
-	for track in tracks.audio_tracks:
-		audio.append([tracks.audio_label(track["index"]), track["index"]])
-	if not audio.is_empty():
-		audio.append(["Off", -1])
-	_fill_list(audio_list, audio, tracks.audio_choice, func(value: int) -> void: tracks.select_audio(value), "No audio in this video")
-	var query := subtitle_query.strip_edges().to_lower()
-	var subtitles := [["Off", -1]]
-	for i in tracks.subtitle_tracks.size():
-		var label := tracks.subtitle_label(i)
-		if not query.is_empty() and not query in label.to_lower():
-			continue
-		subtitles.append([label, i])
-	_fill_list(subtitle_list, subtitles, tracks.subtitle_choice, func(value: int) -> void: tracks.select_subtitle(value), "")
-	if tracks.subtitle_tracks.is_empty():
-		Rows.hint(subtitle_list, "No subtitles loaded. Subtitles beside the video are also found automatically.")
-	elif subtitles.size() == 1 and not query.is_empty():
-		Rows.hint(subtitle_list, "No subtitle matches.")
+	if audio_list == null and subtitle_list == null:
+		return
+	_helpers().rebuild_tracks(self)
 
 
 func _choose_subtitle_file() -> void:
@@ -855,7 +873,7 @@ class SubtitleFilePicker extends Control:
 
 	func _build_picker() -> void:
 		var backdrop := ColorRect.new()
-		backdrop.color = VpxTheme.SCRIM
+		backdrop.color = VpxTheme.MODAL_SCRIM
 		backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		backdrop.mouse_filter = Control.MOUSE_FILTER_STOP
 		backdrop.gui_input.connect(func(event: InputEvent) -> void:
@@ -867,7 +885,15 @@ class SubtitleFilePicker extends Control:
 		center.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		add_child(center)
 		var frame := PanelContainer.new()
-		frame.custom_minimum_size = PICKER_SIZE
+		frame.mouse_filter = Control.MOUSE_FILTER_STOP
+		var target := PICKER_SIZE
+		var vp := get_viewport()
+		if vp != null:
+			var sub := vp as SubViewport
+			var vp_size := Vector2(sub.size_2d_override) if sub != null and sub.size_2d_override != Vector2i.ZERO else Vector2(vp.get_visible_rect().size)
+			if vp_size.x > 0.0 and vp_size.y > 0.0:
+				target = Vector2(minf(target.x, maxf(vp_size.x - 40.0, 480.0)), minf(target.y, maxf(vp_size.y - 40.0, 360.0)))
+		frame.custom_minimum_size = target
 		frame.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, VpxTheme.concentric(VpxTheme.radius_sm(), 16), 0, 0))
 		center.add_child(frame)
 		var margin := MarginContainer.new()
@@ -1289,17 +1315,8 @@ func _fill_list(list: VBoxContainer, entries: Array, selected: int, pick: Callab
 
 
 func _sync() -> void:
-	spirit_level.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
-	level_button.visible = spirit_level.visible
-	var flat := Settings.projection == Settings.ProjectionMode.FLAT
-	for row in flat_rows:
-		row.visible = flat
-	for row in immersive_rows:
-		row.visible = not flat
-	screen_hint.visible = not flat
-	var hdr := player.is_image() and player.current_path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
-	for row in hdr_rows:
-		row.visible = hdr
-	var matching := Settings.matching_preset()
-	for i in preset_buttons.size():
-		preset_buttons[i].set_pressed_no_signal(i == matching)
+	if not _has_built_page:
+		if spirit_level != null:
+			spirit_level.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
+		return
+	_helpers().sync_panel(self)

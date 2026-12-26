@@ -1,0 +1,1254 @@
+diff --git a/register_types.cpp b/register_types.cpp
+index 278f067..9fca6bd 100644
+--- a/register_types.cpp
++++ b/register_types.cpp
+@@ -51,9 +51,9 @@ extern "C" {
+ #include "vpx_file_ops.h"
+ #include "vpx_subtitles.h"
+ #include "vpx_music_analysis.h"
++#include "vpx_media_tools.h"
+ #include "vpx_vulkan.h"
+ void vpx_panorama_release_shared();
+-	vpx_vulkan_release_shared();
+ #endif
+ #include "video_stream_ffmpeg_loader.h"
+ 
+@@ -121,6 +121,7 @@ void initialize_ffmpeg_module(ModuleInitializationLevel p_level) {
+ 	GDREGISTER_CLASS(VPXFileOps);
+ 	GDREGISTER_CLASS(VPXSubtitles);
+ 	GDREGISTER_CLASS(VPXMusicAnalysis);
++	GDREGISTER_CLASS(VPXMediaTools);
+ #endif
+ 	ffmpeg_loader.instantiate();
+ #ifdef GDEXTENSION
+@@ -144,6 +145,7 @@ void uninitialize_ffmpeg_module(ModuleInitializationLevel p_level) {
+ #ifdef GDEXTENSION
+ 	vpx_panorama_release_shared();
+ 	vpx_vulkan_release_shared();
++	VPXMediaTools::clear_cache();
+ #endif
+ }
+ 
+diff --git a/vpx_media_tools.cpp b/vpx_media_tools.cpp
+new file mode 100644
+index 0000000..ca38c36
+--- /dev/null
++++ b/vpx_media_tools.cpp
+@@ -0,0 +1,1176 @@
++#ifdef GDEXTENSION
++
++#include "vpx_media_tools.h"
++
++#include <godot_cpp/core/class_db.hpp>
++#include <godot_cpp/templates/sort_array.hpp>
++#include <godot_cpp/variant/array.hpp>
++#include <godot_cpp/variant/packed_byte_array.hpp>
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/avutil.h>
++#include <libavutil/dict.h>
++#include <libavutil/imgutils.h>
++#include <libavutil/pixdesc.h>
++#include <libavutil/spherical.h>
++#include <libavutil/stereo3d.h>
++#include <libswscale/swscale.h>
++}
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dirent.h>
++#include <sys/stat.h>
++#endif
++
++namespace {
++
++static int64_t now_usec() {
++	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static int deadline_interrupt(void *p_opaque) {
++	const int64_t deadline = *static_cast<const int64_t *>(p_opaque);
++	return now_usec() >= deadline ? 1 : 0;
++}
++
++static AVFormatContext *open_media_input(const String &p_path, int64_t &r_deadline, int64_t p_timeout_usec) {
++	r_deadline = now_usec() + p_timeout_usec;
++	AVFormatContext *fmt = avformat_alloc_context();
++	if (fmt == nullptr) {
++		return nullptr;
++	}
++	fmt->interrupt_callback.callback = deadline_interrupt;
++	fmt->interrupt_callback.opaque = &r_deadline;
++	AVDictionary *opts = nullptr;
++	if (p_path.contains("://") && !p_path.begins_with("file:")) {
++		av_dict_set(&opts, "rw_timeout", "10000000", 0);
++	}
++	CharString utf8 = p_path.utf8();
++	if (avformat_open_input(&fmt, utf8.get_data(), nullptr, &opts) < 0) {
++		av_dict_free(&opts);
++		avformat_free_context(fmt);
++		return nullptr;
++	}
++	av_dict_free(&opts);
++	if (avformat_find_stream_info(fmt, nullptr) < 0) {
++		avformat_close_input(&fmt);
++		return nullptr;
++	}
++	return fmt;
++}
++
++static Dictionary spherical_side_data_dict(const AVSphericalMapping *p_s, int p_width, int p_height) {
++	Dictionary d;
++	d["side_data_type"] = "Spherical Mapping";
++	d["projection"] = (int)p_s->projection;
++	d["padding"] = (int)p_s->padding;
++	d["yaw"] = (double)p_s->yaw / 65536.0;
++	d["pitch"] = (double)p_s->pitch / 65536.0;
++	d["roll"] = (double)p_s->roll / 65536.0;
++	if (p_s->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE && p_width > 0 && p_height > 0) {
++		size_t left = 0, top = 0, right = 0, bottom = 0;
++		av_spherical_tile_bounds(p_s, (size_t)p_width, (size_t)p_height, &left, &top, &right, &bottom);
++		d["bound_left"] = (double)left;
++		d["bound_right"] = (double)right;
++		d["bound_top"] = (double)top;
++		d["bound_bottom"] = (double)bottom;
++	}
++	return d;
++}
++
++static Dictionary stereo_side_data_dict(const AVStereo3D *p_st) {
++	Dictionary d;
++	d["side_data_type"] = "Stereo 3D";
++	d["type"] = (int)p_st->type;
++	d["inverted"] = (p_st->flags & AV_STEREO3D_FLAG_INVERT) != 0;
++	d["view"] = (int)p_st->view;
++	if (p_st->horizontal_field_of_view.den != 0 && p_st->horizontal_field_of_view.num > 0) {
++		d["horizontal_field_of_view"] = av_q2d(p_st->horizontal_field_of_view);
++	}
++	return d;
++}
++
++static Array collect_packet_side_data(const AVCodecParameters *p_par, int p_width, int p_height) {
++	Array list;
++	if (p_par == nullptr) {
++		return list;
++	}
++	const AVPacketSideData *sph = av_packet_side_data_get(p_par->coded_side_data, p_par->nb_coded_side_data, AV_PKT_DATA_SPHERICAL);
++	if (sph != nullptr && sph->size >= sizeof(AVSphericalMapping)) {
++		list.push_back(spherical_side_data_dict((const AVSphericalMapping *)sph->data, p_width, p_height));
++	}
++	const AVPacketSideData *st = av_packet_side_data_get(p_par->coded_side_data, p_par->nb_coded_side_data, AV_PKT_DATA_STEREO3D);
++	if (st != nullptr && st->size >= sizeof(AVStereo3D)) {
++		list.push_back(stereo_side_data_dict((const AVStereo3D *)st->data));
++	}
++	return list;
++}
++
++static Array collect_frame_side_data(const AVFrame *p_frame) {
++	Array list;
++	if (p_frame == nullptr) {
++		return list;
++	}
++	const AVFrameSideData *sph = av_frame_get_side_data(p_frame, AV_FRAME_DATA_SPHERICAL);
++	if (sph != nullptr && sph->size >= sizeof(AVSphericalMapping)) {
++		list.push_back(spherical_side_data_dict((const AVSphericalMapping *)sph->data, p_frame->width, p_frame->height));
++	}
++	const AVFrameSideData *st = av_frame_get_side_data(p_frame, AV_FRAME_DATA_STEREO3D);
++	if (st != nullptr && st->size >= sizeof(AVStereo3D)) {
++		list.push_back(stereo_side_data_dict((const AVStereo3D *)st->data));
++	}
++	return list;
++}
++
++static int find_video_stream(AVFormatContext *p_fmt, bool p_audio_cover) {
++	if (p_audio_cover) {
++		for (unsigned i = 0; i < p_fmt->nb_streams; i++) {
++			AVStream *s = p_fmt->streams[i];
++			if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && (s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
++				return (int)i;
++			}
++		}
++		for (unsigned i = 0; i < p_fmt->nb_streams; i++) {
++			if (p_fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
++				return (int)i;
++			}
++		}
++		return -1;
++	}
++	int best = av_find_best_stream(p_fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++	if (best >= 0 && !(p_fmt->streams[best]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
++		return best;
++	}
++	for (unsigned i = 0; i < p_fmt->nb_streams; i++) {
++		AVStream *s = p_fmt->streams[i];
++		if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static bool file_stamp(const std::string &p_path, int64_t &r_mtime, int64_t &r_size) {
++	r_mtime = 0;
++	r_size = 0;
++	if (p_path.find("://") != std::string::npos) {
++		return false;
++	}
++#ifdef _WIN32
++	String wpath = String::utf8(p_path.c_str());
++	Char16String u16 = wpath.utf16();
++	WIN32_FILE_ATTRIBUTE_DATA data;
++	if (!GetFileAttributesExW((LPCWSTR)u16.get_data(), GetFileExInfoStandard, &data)) {
++		return false;
++	}
++	ULARGE_INTEGER mt, sz;
++	mt.LowPart = data.ftLastWriteTime.dwLowDateTime;
++	mt.HighPart = data.ftLastWriteTime.dwHighDateTime;
++	sz.LowPart = data.nFileSizeLow;
++	sz.HighPart = data.nFileSizeHigh;
++	r_mtime = (int64_t)mt.QuadPart;
++	r_size = (int64_t)sz.QuadPart;
++	return true;
++#else
++	struct stat st = {};
++	if (stat(p_path.c_str(), &st) != 0) {
++		return false;
++	}
++	r_mtime = (int64_t)st.st_mtime;
++	r_size = (int64_t)st.st_size;
++	return true;
++#endif
++}
++
++static bool decode_single_frame(AVFormatContext *p_fmt, AVCodecContext *p_ctx, int p_stream_idx, AVFrame *r_frame, double p_target_sec, bool p_exact, int p_max_packets, AVPacket *p_pkt_reuse = nullptr, AVFrame *p_tmp_reuse = nullptr) {
++	AVPacket *pkt = p_pkt_reuse != nullptr ? p_pkt_reuse : av_packet_alloc();
++	AVFrame *tmp = p_tmp_reuse != nullptr ? p_tmp_reuse : av_frame_alloc();
++	if (pkt == nullptr || tmp == nullptr) {
++		if (p_pkt_reuse == nullptr) av_packet_free(&pkt);
++		if (p_tmp_reuse == nullptr) av_frame_free(&tmp);
++		return false;
++	}
++	AVStream *stream = p_fmt->streams[p_stream_idx];
++	const double tb = av_q2d(stream->time_base);
++	const int64_t origin = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
++	bool got_any = false;
++	int seen_packets = 0;
++	int decoded_frames = 0;
++	while (seen_packets < p_max_packets && av_read_frame(p_fmt, pkt) >= 0) {
++		if (pkt->stream_index != p_stream_idx) {
++			av_packet_unref(pkt);
++			continue;
++		}
++		seen_packets++;
++		int send_res = avcodec_send_packet(p_ctx, pkt);
++		av_packet_unref(pkt);
++		if (send_res < 0 && send_res != AVERROR(EAGAIN)) {
++			continue;
++		}
++		while (avcodec_receive_frame(p_ctx, tmp) == 0) {
++			av_frame_unref(r_frame);
++			av_frame_move_ref(r_frame, tmp);
++			got_any = true;
++			decoded_frames++;
++			if (!p_exact) {
++				if (p_pkt_reuse == nullptr) av_packet_free(&pkt);
++				if (p_tmp_reuse == nullptr) av_frame_free(&tmp);
++				return true;
++			}
++			const int64_t ts = r_frame->best_effort_timestamp != AV_NOPTS_VALUE ? r_frame->best_effort_timestamp : r_frame->pts;
++			const double sec = ts != AV_NOPTS_VALUE ? (ts - origin) * tb : p_target_sec;
++			if (sec >= p_target_sec - 0.02 || decoded_frames >= 240) {
++				if (p_pkt_reuse == nullptr) av_packet_free(&pkt);
++				if (p_tmp_reuse == nullptr) av_frame_free(&tmp);
++				return true;
++			}
++		}
++	}
++	if (!got_any) {
++		avcodec_send_packet(p_ctx, nullptr);
++		if (avcodec_receive_frame(p_ctx, tmp) == 0) {
++			av_frame_unref(r_frame);
++			av_frame_move_ref(r_frame, tmp);
++			got_any = true;
++		}
++	}
++	if (p_pkt_reuse == nullptr) av_packet_free(&pkt);
++	if (p_tmp_reuse == nullptr) av_frame_free(&tmp);
++	return got_any;
++}
++
++struct ExtractSession {
++	std::string path;
++	int64_t mtime = 0;
++	int64_t size = 0;
++	bool audio_cover = false;
++	bool exact = false;
++	int64_t deadline = 0;
++	AVFormatContext *fmt = nullptr;
++	AVCodecContext *ctx = nullptr;
++	AVFrame *frame = nullptr;
++	AVFrame *tmp = nullptr;
++	AVPacket *pkt = nullptr;
++	SwsContext *sws = nullptr;
++	int stream_idx = -1;
++	uint64_t used_seq = 0;
++
++	void close() {
++		if (sws != nullptr) {
++			sws_freeContext(sws);
++			sws = nullptr;
++		}
++		if (pkt != nullptr) {
++			av_packet_free(&pkt);
++		}
++		if (tmp != nullptr) {
++			av_frame_free(&tmp);
++		}
++		if (frame != nullptr) {
++			av_frame_free(&frame);
++		}
++		if (ctx != nullptr) {
++			avcodec_free_context(&ctx);
++		}
++		if (fmt != nullptr) {
++			avformat_close_input(&fmt);
++		}
++		stream_idx = -1;
++		path.clear();
++		mtime = 0;
++		size = 0;
++	}
++
++	~ExtractSession() {
++		close();
++	}
++};
++
++struct ExtractCache {
++	static constexpr int SLOTS = 2;
++	std::mutex mutex;
++	std::array<std::unique_ptr<ExtractSession>, SLOTS> slots;
++	uint64_t seq = 0;
++
++	std::unique_ptr<ExtractSession> take(const std::string &p_path, int64_t p_mtime, int64_t p_size, bool p_audio_cover, bool p_exact) {
++		std::lock_guard<std::mutex> lock(mutex);
++		for (int i = 0; i < SLOTS; i++) {
++			if (slots[i] && slots[i]->path == p_path && slots[i]->mtime == p_mtime && slots[i]->size == p_size &&
++					slots[i]->audio_cover == p_audio_cover && slots[i]->exact == p_exact) {
++				return std::move(slots[i]);
++			}
++		}
++		return nullptr;
++	}
++
++	void put(std::unique_ptr<ExtractSession> p_session) {
++		if (!p_session || p_session->fmt == nullptr) {
++			return;
++		}
++		std::lock_guard<std::mutex> lock(mutex);
++		p_session->used_seq = ++seq;
++		int victim = 0;
++		for (int i = 0; i < SLOTS; i++) {
++			if (!slots[i]) {
++				slots[i] = std::move(p_session);
++				return;
++			}
++			if (slots[i]->used_seq < slots[victim]->used_seq) {
++				victim = i;
++			}
++		}
++		slots[victim] = std::move(p_session);
++	}
++
++	void clear() {
++		std::lock_guard<std::mutex> lock(mutex);
++		for (int i = 0; i < SLOTS; i++) {
++			slots[i].reset();
++		}
++	}
++};
++
++static ExtractCache g_extract_cache;
++
++static Ref<Image> convert_frame_to_image(const AVFrame *p_frame, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, bool p_fast, SwsContext **p_sws_cache = nullptr) {
++	if (p_frame == nullptr || p_frame->width <= 0 || p_frame->height <= 0) {
++		return Ref<Image>();
++	}
++	const int fw = p_frame->width;
++	const int fh = p_frame->height;
++	int cx = 0, cy = 0, cw = fw, ch = fh;
++	if (p_crop.size.x > 0 && p_crop.size.y > 0) {
++		cx = std::clamp(p_crop.position.x, 0, fw - 1);
++		cy = std::clamp(p_crop.position.y, 0, fh - 1);
++		cw = std::clamp(p_crop.size.x, 1, fw - cx);
++		ch = std::clamp(p_crop.size.y, 1, fh - cy);
++	}
++	int max_w = p_dst.x > 0 ? p_dst.x : cw;
++	int max_h = p_dst.y > 0 ? p_dst.y : ch;
++	int scaled_w = max_w;
++	int scaled_h = max_h;
++	if (p_preserve_aspect || p_pad_black) {
++		const double scale = std::min((double)max_w / (double)cw, (double)max_h / (double)ch);
++		scaled_w = std::max(1, (int)std::lround(cw * scale));
++		scaled_h = std::max(1, (int)std::lround(ch * scale));
++		if (p_pad_black) {
++			scaled_w = std::min(max_w, std::max(2, scaled_w & ~1));
++			scaled_h = std::min(max_h, std::max(2, scaled_h & ~1));
++		}
++	}
++	const int sws_flags = p_fast ? SWS_FAST_BILINEAR : SWS_BICUBIC;
++	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((AVPixelFormat)p_frame->format);
++	bool direct_crop = (cx == 0 && cy == 0 && cw == fw && ch == fh);
++	const uint8_t *src_planes[4] = { p_frame->data[0], p_frame->data[1], p_frame->data[2], p_frame->data[3] };
++	int src_strides[4] = { p_frame->linesize[0], p_frame->linesize[1], p_frame->linesize[2], p_frame->linesize[3] };
++	if (!direct_crop && desc != nullptr && !(desc->flags & (AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL))) {
++		const int align_x = 1 << desc->log2_chroma_w;
++		const int align_y = 1 << desc->log2_chroma_h;
++		const int ax = cx & ~(align_x - 1);
++		const int ay = cy & ~(align_y - 1);
++		const int aw = std::min(fw - ax, std::max(align_x, cw + (cx - ax)));
++		const int ah = std::min(fh - ay, std::max(align_y, ch + (cy - ay)));
++		bool planes_ok = true;
++		int plane_steps[4] = { 0, 0, 0, 0 };
++		for (int c = 0; c < desc->nb_components; c++) {
++			const int p = desc->comp[c].plane;
++			if (p < 0 || p >= 4 || p_frame->data[p] == nullptr || p_frame->linesize[p] <= 0 || desc->comp[c].step <= 0) {
++				planes_ok = false;
++				break;
++			}
++			plane_steps[p] = std::max(plane_steps[p], desc->comp[c].step);
++		}
++		if (planes_ok) {
++			const int plane_count = av_pix_fmt_count_planes((AVPixelFormat)p_frame->format);
++			for (int p = 0; p < plane_count; p++) {
++				const bool chroma = (p == 1 || p == 2) && (desc->flags & AV_PIX_FMT_FLAG_PLANAR);
++				const int px = chroma ? (ax >> desc->log2_chroma_w) : ax;
++				const int py = chroma ? (ay >> desc->log2_chroma_h) : ay;
++				src_planes[p] = p_frame->data[p] + (size_t)py * (size_t)p_frame->linesize[p] + (size_t)px * (size_t)plane_steps[p];
++			}
++			cw = aw;
++			ch = ah;
++			direct_crop = true;
++		}
++	}
++
++	PackedByteArray scaled_bytes;
++	scaled_bytes.resize((int64_t)scaled_w * scaled_h * 3);
++	if (direct_crop) {
++		SwsContext *sws = p_sws_cache != nullptr
++				? sws_getCachedContext(*p_sws_cache, cw, ch, (AVPixelFormat)p_frame->format, scaled_w, scaled_h, AV_PIX_FMT_RGB24, sws_flags, nullptr, nullptr, nullptr)
++				: sws_getContext(cw, ch, (AVPixelFormat)p_frame->format, scaled_w, scaled_h, AV_PIX_FMT_RGB24, sws_flags, nullptr, nullptr, nullptr);
++		if (sws == nullptr) {
++			return Ref<Image>();
++		}
++		if (p_sws_cache != nullptr) {
++			*p_sws_cache = sws;
++		}
++		uint8_t *dst_data[4] = { scaled_bytes.ptrw(), nullptr, nullptr, nullptr };
++		int dst_linesize[4] = { scaled_w * 3, 0, 0, 0 };
++		sws_scale(sws, src_planes, src_strides, 0, ch, dst_data, dst_linesize);
++		if (p_sws_cache == nullptr) {
++			sws_freeContext(sws);
++		}
++	} else {
++		std::vector<uint8_t> rgb_full((size_t)fw * fh * 3);
++		SwsContext *to_rgb = sws_getContext(fw, fh, (AVPixelFormat)p_frame->format, fw, fh, AV_PIX_FMT_RGB24, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
++		if (to_rgb == nullptr) {
++			return Ref<Image>();
++		}
++		uint8_t *full_dst[4] = { rgb_full.data(), nullptr, nullptr, nullptr };
++		int full_ls[4] = { fw * 3, 0, 0, 0 };
++		sws_scale(to_rgb, p_frame->data, p_frame->linesize, 0, fh, full_dst, full_ls);
++		sws_freeContext(to_rgb);
++		SwsContext *scale_ctx = sws_getContext(cw, ch, AV_PIX_FMT_RGB24, scaled_w, scaled_h, AV_PIX_FMT_RGB24, sws_flags, nullptr, nullptr, nullptr);
++		if (scale_ctx == nullptr) {
++			return Ref<Image>();
++		}
++		const uint8_t *crop_src[4] = { rgb_full.data() + ((size_t)cy * fw + cx) * 3, nullptr, nullptr, nullptr };
++		int crop_ls[4] = { fw * 3, 0, 0, 0 };
++		uint8_t *dst_data[4] = { scaled_bytes.ptrw(), nullptr, nullptr, nullptr };
++		int dst_linesize[4] = { scaled_w * 3, 0, 0, 0 };
++		sws_scale(scale_ctx, crop_src, crop_ls, 0, ch, dst_data, dst_linesize);
++		sws_freeContext(scale_ctx);
++	}
++
++	if (p_pad_black && (scaled_w != max_w || scaled_h != max_h)) {
++		PackedByteArray canvas;
++		canvas.resize((int64_t)max_w * max_h * 3);
++		memset(canvas.ptrw(), 0, (size_t)canvas.size());
++		const int ox = (max_w - scaled_w) / 2;
++		const int oy = (max_h - scaled_h) / 2;
++		const uint8_t *src = scaled_bytes.ptr();
++		uint8_t *dst = canvas.ptrw();
++		for (int y = 0; y < scaled_h; y++) {
++			memcpy(dst + ((size_t)(oy + y) * max_w + ox) * 3, src + (size_t)y * scaled_w * 3, (size_t)scaled_w * 3);
++		}
++		return Image::create_from_data(max_w, max_h, false, Image::FORMAT_RGB8, canvas);
++	}
++	return Image::create_from_data(scaled_w, scaled_h, false, Image::FORMAT_RGB8, scaled_bytes);
++}
++
++static std::vector<std::string> build_ext_table(const PackedStringArray &p_extensions) {
++	std::vector<std::string> exts;
++	exts.reserve((size_t)p_extensions.size());
++	for (int i = 0; i < p_extensions.size(); i++) {
++		CharString cs = p_extensions[i].to_lower().utf8();
++		if (cs.length() > 0) {
++			exts.emplace_back(cs.get_data(), (size_t)cs.length());
++		}
++	}
++	std::sort(exts.begin(), exts.end());
++	exts.erase(std::unique(exts.begin(), exts.end()), exts.end());
++	return exts;
++}
++
++static bool has_ext_lower(const std::vector<std::string> &p_exts, const char *p_name) {
++	if (p_exts.empty()) {
++		return false;
++	}
++	const char *dot = strrchr(p_name, '.');
++	if (dot == nullptr || dot[1] == '\0') {
++		return false;
++	}
++	char buf[32];
++	size_t len = 0;
++	for (const char *p = dot + 1; *p != '\0'; p++) {
++		if (len >= sizeof(buf)) {
++			return false;
++		}
++		char c = *p;
++		if (c >= 'A' && c <= 'Z') {
++			c = (char)(c - 'A' + 'a');
++		}
++		buf[len++] = c;
++	}
++	const std::string_view key(buf, len);
++	auto it = std::lower_bound(p_exts.begin(), p_exts.end(), key, [](const std::string &a, std::string_view b) {
++		return std::string_view(a) < b;
++	});
++	return it != p_exts.end() && std::string_view(*it) == key;
++}
++
++}
++
++void VPXMediaTools::_bind_methods() {
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("probe", "path"), &VPXMediaTools::probe);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("extract_frame", "path", "output", "seek_sec", "crop", "dst", "preserve_aspect", "pad_black", "audio_cover", "exact", "quality"), &VPXMediaTools::extract_frame);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("list_keyframes", "path"), &VPXMediaTools::list_keyframes);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("scan_directory", "path", "recursive", "max_folders", "max_depth", "extensions"), &VPXMediaTools::scan_directory);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("natural_sort", "paths", "keys", "by_key", "by_file"), &VPXMediaTools::natural_sort);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("folder_cover_fast", "path", "extensions", "image_extensions"), &VPXMediaTools::folder_cover_fast);
++}
++
++void VPXMediaTools::clear_cache() {
++	g_extract_cache.clear();
++}
++
++Dictionary VPXMediaTools::probe(const String &p_path) {
++	int64_t deadline = 0;
++	AVFormatContext *fmt = open_media_input(p_path, deadline, 10000000ll);
++	if (fmt == nullptr) {
++		return Dictionary();
++	}
++	double duration = 0.0;
++	if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
++		duration = (double)fmt->duration / (double)AV_TIME_BASE;
++	}
++	Dictionary fmt_dict;
++	fmt_dict["duration"] = duration;
++	Array streams_arr;
++	Array frames_arr;
++	const int video_idx = find_video_stream(fmt, false);
++	if (video_idx >= 0) {
++		AVStream *stream = fmt->streams[video_idx];
++		const AVCodecParameters *par = stream->codecpar;
++		if (duration <= 0.0 && stream->duration != AV_NOPTS_VALUE && stream->duration > 0) {
++			duration = stream->duration * av_q2d(stream->time_base);
++			fmt_dict["duration"] = duration;
++		}
++		int width = par->width;
++		int height = par->height;
++		Dictionary sdict;
++		sdict["width"] = width;
++		sdict["height"] = height;
++		sdict["codec_name"] = String(avcodec_get_name(par->codec_id));
++		sdict["avg_frame_rate"] = vformat("%d/%d", stream->avg_frame_rate.num, stream->avg_frame_rate.den > 0 ? stream->avg_frame_rate.den : 1);
++		Dictionary stags;
++		const AVDictionaryEntry *sm = av_dict_get(stream->metadata, "stereo_mode", nullptr, 0);
++		if (sm != nullptr && sm->value != nullptr) {
++			stags["stereo_mode"] = String::utf8(sm->value);
++		}
++		if (!stags.is_empty()) {
++			sdict["tags"] = stags;
++		}
++		Array s_side = collect_packet_side_data(par, width, height);
++		if (!s_side.is_empty()) {
++			sdict["side_data_list"] = s_side;
++		}
++		if (width <= 0 || height <= 0) {
++			const AVCodec *codec = avcodec_find_decoder(par->codec_id);
++			if (codec != nullptr) {
++				AVCodecContext *ctx = avcodec_alloc_context3(codec);
++				if (ctx != nullptr) {
++					ctx->thread_count = 1;
++					ctx->skip_loop_filter = AVDISCARD_ALL;
++					if (avcodec_parameters_to_context(ctx, par) >= 0 && avcodec_open2(ctx, codec, nullptr) >= 0) {
++						AVFrame *frame = av_frame_alloc();
++						if (frame != nullptr && decode_single_frame(fmt, ctx, video_idx, frame, 0.0, false, 32)) {
++							if (frame->width > 0 && frame->height > 0) {
++								if (width <= 0 || height <= 0) {
++									sdict["width"] = frame->width;
++									sdict["height"] = frame->height;
++								}
++								Dictionary fdict;
++								fdict["width"] = frame->width;
++								fdict["height"] = frame->height;
++								Array f_side = collect_frame_side_data(frame);
++								if (!f_side.is_empty()) {
++									fdict["side_data_list"] = f_side;
++								}
++								Dictionary ftags;
++								const AVDictionaryEntry *fsm = av_dict_get(frame->metadata, "stereo_mode", nullptr, 0);
++								if (fsm != nullptr && fsm->value != nullptr) {
++									ftags["stereo_mode"] = String::utf8(fsm->value);
++								}
++								if (!ftags.is_empty()) {
++									fdict["tags"] = ftags;
++								}
++								frames_arr.push_back(fdict);
++							}
++						}
++						av_frame_free(&frame);
++					}
++					avcodec_free_context(&ctx);
++				}
++			}
++		}
++		streams_arr.push_back(sdict);
++	}
++	avformat_close_input(&fmt);
++	Dictionary result;
++	result["streams"] = streams_arr;
++	result["frames"] = frames_arr;
++	result["format"] = fmt_dict;
++	return result;
++}
++
++Ref<Image> VPXMediaTools::extract_frame(const String &p_path, const String &p_output, double p_seek_sec, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, bool p_audio_cover, bool p_exact, float p_quality) {
++	CharString utf8 = p_path.utf8();
++	std::string path_str(utf8.get_data());
++	int64_t mtime = 0, fsize = 0;
++	const bool cacheable = !p_audio_cover && file_stamp(path_str, mtime, fsize);
++	std::unique_ptr<ExtractSession> session;
++	if (cacheable) {
++		session = g_extract_cache.take(path_str, mtime, fsize, p_audio_cover, p_exact);
++	}
++	if (!session) {
++		session = std::make_unique<ExtractSession>();
++		session->path = path_str;
++		session->mtime = mtime;
++		session->size = fsize;
++		session->audio_cover = p_audio_cover;
++		session->exact = p_exact;
++		session->fmt = open_media_input(p_path, session->deadline, 15000000ll);
++		if (session->fmt == nullptr) {
++			return Ref<Image>();
++		}
++		session->stream_idx = find_video_stream(session->fmt, p_audio_cover);
++		if (session->stream_idx < 0) {
++			return Ref<Image>();
++		}
++		for (unsigned i = 0; i < session->fmt->nb_streams; i++) {
++			if ((int)i != session->stream_idx) {
++				session->fmt->streams[i]->discard = AVDISCARD_ALL;
++			}
++		}
++		AVStream *stream = session->fmt->streams[session->stream_idx];
++		const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
++		if (codec == nullptr) {
++			return Ref<Image>();
++		}
++		session->ctx = avcodec_alloc_context3(codec);
++		if (session->ctx == nullptr) {
++			return Ref<Image>();
++		}
++		const int hw = (int)std::thread::hardware_concurrency();
++		session->ctx->thread_count = std::clamp(hw / 2, 2, 4);
++		session->ctx->skip_loop_filter = AVDISCARD_ALL;
++		if (!p_exact && !p_audio_cover) {
++			session->ctx->thread_type = FF_THREAD_SLICE;
++			session->ctx->skip_frame = AVDISCARD_NONKEY;
++		}
++		if (avcodec_parameters_to_context(session->ctx, stream->codecpar) < 0 || avcodec_open2(session->ctx, codec, nullptr) < 0) {
++			return Ref<Image>();
++		}
++		session->frame = av_frame_alloc();
++		session->tmp = av_frame_alloc();
++		session->pkt = av_packet_alloc();
++		if (session->frame == nullptr || session->tmp == nullptr || session->pkt == nullptr) {
++			return Ref<Image>();
++		}
++	} else {
++		session->deadline = now_usec() + 15000000ll;
++		session->fmt->interrupt_callback.opaque = &session->deadline;
++		session->ctx->skip_frame = (!p_exact && !p_audio_cover) ? AVDISCARD_NONKEY : AVDISCARD_DEFAULT;
++	}
++
++	AVStream *stream = session->fmt->streams[session->stream_idx];
++	bool ok = false;
++	if (p_audio_cover && (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) && stream->attached_pic.size > 0) {
++		if (avcodec_send_packet(session->ctx, &stream->attached_pic) >= 0) {
++			ok = avcodec_receive_frame(session->ctx, session->frame) == 0;
++		}
++		if (!ok) {
++			avcodec_send_packet(session->ctx, nullptr);
++			ok = avcodec_receive_frame(session->ctx, session->frame) == 0;
++		}
++	} else {
++		const int64_t origin = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
++		const double tb = av_q2d(stream->time_base);
++		const int64_t target_ts = (p_seek_sec > 0.0 && tb > 0.0) ? origin + (int64_t)(p_seek_sec / tb) : origin;
++		av_seek_frame(session->fmt, session->stream_idx, target_ts, AVSEEK_FLAG_BACKWARD);
++		avcodec_flush_buffers(session->ctx);
++		ok = decode_single_frame(session->fmt, session->ctx, session->stream_idx, session->frame, p_seek_sec, p_exact, p_exact ? 4096 : 256, session->pkt, session->tmp);
++		if (!ok && p_seek_sec > 0.0 && !p_audio_cover) {
++			session->ctx->skip_frame = AVDISCARD_DEFAULT;
++			av_seek_frame(session->fmt, session->stream_idx, origin, AVSEEK_FLAG_BACKWARD);
++			avcodec_flush_buffers(session->ctx);
++			ok = decode_single_frame(session->fmt, session->ctx, session->stream_idx, session->frame, 0.0, false, 256, session->pkt, session->tmp);
++		}
++	}
++
++	Ref<Image> image;
++	if (ok) {
++		image = convert_frame_to_image(session->frame, p_crop, p_dst, p_preserve_aspect, p_pad_black, !p_exact && p_pad_black, &session->sws);
++		if (image.is_valid() && !p_output.is_empty()) {
++			const float q = std::clamp(p_quality, 0.1f, 1.0f);
++			image->save_jpg(p_output, q);
++		}
++	}
++	if (cacheable && ok) {
++		g_extract_cache.put(std::move(session));
++	}
++	return image;
++}
++
++PackedFloat64Array VPXMediaTools::list_keyframes(const String &p_path) {
++	PackedFloat64Array times;
++	int64_t deadline = 0;
++	AVFormatContext *fmt = open_media_input(p_path, deadline, 20000000ll);
++	if (fmt == nullptr) {
++		return times;
++	}
++	const int stream_idx = find_video_stream(fmt, false);
++	if (stream_idx < 0) {
++		avformat_close_input(&fmt);
++		return times;
++	}
++	AVStream *stream = fmt->streams[stream_idx];
++	const double tb = av_q2d(stream->time_base);
++	const int64_t origin = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
++	const int entry_count = avformat_index_get_entries_count(stream);
++	std::vector<double> collected;
++	if (entry_count >= 2 && tb > 0.0) {
++		collected.reserve((size_t)entry_count);
++		for (int i = 0; i < entry_count; i++) {
++			const AVIndexEntry *entry = avformat_index_get_entry(stream, i);
++			if (entry != nullptr && (entry->flags & AVINDEX_KEYFRAME)) {
++				collected.push_back(std::max(0.0, (entry->timestamp - origin) * tb));
++			}
++		}
++	}
++	if (collected.size() < 2 && tb > 0.0) {
++		collected.clear();
++		for (unsigned i = 0; i < fmt->nb_streams; i++) {
++			if ((int)i != stream_idx) {
++				fmt->streams[i]->discard = AVDISCARD_ALL;
++			}
++		}
++		AVPacket *pkt = av_packet_alloc();
++		if (pkt != nullptr) {
++			while (av_read_frame(fmt, pkt) >= 0) {
++				if (pkt->stream_index == stream_idx && (pkt->flags & AV_PKT_FLAG_KEY)) {
++					const int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
++					if (ts != AV_NOPTS_VALUE) {
++						collected.push_back(std::max(0.0, (ts - origin) * tb));
++					}
++				}
++				av_packet_unref(pkt);
++			}
++			av_packet_free(&pkt);
++		}
++	}
++	avformat_close_input(&fmt);
++	times.resize((int64_t)collected.size());
++	double *dst = times.ptrw();
++	for (size_t i = 0; i < collected.size(); i++) {
++		dst[i] = collected[i];
++	}
++	return times;
++}
++
++Dictionary VPXMediaTools::scan_directory(const String &p_path, bool p_recursive, int p_max_folders, int p_max_depth, const PackedStringArray &p_extensions) {
++	Dictionary out;
++	PackedStringArray folders;
++	PackedStringArray files;
++	bool truncated = false;
++	std::vector<std::string> exts = build_ext_table(p_extensions);
++	struct QueueItem {
++		std::string dir;
++		int depth;
++	};
++	std::deque<QueueItem> queue;
++	CharString root_utf8 = p_path.utf8();
++	std::string root_str(root_utf8.get_data());
++	while (root_str.size() > 1 && (root_str.back() == '/' || root_str.back() == '\\')) {
++		root_str.pop_back();
++	}
++	queue.push_back({ root_str, 0 });
++	int visited = 0;
++	while (!queue.empty()) {
++		if (p_max_folders > 0 && visited >= p_max_folders) {
++			truncated = true;
++			break;
++		}
++		QueueItem item = queue.front();
++		queue.pop_front();
++		visited++;
++#ifdef _WIN32
++		String wide_pattern = String::utf8(item.dir.c_str()) + "\\*";
++		Char16String wpat = wide_pattern.utf16();
++		WIN32_FIND_DATAW fd;
++		HANDLE h = FindFirstFileExW((LPCWSTR)wpat.get_data(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
++		if (h == INVALID_HANDLE_VALUE) {
++			continue;
++		}
++		do {
++			if (fd.cFileName[0] == L'.') {
++				continue;
++			}
++			String name = String::utf16((const char16_t *)fd.cFileName);
++			CharString name_utf8 = name.utf8();
++			const bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
++			const bool is_link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
++			if (is_dir) {
++				if (!p_recursive) {
++					folders.push_back(name);
++				} else if (!is_link && (p_max_depth <= 0 || item.depth < p_max_depth)) {
++					queue.push_back({ item.dir + "/" + name_utf8.get_data(), item.depth + 1 });
++				}
++			} else if (exts.empty() || has_ext_lower(exts, name_utf8.get_data())) {
++				if (p_recursive) {
++					std::string full = item.dir + "/" + name_utf8.get_data();
++					files.push_back(String::utf8(full.c_str()));
++				} else {
++					files.push_back(name);
++				}
++			}
++		} while (FindNextFileW(h, &fd));
++		FindClose(h);
++#else
++		DIR *d = opendir(item.dir.c_str());
++		if (d == nullptr) {
++			continue;
++		}
++		struct dirent *ent = nullptr;
++		while ((ent = readdir(d)) != nullptr) {
++			const char *cname = ent->d_name;
++			if (cname[0] == '.') {
++				continue;
++			}
++			bool is_dir = false;
++			bool is_link = false;
++			if (ent->d_type == DT_DIR) {
++				is_dir = true;
++			} else if (ent->d_type == DT_LNK) {
++				is_link = true;
++				std::string full = item.dir + "/" + cname;
++				struct stat st = {};
++				if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
++					is_dir = true;
++				}
++			} else if (ent->d_type == DT_UNKNOWN) {
++				std::string full = item.dir + "/" + cname;
++				struct stat st = {};
++				if (lstat(full.c_str(), &st) == 0) {
++					is_link = S_ISLNK(st.st_mode);
++					if (is_link) {
++						struct stat tst = {};
++						is_dir = stat(full.c_str(), &tst) == 0 && S_ISDIR(tst.st_mode);
++					} else {
++						is_dir = S_ISDIR(st.st_mode);
++					}
++				}
++			}
++			if (is_dir) {
++				if (!p_recursive) {
++					folders.push_back(String::utf8(cname));
++				} else if (!is_link && (p_max_depth <= 0 || item.depth < p_max_depth)) {
++					queue.push_back({ item.dir + "/" + cname, item.depth + 1 });
++				}
++			} else if (exts.empty() || has_ext_lower(exts, cname)) {
++				if (p_recursive) {
++					std::string full = item.dir + "/" + cname;
++					files.push_back(String::utf8(full.c_str()));
++				} else {
++					files.push_back(String::utf8(cname));
++				}
++			}
++		}
++		closedir(d);
++#endif
++	}
++	out["folders"] = folders;
++	out["files"] = files;
++	out["truncated"] = truncated;
++	return out;
++}
++
++static inline int natural_ascii_rank(unsigned char c) {
++	if (c == '.') {
++		return 1;
++	}
++	if (c >= '0' && c <= '9') {
++		return 2 + (c - '0');
++	}
++	if (c >= 'a' && c <= 'z') {
++		c = (unsigned char)(c - 32);
++	}
++	return 12 + c;
++}
++
++static int natural_nocase_cmp_ascii(const char *a, const char *b) {
++	while (*a != '\0' && *b != '\0') {
++		const unsigned char ca = (unsigned char)*a;
++		const unsigned char cb = (unsigned char)*b;
++		if (ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9') {
++			while (*a == '0') {
++				a++;
++			}
++			while (*b == '0') {
++				b++;
++			}
++			int diff = 0;
++			while (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
++				if (diff == 0 && *a != *b) {
++					diff = (int)(unsigned char)*a - (int)(unsigned char)*b;
++				}
++				a++;
++				b++;
++			}
++			const bool a_dig = *a >= '0' && *a <= '9';
++			const bool b_dig = *b >= '0' && *b <= '9';
++			if (a_dig != b_dig) {
++				return a_dig ? 1 : -1;
++			}
++			if (diff != 0) {
++				return diff < 0 ? -1 : 1;
++			}
++			continue;
++		}
++		if (ca != cb) {
++			const int ra = natural_ascii_rank(ca);
++			const int rb = natural_ascii_rank(cb);
++			if (ra != rb) {
++				return ra < rb ? -1 : 1;
++			}
++		}
++		a++;
++		b++;
++	}
++	if (*a == '\0' && *b == '\0') {
++		return 0;
++	}
++	return *a == '\0' ? -1 : 1;
++}
++
++PackedStringArray VPXMediaTools::natural_sort(const PackedStringArray &p_paths, const PackedFloat64Array &p_keys, bool p_by_key, bool p_by_file) {
++	const int64_t n = p_paths.size();
++	if (n < 2) {
++		return p_paths;
++	}
++	std::vector<int64_t> order((size_t)n);
++	for (int64_t i = 0; i < n; i++) {
++		order[(size_t)i] = i;
++	}
++	const bool use_keys = p_by_key && p_keys.size() == n;
++	const bool by_file_only = !use_keys && p_by_file;
++	std::vector<char> arena;
++	arena.reserve((size_t)n * 48);
++	std::vector<size_t> offsets((size_t)n);
++	std::vector<uint8_t> is_ascii((size_t)n, 1);
++	bool any_non_ascii = false;
++	for (int64_t i = 0; i < n; i++) {
++		CharString cs = p_paths[i].utf8();
++		const char *data = cs.get_data();
++		size_t len = (size_t)cs.length();
++		size_t start = 0;
++		if (by_file_only) {
++			for (size_t j = len; j > 0; j--) {
++				if (data[j - 1] == '/' || data[j - 1] == '\\') {
++					start = j;
++					break;
++				}
++			}
++		}
++		const size_t sub_len = len - start;
++		offsets[(size_t)i] = arena.size();
++		uint8_t ascii = 1;
++		for (size_t j = 0; j < sub_len; j++) {
++			const unsigned char c = (unsigned char)data[start + j];
++			if (c >= 0x80) {
++				ascii = 0;
++			}
++			arena.push_back((char)c);
++		}
++		arena.push_back('\0');
++		is_ascii[(size_t)i] = ascii;
++		if (!ascii) {
++			any_non_ascii = true;
++		}
++	}
++	std::vector<String> unicode_names;
++	if (any_non_ascii) {
++		unicode_names.resize((size_t)n);
++		for (int64_t i = 0; i < n; i++) {
++			unicode_names[(size_t)i] = by_file_only ? p_paths[i].get_file() : p_paths[i];
++		}
++	}
++	const char *arena_ptr = arena.data();
++	const size_t *off_ptr = offsets.data();
++	const uint8_t *asc_ptr = is_ascii.data();
++	const String *uni_ptr = any_non_ascii ? unicode_names.data() : nullptr;
++	if (use_keys) {
++		const double *kv = p_keys.ptr();
++		struct KeyCmp {
++			const double *kv;
++			const char *arena;
++			const size_t *off;
++			const uint8_t *asc;
++			const String *uni;
++			_FORCE_INLINE_ bool operator()(int64_t a, int64_t b) const {
++				if (kv[a] != kv[b]) {
++					return kv[a] > kv[b];
++				}
++				if (asc[a] && asc[b]) {
++					return natural_nocase_cmp_ascii(arena + off[a], arena + off[b]) < 0;
++				}
++				return uni[a].naturalnocasecmp_to(uni[b]) < 0;
++			}
++		};
++		SortArray<int64_t, KeyCmp, false> sorter;
++		sorter.compare = KeyCmp{ kv, arena_ptr, off_ptr, asc_ptr, uni_ptr };
++		sorter.sort(order.data(), n);
++	} else {
++		struct NameCmp {
++			const char *arena;
++			const size_t *off;
++			const uint8_t *asc;
++			const String *uni;
++			_FORCE_INLINE_ bool operator()(int64_t a, int64_t b) const {
++				if (asc[a] && asc[b]) {
++					return natural_nocase_cmp_ascii(arena + off[a], arena + off[b]) < 0;
++				}
++				return uni[a].naturalnocasecmp_to(uni[b]) < 0;
++			}
++		};
++		SortArray<int64_t, NameCmp, false> sorter;
++		sorter.compare = NameCmp{ arena_ptr, off_ptr, asc_ptr, uni_ptr };
++		sorter.sort(order.data(), n);
++	}
++	PackedStringArray result;
++	result.resize(n);
++	for (int64_t i = 0; i < n; i++) {
++		result.set(i, p_paths[order[(size_t)i]]);
++	}
++	return result;
++}
++
++Dictionary VPXMediaTools::folder_cover_fast(const String &p_path, const PackedStringArray &p_extensions, const PackedStringArray &p_image_extensions) {
++	Dictionary out;
++	std::vector<std::string> exts = build_ext_table(p_extensions);
++	std::vector<std::string> img_exts = build_ext_table(p_image_extensions);
++	CharString root_utf8 = p_path.utf8();
++	std::string root_str(root_utf8.get_data());
++	while (root_str.size() > 1 && (root_str.back() == '/' || root_str.back() == '\\')) {
++		root_str.pop_back();
++	}
++	bool has_subdir = false;
++	bool has_image = false;
++	int64_t count = 0;
++	std::string first_utf8;
++	bool first_ascii = true;
++	String first_str;
++	bool tied = false;
++	auto is_ascii_str = [](const char *p) {
++		for (; *p != '\0'; p++) {
++			if ((unsigned char)*p >= 0x80) {
++				return false;
++			}
++		}
++		return true;
++	};
++	auto handle_entry = [&](const char *cname, bool is_dir) -> bool {
++		if (cname[0] == '.') {
++			return false;
++		}
++		if (is_dir) {
++			has_subdir = true;
++			return false;
++		}
++		const bool is_img = has_ext_lower(img_exts, cname);
++		if (!is_img && !has_ext_lower(exts, cname)) {
++			return false;
++		}
++		count++;
++		if (is_img) {
++			has_image = true;
++			return true;
++		}
++		const bool cur_ascii = is_ascii_str(cname);
++		if (count == 1) {
++			first_utf8 = cname;
++			first_ascii = cur_ascii;
++			if (!cur_ascii) {
++				first_str = String::utf8(cname);
++			}
++		} else {
++			int cmp = 0;
++			if (cur_ascii && first_ascii) {
++				cmp = natural_nocase_cmp_ascii(cname, first_utf8.c_str());
++			} else {
++				if (first_str.is_empty()) {
++					first_str = String::utf8(first_utf8.c_str());
++				}
++				String s = String::utf8(cname);
++				cmp = s.naturalnocasecmp_to(first_str);
++			}
++			if (cmp < 0) {
++				first_utf8 = cname;
++				first_ascii = cur_ascii;
++				first_str = cur_ascii ? String() : String::utf8(cname);
++				tied = false;
++			} else if (cmp == 0) {
++				tied = true;
++				return true;
++			}
++		}
++		return false;
++	};
++#ifdef _WIN32
++	String wide_pattern = String::utf8(root_str.c_str()) + "\\*";
++	Char16String wpat = wide_pattern.utf16();
++	WIN32_FIND_DATAW fd;
++	HANDLE h = FindFirstFileExW((LPCWSTR)wpat.get_data(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
++	if (h == INVALID_HANDLE_VALUE) {
++		return out;
++	}
++	do {
++		if (fd.cFileName[0] == L'.') {
++			continue;
++		}
++		String name = String::utf16((const char16_t *)fd.cFileName);
++		CharString nu = name.utf8();
++		if (handle_entry(nu.get_data(), (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
++			break;
++		}
++	} while (FindNextFileW(h, &fd));
++	FindClose(h);
++#else
++	DIR *d = opendir(root_str.c_str());
++	if (d == nullptr) {
++		return out;
++	}
++	struct dirent *ent = nullptr;
++	while ((ent = readdir(d)) != nullptr) {
++		if (ent->d_name[0] == '.') {
++			continue;
++		}
++		bool is_dir = false;
++		if (ent->d_type == DT_DIR) {
++			is_dir = true;
++		} else if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN) {
++			std::string full = root_str + "/" + ent->d_name;
++			struct stat st = {};
++			is_dir = stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
++		}
++		if (handle_entry(ent->d_name, is_dir)) {
++			break;
++		}
++	}
++	closedir(d);
++#endif
++	if (count == 0) {
++		return out;
++	}
++	if (has_image || tied) {
++		out["fallback"] = true;
++		return out;
++	}
++	out["cover"] = p_path.path_join(first_str.is_empty() ? String::utf8(first_utf8.c_str()) : first_str);
++	out["count"] = count;
++	out["single"] = (count == 1 && !has_subdir);
++	return out;
++}
++
++#endif
+diff --git a/vpx_media_tools.h b/vpx_media_tools.h
+new file mode 100644
+index 0000000..bfe7e18
+--- /dev/null
++++ b/vpx_media_tools.h
+@@ -0,0 +1,35 @@
++#ifndef VPX_MEDIA_TOOLS_H
++#define VPX_MEDIA_TOOLS_H
++
++#ifdef GDEXTENSION
++
++#include <godot_cpp/classes/image.hpp>
++#include <godot_cpp/classes/ref_counted.hpp>
++#include <godot_cpp/variant/dictionary.hpp>
++#include <godot_cpp/variant/packed_float64_array.hpp>
++#include <godot_cpp/variant/packed_string_array.hpp>
++#include <godot_cpp/variant/rect2i.hpp>
++#include <godot_cpp/variant/string.hpp>
++#include <godot_cpp/variant/vector2i.hpp>
++
++using namespace godot;
++
++class VPXMediaTools : public RefCounted {
++	GDCLASS(VPXMediaTools, RefCounted);
++
++protected:
++	static void _bind_methods();
++
++public:
++	static Dictionary probe(const String &p_path);
++	static Ref<Image> extract_frame(const String &p_path, const String &p_output, double p_seek_sec, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, bool p_audio_cover, bool p_exact, float p_quality);
++	static PackedFloat64Array list_keyframes(const String &p_path);
++	static Dictionary scan_directory(const String &p_path, bool p_recursive, int p_max_folders, int p_max_depth, const PackedStringArray &p_extensions);
++	static PackedStringArray natural_sort(const PackedStringArray &p_paths, const PackedFloat64Array &p_keys, bool p_by_key, bool p_by_file);
++	static Dictionary folder_cover_fast(const String &p_path, const PackedStringArray &p_extensions, const PackedStringArray &p_image_extensions);
++	static void clear_cache();
++};
++
++#endif
++
++#endif

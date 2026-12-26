@@ -21,6 +21,7 @@ func _build_slider() -> HSlider:
 	bar.value_changed.connect(func(next: float) -> void:
 		pending = true
 		settle = 0.0
+		set_process(true)
 		_preview(exp(next) if setting == &"picture_zoom" else next))
 	bar.drag_started.connect(func() -> void: dragging = true)
 	bar.drag_ended.connect(func(_changed: bool) -> void:
@@ -34,11 +35,13 @@ func _build() -> void:
 	super._build()
 	Settings.zoom_changed.connect(func(_snap: bool) -> void: _pull())
 	Settings.screen_size_changed.connect(_pull)
-	set_process(true)
+	set_process(false)
 
 
 func _bind_hold(button: Button, dir: int) -> void:
-	button.button_down.connect(func() -> void: direction = dir)
+	button.button_down.connect(func() -> void:
+		direction = dir
+		set_process(true))
 	button.button_up.connect(_release)
 	button.mouse_exited.connect(_release)
 
@@ -49,6 +52,7 @@ func _process(delta: float) -> void:
 		if direction != 0 or pending:
 			dragging = false
 			_release()
+		set_process(false)
 		return
 	if direction == 0:
 		if pending:
@@ -56,6 +60,9 @@ func _process(delta: float) -> void:
 			if settle > 0.25 and not dragging:
 				pending = false
 				_commit()
+				set_process(false)
+		else:
+			set_process(false)
 		return
 	if setting == &"picture_zoom":
 		_preview(Settings.picture_zoom * exp(direction * Settings.ZOOM_RATE * delta))

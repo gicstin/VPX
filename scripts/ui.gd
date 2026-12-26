@@ -3,7 +3,7 @@ extends Control
 signal status_requested(message: String, busy: bool)
 signal recovery_requested
 signal recovery_finished
-signal image_loading(active: bool)
+signal loading_changed(active: bool, text: String)
 signal quit_requested
 signal close_requested
 signal pick_requested
@@ -17,7 +17,7 @@ const BackgroundTask := preload("res://scripts/background_task.gd")
 const VIDEO_EXTENSIONS := ["mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "vob", "wmv", "flv", "mpg", "mpeg"]
 const DISC_EXTENSIONS := ["iso"]
 const FormatDetector := preload("res://scripts/format_detector.gd")
-const ArchiveFiles := preload("res://scripts/archive_files.gd")
+const ARCHIVE_EXTENSIONS := ["zip", "cbz"]
 const MediaTracks := preload("res://scripts/media_tracks.gd")
 const SEEK_STEP := 10.0
 const NAV_HEIGHT := 50
@@ -56,7 +56,7 @@ const CARD_MENU_FORGET := 4
 const CARD_MENU_SCENE_BG := 5
 const CARD_MENU_RATE := 6
 const GRID_SEPARATION := 14
-const SCAN_HINT_DELAY_MSEC := 250
+const SCAN_HINT_DELAY_MSEC := 350
 const PLAYLIST_SYNC_LIMIT := 2000
 const RECENT_LIMIT := 60
 const DRAG_THRESHOLD := 14.0
@@ -67,8 +67,8 @@ const MAX_CRUMBS := 4
 const FOLDER_SCROLL_MAX := 400
 const BOOKMARK_WORDS := ["Intro", "Outro", "Opening", "Ending", "Credits", "Scene", "Highlight", "Favourite", "Skip", "Recap", "Trailer", "Interview", "Talk", "Action", "Fight", "Music", "Song", "Dance", "Party", "Funny", "Boring", "Best", "Start", "Middle", "End", "Part 1", "Part 2", "After credits", "Bonus"]
 const CHEAT_SHEET := [
-	["Trigger", "Click the menu"],
-	["A / X", "Play / pause, or click when pointing at the menu"],
+	["Trigger", "Click menu · Pull in video for seek & pin dock · Drag to scrub"],
+	["A / X", "Play / pause · Drop / remove pin on timeline · Click menu"],
 	["B / Y", "Menu (tap) · Quick wheel (hold; Trigger previews, Grip opens / backs out)"],
 	["Hold stick click 1 s", "Recenter"],
 	["Tap stick click (music)", "Next music scene"],
@@ -98,17 +98,17 @@ const CHEAT_SHEET := [
 	["Ctrl + O", "Open a media or subtitle file from any folder"],
 	["Ctrl + R", "Show recently played"],
 	["Space", "Play / pause"],
-	["◀ ▶", "Seek 10 s, or previous / next photo; hold to repeat"],
-	["Shift + ◀ ▶", "Seek 1 min, holding runs twice as fast"],
+	["◀ ▶", "Seek 10 s, or previous / next photo; hold for rapid browse"],
+	["Shift + ◀ ▶", "Seek 1 min, or turbo-speed photo browse"],
 	["Ctrl + ◀ ▶", "Pan a flat photo, or turn video 90°"],
 	["Ctrl + ◀ ▶", "Tilt 2D video (±1°, Shift ±5°), pan when zoomed, or turn 90°"],
 	["Ctrl + ▲", "Favourite"],
 	["Ctrl + ▼", "Level picture / reset 2D tilt and pan"],
 	["Ctrl + 1–5 / 0", "Rate item 1–5 stars / clear rating"],
 	["▲ ▼", "Volume"],
-	["N / P", "Next / previous file"],
-	["0 – 9", "Jump to 0 – 90 %"],
-	["Home / End", "Start / end"],
+	["N / P", "Next / previous file (hold on photos to browse fast)"],
+	["0 – 9", "Jump to 0 – 90 % (video or photo set)"],
+	["Home / End", "Start / end (video or photo set)"],
 	["[ ]", "Speed"],
 	["- =", "Zoom"],
 	[", .", "3D depth"],
@@ -136,23 +136,12 @@ const CHEAT_SHEET := [
 	["F1", "This page"],
 ]
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
-const PanoramaScene := preload("res://scripts/panorama_scene.gd")
-const TimeEntry := preload("res://scripts/time_entry.gd")
+const PanoramaStepper := preload("res://scripts/panorama_stepper.gd")
 const LibraryScanner := preload("res://scripts/library_scanner.gd")
-const DiscImage := preload("res://scripts/disc_image.gd")
 const VirtualGrid := preload("res://scripts/virtual_grid.gd")
 const Shuffle := preload("res://scripts/shuffle.gd")
 const MediaCard := preload("res://scripts/media_card.gd")
-const QuickPanel := preload("res://scripts/quick_panel.gd")
 const Rows := preload("res://scripts/rows.gd")
-const Languages := preload("res://scripts/languages.gd")
-const Keyboard := preload("res://scripts/keyboard.gd")
-const Network := preload("res://scripts/network.gd")
-const SeekPreviews := preload("res://scripts/seek_previews.gd")
-const SeekMarks := preload("res://scripts/seek_marks.gd")
-const SceneMarks := preload("res://scripts/scene_marks.gd")
-const WebVideo := preload("res://scripts/web_video.gd")
-const RemoteControl := preload("res://scripts/remote_control.gd")
 const RAIL_WIDTH_DESKTOP := 224.0
 const RAIL_WIDTH_VR := 284.0
 const RAIL_OPEN_DELAY_DESKTOP := 0.08
@@ -238,16 +227,33 @@ var pending_folder_scroll := -1
 var prioritize_timer := -1.0
 var now_path := ""
 var scene_marks_enabled := false
-var quick: QuickPanel
+var _quick: Control
+var quick: Control:
+	get:
+		return _get_quick()
+var _quick_screen: Node3D
+var _quick_camera: Camera3D
 var spirit_level: SpiritLevel
 var spirit_level_section: VBoxContainer
 var flat_view_button: Button
 var favorites_filter_button: Button
 var unplayed_filter_button: Button
-var keyboard: Keyboard
-var settings_search: Control
-var network: Network
-var discovery: Control
+var _keyboard: Control
+var keyboard: Control:
+	get:
+		return _get_keyboard()
+var _settings_search: Control
+var settings_search: Control:
+	get:
+		return _get_settings_search()
+var _network: Node
+var network: Node:
+	get: return PerfHelpers.ensure_network(self)
+var _discovery: Control
+var _discovery_host: VBoxContainer
+var discovery: Control:
+	get:
+		return _get_discovery()
 var filter_option: OptionButton
 var new_tab_button: Button
 var search_button: Button
@@ -269,7 +275,7 @@ var clear_recent_button: Button
 var clear_recent_armed := false
 var open_picker: Control
 var panorama_picker: Control
-var panorama_scene: PanoramaScene
+var panorama_scene: Node3D
 var filter_labels: Dictionary[Button, String] = {}
 var query_chip: Button
 var search_timer := -1.0
@@ -283,21 +289,30 @@ var archive_members := PackedStringArray()
 var sacd_path := ""
 var sacd_info_cache := {}
 var sacd_serial := 0
-var disc_job: DiscImage
+var disc_job: Node
 var sacd_popup: PopupMenu
 var archive_popup: PopupMenu
 var removing_servers := false
 var network_titles := {}
-var previews: SeekPreviews
-var marks: SeekMarks
+var previews_host: Node
+var _previews: Node
+var previews: Node:
+	get: return PerfHelpers.ensure_previews(self)
+	set(v): _previews = v
+var _marks: Control
+var marks: Control:
+	get: return PerfHelpers.ensure_marks(self)
+	set(v): _marks = v
 var mark_status_button: Button
 var seek_hover_active := false
 var marks_hover_active := false
-var scenes: SceneMarks
+var seek_bubble_exit_at := 0
+var _scenes: Node
+var scenes: Node:
+	get:
+		return _get_scenes()
 var preview_rect: TextureRect
 var preview_time := -1.0
-var photo_note_for := ""
-var photo_note := ""
 var marks_length := -1.0
 var transport_marks_serial := 0
 var transport_time_key := []
@@ -334,6 +349,7 @@ var rail_style_accent := Color(0, 0, 0, 0)
 var rail_style_vr := false
 var vr_settings_wrapper: Control
 var vr_settings_header: Button
+var vr_only_rows: Array[Control] = []
 var vr_size_row: HBoxContainer
 var vr_size_minus: Button
 var vr_size_value: Button
@@ -342,24 +358,42 @@ var desktop_display_mode := false
 var pointer_position := Vector2(-1, -1)
 var pointer_held := false
 var scroll_widths := {}
-var web: WebVideo
-var remote: RemoteControl
+var _web: Node
+var web: Node:
+	get:
+		return PerfHelpers.ensure_web(self)
+	set(value):
+		_web = value
+var _remote: Node
+var remote: Node:
+	get:
+		return _get_remote()
 var calibration_rows := {}
 var photo_repeat_row: Choice
 var photo_pan_section: VBoxContainer
 var audio_info_label: Label
-var spatial_controls: VBoxContainer
+var _spatial_controls: VBoxContainer
+var spatial_controls: VBoxContainer:
+	get:
+		if _spatial_controls == null and pages != null:
+			Rows.flush_page(pages.get_node_or_null(MEDIA_PAGE))
+		return _spatial_controls
 var remote_label: Label
 var web_label: Label
 var web_button: Button
 var resolving_path := ""
 var pending_play_path := ""
-var recovery: Control
+var _recovery: Control
+var recovery: Control:
+	get: return PerfHelpers.ensure_recovery(self)
+	set(v): _recovery = v
 var menu_open_check := Callable()
 var accessibility_size := Vector2.ZERO
 var accessibility_text_size := 0.0
 var accessibility_rail_collapsed := false
-var media_rename: Node
+var _media_rename: Node
+var media_rename: Node:
+	get: return _get_media_rename()
 var rename_name: LineEdit
 var rename_status: Label
 var rename_button: Button
@@ -433,13 +467,15 @@ var reveal_pending := false
 @onready var sync_curve_row: Control = pages.get_node("Picture/ScreenSection/ScreenGroup/Rows/Curve")
 
 
-func _init() -> void:
-	theme = VpxTheme.build()
+func _enter_tree() -> void:
+	if theme == null:
+		theme = VpxTheme.build()
 
 
 func _ready() -> void:
 	_build_media_page()
 	_build_nav()
+	VpxTheme.bleed_scroll(page_scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
 	_build_quick_panel()
 	_build_presets()
 	Rows.view_adjust(pages.get_node("Format"))
@@ -448,7 +484,6 @@ func _ready() -> void:
 	_build_photo_pan()
 	_build_position_reset()
 	_build_spirit_level()
-	_build_auto_swap_row()
 	_build_vr_settings()
 	_build_integrations()
 	_build_appearance()
@@ -465,12 +500,7 @@ func _ready() -> void:
 	%Library.add_child(library_tabs)
 	%Library.move_child(library_tabs, 0)
 	library_tabs.setup(self)
-	_build_network()
 	_build_discovery()
-	recovery = preload("res://scripts/playback_recovery.gd").new()
-	recovery.ui = self
-	recovery.player = player
-	add_child(recovery)
 	_build_settings_search()
 	_build_seek_extras()
 	scene_marks_enabled = Settings.scene_marks
@@ -481,7 +511,6 @@ func _ready() -> void:
 	pages.add_theme_constant_override("margin_left", VpxTheme.FOCUS_ROOM)
 	pages.add_theme_constant_override("margin_top", VpxTheme.FOCUS_ROOM)
 	pages.add_theme_constant_override("margin_bottom", VpxTheme.FOCUS_ROOM)
-	VpxTheme.bleed_scroll(page_scroll, VpxTheme.FOCUS_ROOM, VpxTheme.FOCUS_ROOM)
 	VpxTheme.scroll_fade(page_scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
 	VpxTheme.scroll_fade(file_scroll, SCROLL_RESERVE, Color(VpxTheme.SURFACE_0, VpxTheme.SHEET_ALPHA))
 	_connect_controls()
@@ -494,14 +523,15 @@ func _ready() -> void:
 	_update_clock()
 	Settings.changed.connect(_sync)
 	Settings.changed.connect(func() -> void:
-		if not Settings.seek_previews:
-			previews.clear()
-			preview_rect.texture = null
-			preview_rect.visible = false
+		if not Settings.seek_previews and _previews != null:
+			_previews.clear()
 		if Settings.scene_marks != scene_marks_enabled:
 			scene_marks_enabled = Settings.scene_marks
 			_refresh_marks())
 	Library.watch_changed.connect(_on_watch_changed)
+	player.load_changed.connect(func(state: Dictionary) -> void:
+		if _recovery == null:
+			recovery._on_load_changed(state))
 	player.opened.connect(_on_opened)
 	player.music_metadata_changed.connect(_refresh_now_playing)
 	player.music_changed.connect(func() -> void:
@@ -523,7 +553,7 @@ func _ready() -> void:
 	card_popup = PopupMenu.new()
 	card_popup.id_pressed.connect(_on_card_menu_selected)
 	add_child(card_popup)
-	scanner = LibraryScanner.new(VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ArchiveFiles.ARCHIVE_EXTENSIONS)
+	scanner = LibraryScanner.new(VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ARCHIVE_EXTENSIONS)
 	scanner.finished.connect(_on_scan_finished)
 	scanner.cover_found.connect(_on_cover_found)
 	add_child(scanner)
@@ -532,7 +562,9 @@ func _ready() -> void:
 	page_scroll.follow_focus = true
 	file_scroll.follow_focus = true
 	_make_focusable(self)
-	get_tree().node_added.connect(func(node: Node) -> void: _make_focusable.call_deferred(node, false))
+	get_tree().node_added.connect(func(node: Node) -> void:
+		if (node is BaseButton or (node is Range and not node is ScrollBar)) and (node as Control).focus_mode == FOCUS_NONE and is_ancestor_of(node):
+			_make_focusable.call_deferred(node, false))
 
 
 func _build_nav() -> void:
@@ -604,7 +636,6 @@ func _build_rail() -> void:
 	body.move_child(rail_slot, rail.get_index())
 	rail_slot.item_rect_changed.connect(_layout_rail)
 	rail_container = PanelContainer.new()
-	rail_container.top_level = true
 	rail_container.clip_contents = true
 	add_child(rail_container)
 	move_child(rail_container, $Sheet.get_index() + 1)
@@ -840,13 +871,11 @@ func _on_rail_action(button: Button) -> void:
 
 
 func _rail_blocked() -> bool:
-	if quick != null and quick.visible:
+	if _quick != null and _quick.visible:
 		return true
-	if keyboard != null and keyboard.visible:
+	if _keyboard != null and _keyboard.visible:
 		return true
-	if settings_search != null and settings_search.visible:
-		return true
-	if recovery != null and recovery.visible:
+	if _settings_search != null and _settings_search.visible:
 		return true
 	if drag_active:
 		return true
@@ -1061,72 +1090,7 @@ func _build_media_page() -> void:
 	page.add_theme_constant_override("separation", 12)
 	pages.add_child(page)
 	pages.move_child(page, pages.get_node("Picture").get_index() + 1)
-	var current := Rows.section(page, "This video")
-	var buttons := HBoxContainer.new()
-	buttons.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	current.add_child(buttons)
-	for entry in [["Audio track", "audio", QUICK_AUDIO_TAB], ["Subtitle track", "subtitles", QUICK_SUBTITLE_TAB]]:
-		var button := Button.new()
-		button.text = entry[0]
-		button.icon = VpxTheme.icon(entry[1], VpxTheme.icon_size())
-		button.focus_mode = FOCUS_NONE
-		button.size_flags_horizontal = SIZE_EXPAND_FILL
-		button.custom_minimum_size.y = VpxTheme.min_hit()
-		var tab: int = entry[2]
-		button.pressed.connect(func() -> void: open_quick(tab))
-		buttons.add_child(button)
-	Rows.playback(page)
-	Rows.hint(page, "Sleep timer shortest time is 15 minutes, and it pauses the sound too. A black picture while the sound keeps playing is not this timer.")
-	var audio := Rows.section(page, "Audio")
-	Rows.dropdown(audio, "Preferred audio language", &"audio_language", PackedStringArray(["File default"]) + Languages.names())
-	Rows.toggle(audio, "Spatial audio (surround and 360 sound follow your head)", &"spatial_audio")
-	spatial_controls = preload("res://scripts/spatial_controls.gd").new()
-	spatial_controls.name_requested.connect(func() -> void:
-		keyboard_purpose = "spatial_preset"
-		keyboard.open("Save spatial sound preset", "", "Name your sound preset"))
-	spatial_controls.calibrate_center_requested.connect(spatial_calibrate_requested.emit)
-	spatial_controls.reset_center_requested.connect(spatial_reset_requested.emit)
-	audio.add_child(spatial_controls)
-	audio.add_child(preload("res://scripts/stereo_controls.gd").new())
-	Rows.toggle(audio, "Downmix to mono", &"audio_mono")
-	Rows.toggle(audio, "Dialogue boost", &"dialogue_boost")
-	Rows.choice(audio, "Loudness", &"audio_filter", PackedStringArray(["Off", "Even out", "Night mode"]))
-	audio_info_label = Rows.hint(audio, "")
-	var visuals := Rows.section(page, "Immersive sound visuals")
-	var scene_picker := preload("res://scripts/visualizer_picker.gd").new()
-	scene_picker.name = "SoundVisualizer"
-	scene_picker.setting = &"visualizer_preset"
-	scene_picker.options = PackedStringArray(Settings.VISUALIZER_PRESETS)
-	scene_picker.scene_selected.connect(func() -> void: player.enter_immersive_music())
-	visuals.add_child(scene_picker)
-	var subtitles := Rows.section(page, "Subtitles")
-	Rows.choice(subtitles, "Show subtitles", &"subtitle_auto", PackedStringArray(["Forced only", "Foreign audio", "Always"]))
-	Rows.dropdown(subtitles, "Subtitle language", &"subtitle_language", Languages.names())
-	Rows.stepper(subtitles, "Size", &"subtitle_size", 0.5, 2.5, 0.1, {"scale": 100.0, "suffix": "%"})
-	var save_size_row := HBoxContainer.new()
-	save_size_row.custom_minimum_size.y = VpxTheme.row_height()
-	save_size_row.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	subtitles.add_child(save_size_row)
-	var save_size_label := Label.new()
-	save_size_label.text = "Save size for this format"
-	save_size_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	save_size_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	save_size_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	save_size_row.add_child(save_size_label)
-	var save_size_button := _action_button("Save", "check")
-	save_size_button.theme_type_variation = &"Button"
-	save_size_button.size_flags_vertical = SIZE_SHRINK_CENTER
-	Tooltips.set_text(save_size_button, "Save subtitle size for this projection and 2D / 3D layout")
-	save_size_button.pressed.connect(_save_subtitle_size_for_format)
-	save_size_row.add_child(save_size_button)
-	Rows.stepper(subtitles, "Position", &"subtitle_offset", -0.4, 0.5, 0.02, {"scale": 100.0, "suffix": "%"})
-	Rows.choice(subtitles, "Colour", &"subtitle_color", PackedStringArray(["White", "Yellow", "Grey"]))
-	Rows.toggle(subtitles, "Background box", &"subtitle_box")
-	Rows.stepper(subtitles, "Distance in 180 / 360", &"subtitle_distance", 1.0, 8.0, 0.25, {"decimals": 2, "suffix": " m"})
-	Rows.stepper(subtitles, "Flat 3D depth in front of video", &"subtitle_depth", 0.0, 0.65, 0.05, {"decimals": 2, "suffix": " m"})
-	Rows.toggle(subtitles, "Keep clear of nearest flat 3D picture", &"subtitle_depth_auto")
-	Rows.hint(subtitles, "Set Size, then choose Save size for this format. Size restores separately for each projection and 2D / 3D layout.")
-	Rows.hint(page, "Subtitle files (.srt .ass .vtt .sup ...) next to the video or in a Subs folder are found automatically. Track choices and delays are remembered per video.")
+	Rows.lazy_page(page, Rows.lazy_ui(&"build_media_page", self))
 
 
 func _save_subtitle_size_for_format() -> void:
@@ -1153,27 +1117,7 @@ func _collapsible_after(page: Control, anchor: Control, title: String, expanded 
 
 func _build_calibration() -> void:
 	var page := pages.get_node("Format") as Control
-	var rows := _collapsible_after(page, page.get_node("LayoutGroup"), "Lens & crop", false)
-	calibration_rows["equirect_fov"] = Rows.stepper(rows, "180° video field of view", &"equirect_fov", 120.0, 270.0, 5.0, {"suffix": "°", "resettable": true})
-	calibration_rows["lens_k1"] = Rows.stepper(rows, "Fisheye lens curve", &"lens_k1", -0.5, 0.5, 0.01, {"decimals": 2, "resettable": true})
-	calibration_rows["lens_k2"] = Rows.stepper(rows, "Fisheye lens edge", &"lens_k2", -0.5, 0.5, 0.01, {"decimals": 2, "resettable": true})
-	calibration_rows["eye_roll"] = Rows.stepper(rows, "Eye tilt (fix rotated 3D)", &"eye_roll", -3.0, 3.0, 0.05, {"fast_step": 0.25, "decimals": 2, "suffix": "°", "resettable": true})
-	calibration_rows["crop_top"] = Rows.stepper(rows, "Crop top", &"crop_top", 0.0, 0.45, 0.005, {"fast_step": 0.02, "scale": 100.0, "decimals": 1, "suffix": "%", "resettable": true})
-	calibration_rows["crop_bottom"] = Rows.stepper(rows, "Crop bottom", &"crop_bottom", 0.0, 0.45, 0.005, {"fast_step": 0.02, "scale": 100.0, "decimals": 1, "suffix": "%", "resettable": true})
-	calibration_rows["crop_left"] = Rows.stepper(rows, "Crop left", &"crop_left", 0.0, 0.45, 0.005, {"fast_step": 0.02, "scale": 100.0, "decimals": 1, "suffix": "%", "resettable": true})
-	calibration_rows["crop_right"] = Rows.stepper(rows, "Crop right", &"crop_right", 0.0, 0.45, 0.005, {"fast_step": 0.02, "scale": 100.0, "decimals": 1, "suffix": "%", "resettable": true})
-	Rows.toggle(rows, "Crop black bars automatically (flat videos)", &"auto_crop")
-	var reset := Button.new()
-	reset.text = "Reset lens & crop"
-	Tooltips.set_text(reset, "Reset field of view, lens correction, eye tilt and crop for this video")
-	reset.icon = VpxTheme.icon("reset", 22)
-	reset.custom_minimum_size.y = VpxTheme.min_hit()
-	reset.focus_mode = FOCUS_NONE
-	reset.pressed.connect(func() -> void:
-		player.clear_auto_crop()
-		Settings.reset(PackedStringArray(Settings.CALIBRATION)))
-	rows.add_child(reset)
-	Rows.hint(rows, "Saved for this video. Field of view is for 180° videos filmed wider or narrower than 180°. Lens curve / edge straighten fisheye lenses. Eye tilt fixes 3D where one eye is rotated.")
+	Rows.lazy_collapsible(page, "Lens & crop", Rows.lazy_ui(&"build_calibration", self), page.get_node("LayoutGroup"))
 
 
 func _build_picture_extras() -> void:
@@ -1200,46 +1144,34 @@ func _build_picture_extras() -> void:
 	photo_repeat_row = Rows.choice(flat_rows, "Image view", &"flat_image_repeat", PackedStringArray(["Single", "Repeat 3 × 3", "Repeat 5 × 5"]))
 	var rows := pages.get_node("Picture/QualityGroup/Rows") as Control
 	Rows.choice(rows, "Smooth banding", &"deband", PackedStringArray(["Off", "Low", "Medium", "High"]))
-	Rows.toggle(rows, "Dither (hides colour steps)", &"dither")
-	Rows.toggle(rows, "Sharper video: compositor layer (headset)", &"compositor_layer")
+	_add_vr_only(Rows.toggle(rows, "Sharper video: compositor layer (headset)", &"compositor_layer"))
+
+
+func _add_vr_only(row: Control) -> Control:
+	if row != null:
+		row.visible = VpxTheme.is_vr()
+		vr_only_rows.append(row)
+	return row
 
 
 func _build_photo_pan() -> void:
 	var page := pages.get_node("Angles") as Control
+	for node_name: String in ["LockHorizon", "FollowPosture", "LookGain"]:
+		_add_vr_only(page.get_node_or_null("OrientationGroup/Rows/" + node_name) as Control)
 	photo_pan_section = VBoxContainer.new()
 	page.add_child(photo_pan_section)
 	page.move_child(photo_pan_section, page.get_node("AnglesFooter").get_index())
 	var rows := Rows.section(photo_pan_section, "Flat picture pan")
-	Rows.toggle(rows, "Pan flat videos with grip / mouse", &"flat_video_pan")
+	_add_vr_only(Rows.toggle(rows, "Pan flat videos with grip", &"flat_video_pan"))
 	Rows.stepper(rows, "Horizontal", &"photo_pan_x", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.stepper(rows, "Vertical", &"photo_pan_y", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
-	Rows.hint(rows, "Grip and drag to pan flat photos. Enable video pan above for flat videos. Mouse drag works on desktop.")
-
-
-func _build_auto_swap_row() -> void:
-	var layout := pages.get_node("Format/LayoutGroup/Rows") as Control
-	var auto_swap := Rows.toggle(layout, "Swap eyes automatically when 180° 3D is upside down", &"auto_swap_eyes")
-	layout.move_child(auto_swap, layout.get_node("SwapEyes").get_index() + 1)
+	Rows.hint(rows, "Drag with the mouse to pan flat photos or zoomed flat videos on desktop. In VR, grip pans flat photos; enable video pan above for flat videos.")
 
 
 func _build_appearance() -> void:
 	var page := pages.get_node("System") as Control
 	var rows := _section_after(page, page.get_node("MenuGroup"), "Appearance")
-	var row: SettingRow = preload("res://scripts/accent_choice.gd").new()
-	row.title = "Highlight colour"
-	row.setting = &"accent_color"
-	rows.add_child(row)
-	var custom: SettingRow = preload("res://scripts/accent_custom.gd").new()
-	custom.title = "Custom colour"
-	custom.setting = &"accent_color"
-	rows.add_child(custom)
-	row.custom_row = custom
-	custom.visible = row.custom_button.button_pressed
-	Rows.toggle(rows, "Match accent to playing media", &"dynamic_accent")
-	Rows.hint(rows, "Colour of buttons, sliders, progress bars and the controller laser. Match accent adapts the highlight colour from the playing album art or video thumbnail.")
-	Rows.stepper(rows, "UI size", &"ui_size", 0.8, 1.25, 0.05, {"scale": 100.0, "suffix": "%", "resettable": true})
-	Rows.stepper(rows, "Text size", &"text_size", 1.0, 1.5, 0.1, {"scale": 100.0, "suffix": "%", "resettable": true})
-	Rows.hint(rows, "UI size enlarges controls on desktop and the menu in VR. Text size adjusts interface labels independently. Both are saved globally; subtitles keep their own size.")
+	Rows.lazy_page(rows, Rows.lazy_ui(&"build_appearance"))
 
 
 func _build_vr_settings() -> void:
@@ -1283,31 +1215,41 @@ func _build_integrations() -> void:
 	web_button.size_flags_vertical = SIZE_SHRINK_CENTER
 	web_button.pressed.connect(_install_web_tool)
 	line.add_child(web_button)
-	remote = RemoteControl.new()
-	remote.player = player
-	remote.open_path = open_media
-	remote.opening_path = func() -> String:
-		if not resolving_path.is_empty():
-			return resolving_path
-		return str(player.load_state.get("path", "")) if player.load_state.get("status") == "opening" else ""
-	add_child(remote)
-	remote.clients_changed.connect(func(_count: int) -> void: _refresh_integrations())
+	(rows.get_meta("accordion_header") as Button).toggled.connect(func(on: bool) -> void:
+		if on:
+			var _w := web
+			_refresh_integrations())
+	if Settings.remote_control:
+		_get_remote()
+
+
+func _get_remote() -> Node:
+	if _remote == null:
+		_remote = load("res://scripts/remote_control.gd").new()
+		_remote.player = player
+		_remote.open_path = open_media
+		_remote.opening_path = func() -> String:
+			if not resolving_path.is_empty():
+				return resolving_path
+			return str(player.load_state.get("path", "")) if player.load_state.get("status") == "opening" else ""
+		add_child(_remote)
+		_remote.clients_changed.connect(func(_count: int) -> void: _refresh_integrations())
+	return _remote
 
 
 func _refresh_integrations() -> void:
 	if remote_label != null:
 		if not Settings.remote_control:
 			remote_label.text = "Lets MultiFunPlayer, XTPlayer, ScriptPlayer or a phone remote follow and control playback."
-		elif not remote.error.is_empty():
-			remote_label.text = remote.error
 		else:
-			remote_label.text = "Listening on port %d · %d app(s) connected" % [Settings.REMOTE_PORT, remote.client_count()]
-	if web_label != null and web != null:
-		var state := "found" if web.available() else ("downloading…" if web.is_busy() else "not installed")
-		web_label.text = "Web video links (YouTube, Vimeo …): yt-dlp %s%s" % [state, "\n" + web.install_message if not web.install_message.is_empty() else ""]
-		web_button.visible = not web.is_busy()
-		if web.available() and not web.youtube_ready():
-			web_label.text += "\nYouTube also needs a JavaScript runtime. Install / update web tools to add it."
+			var rc := _get_remote()
+			if not rc.error.is_empty():
+				remote_label.text = rc.error
+			else:
+				remote_label.text = "Listening on port %d · %d app(s) connected" % [Settings.REMOTE_PORT, rc.client_count()]
+	if web_label != null and _web != null:
+		web_label.text = _web.status_summary()
+		web_button.visible = not _web.is_busy()
 
 
 func _install_web_tool() -> void:
@@ -1324,14 +1266,15 @@ func open_media(path: String, extra := {}) -> void:
 		_clear_radio_queue()
 	cancel_disc_open()
 	recovery.mount_source = ""
-	network.cancel_mount()
+	if _network != null:
+		_network.cancel_mount()
 	player.cancel_open()
 	resolving_path = ""
-	if web != null:
-		web.cancel()
-	if Network.scheme(path) in Network.DIRECT_SCHEMES:
+	if _web != null:
+		_web.cancel()
+	if path.contains("://") and PerfHelpers.network_script().scheme(path) in PerfHelpers.network_script().DIRECT_SCHEMES:
 		Library.remember_link(path)
-	if path.get_extension().to_lower() in ArchiveFiles.ARCHIVE_EXTENSIONS:
+	if path.get_extension().to_lower() in ARCHIVE_EXTENSIONS:
 		_open_archive(path)
 		return
 	if path.get_extension().to_lower() == "iso":
@@ -1342,7 +1285,7 @@ func open_media(path: String, extra := {}) -> void:
 		discovery.Directory.remember(station)
 		extra = extra.duplicate()
 		extra.merge({"stream": path, "audio_only": true, "title": station.get("name", "")}, false)
-	if extra.has("stream") or not WebVideo.needs_resolve(path):
+	if extra.has("stream") or not (path.begins_with("http://") or path.begins_with("https://")) or not load("res://scripts/web_video.gd").needs_resolve(path):
 		await player.open(path, extra)
 		return
 	recovery.begin(path, extra)
@@ -1387,42 +1330,62 @@ func open_media(path: String, extra := {}) -> void:
 		options["audio"] = result["audio"]
 		options["headers"] = result["headers"]
 		options["title"] = result["title"]
-		options["start_time"] = extra.get("start_time", result.get("start_time", 0.0))
+		if extra.has("start_time") or float(result.get("start_time", 0.0)) > 0.0:
+			options["start_time"] = extra.get("start_time", result.get("start_time", 0.0))
 		await player.open(path, options))
 
 
+func bind_quick_spirit_level(target_screen: Node3D, target_camera: Camera3D) -> void:
+	_quick_screen = target_screen
+	_quick_camera = target_camera
+	if _quick != null and _quick.spirit_level != null:
+		_quick.spirit_level.screen = target_screen
+		_quick.spirit_level.camera = target_camera
+
+
+func _get_quick() -> Control:
+	if _quick == null:
+		_quick = load("res://scripts/quick_panel.gd").new()
+		_quick.player = player
+		_quick.visible = false
+		add_child(_quick)
+		move_child(_quick, $Sheet.get_index() + 1)
+		if _quick_screen != null and _quick.spirit_level != null:
+			_quick.spirit_level.screen = _quick_screen
+			_quick.spirit_level.camera = _quick_camera
+		_quick.bookmark_name_requested.connect(func(text: String) -> void:
+			keyboard_purpose = "bookmark_name"
+			var names := player.bookmark_name_history()
+			names.append_array(PackedStringArray(BOOKMARK_WORDS))
+			keyboard.open("Bookmark name", text, "Optional name · up to 64 characters", false, names))
+		_quick.menu_requested.connect(show_main)
+		_quick.settings_requested.connect(show_settings)
+		_quick.recenter_requested.connect(recenter_requested.emit)
+		_quick.reset_position_requested.connect(reset_position_requested.emit)
+		_quick.level_requested.connect(level_requested.emit)
+		_quick.close_requested.connect(func() -> void:
+			show_main()
+			close_requested.emit())
+	return _quick
+
+
 func _build_quick_panel() -> void:
-	quick = QuickPanel.new()
-	quick.player = player
-	quick.visible = false
-	add_child(quick)
-	move_child(quick, $Sheet.get_index() + 1)
-	quick.bookmark_name_requested.connect(func(text: String) -> void:
-		keyboard_purpose = "bookmark_name"
-		var names := player.bookmark_name_history()
-		names.append_array(PackedStringArray(BOOKMARK_WORDS))
-		keyboard.open("Bookmark name", text, "Optional name · up to 64 characters", false, names))
-	quick.menu_requested.connect(show_main)
-	quick.settings_requested.connect(show_settings)
-	quick.recenter_requested.connect(recenter_requested.emit)
-	quick.reset_position_requested.connect(reset_position_requested.emit)
-	quick.level_requested.connect(level_requested.emit)
-	quick.close_requested.connect(func() -> void:
-		show_main()
-		close_requested.emit())
+	pass
 
 
 func open_quick(tab := -1) -> void:
 	$Sheet.visible = false
 	seek_bubble.visible = false
-	quick.visible = true
+	var qp := _get_quick()
+	qp.visible = true
 	if tab >= 0:
-		quick.show_tab(tab)
+		qp.show_tab(tab)
 
 
 func show_main() -> void:
-	quick.close_picker()
-	quick.visible = false
+	if _quick != null:
+		_quick.close_picker()
+		_quick.visible = false
 	$Sheet.visible = true
 
 
@@ -1432,6 +1395,7 @@ func show_settings() -> void:
 
 
 func show_page(page: Node) -> void:
+	Rows.flush_pages(page)
 	page_scroll.scroll_vertical = 0
 	pages.add_theme_constant_override("margin_right", VpxTheme.FOCUS_ROOM + (0 if page == %Library else int(SCROLL_RESERVE)))
 	for child in pages.get_children():
@@ -1508,21 +1472,15 @@ func _build_library_bar() -> void:
 	var source_range := source_scroll.get_h_scroll_bar()
 	source_left.icon = VpxTheme.icon("chevron_left", 18)
 	source_right.icon = VpxTheme.icon("chevron_right", 18)
-	var update_source_navigation := func() -> void:
-		var overflow: bool = source_row.get_combined_minimum_size().x > source_scroll.get_parent().size.x
-		source_left.visible = overflow
-		source_right.visible = overflow
-		source_left.disabled = source_range.value <= source_range.min_value
-		source_right.disabled = source_range.value >= source_range.max_value - source_range.page
-	source_scroll.get_parent().resized.connect(update_source_navigation)
-	%SourceRow.minimum_size_changed.connect(update_source_navigation)
-	source_range.changed.connect(update_source_navigation)
-	source_range.value_changed.connect(func(_value: float) -> void: update_source_navigation.call())
+	source_scroll.get_parent().resized.connect(_update_source_navigation)
+	%SourceRow.minimum_size_changed.connect(_update_source_navigation)
+	source_range.changed.connect(_update_source_navigation)
+	source_range.value_changed.connect(_on_source_scroll_changed)
 	source_left.pressed.connect(func() -> void:
 		source_scroll.scroll_horizontal -= int(maxf(48.0, source_scroll.size.x * 0.8)))
 	source_right.pressed.connect(func() -> void:
 		source_scroll.scroll_horizontal += int(maxf(48.0, source_scroll.size.x * 0.8)))
-	update_source_navigation.call_deferred()
+	_update_source_navigation.call_deferred()
 	var library_bar: HBoxContainer = sort_button.get_parent()
 	search_button = _action_button("", "search")
 	search_button.custom_minimum_size = Vector2(hit, hit)
@@ -1689,97 +1647,97 @@ func _action_button(text: String, icon_name: String) -> Button:
 	return button
 
 
-func _build_network() -> void:
-	network = Network.new()
-	add_child(network)
-	web = WebVideo.new()
-	add_child(web)
-	web.install_finished.connect(func(ok: bool, message: String) -> void:
-		network_status = message if not ok else ""
-		_refresh_integrations()
-		if Settings.library_source == Settings.LibrarySource.NETWORK:
-			refresh_directory())
-	network.servers_changed.connect(func() -> void:
-		if Settings.library_source == Settings.LibrarySource.NETWORK and dlna_stack.is_empty():
-			refresh_directory())
-	network.mounted.connect(func(url: String, path: String) -> void:
-		if recovery.mount_source != url:
-			return
-		recovery.mount_source = ""
-		network_status = ""
-		recovery.complete(false)
-		if network.mounted_is_directory:
-			open_directory(path)
-			return
-		open_directory(path.get_base_dir())
-		_request_playlist(path)
-		open_media(path))
-	network.mount_failed.connect(func(url: String, message: String) -> void:
-		if recovery.mount_source != url:
-			return
-		recovery.mount_source = ""
-		recovery.fail("Could not connect to this share. Check that its server and drive are available, then retry.", message, "connection")
-		network_status = "Could not open %s: %s" % [Network.display_name(Network.strip_password(url)), message]
-		if Settings.library_source == Settings.LibrarySource.NETWORK:
-			refresh_directory())
-	keyboard = Keyboard.new()
-	keyboard.z_index = 110
-	add_child(keyboard)
-	keyboard.edited.connect(func(text: String) -> void:
-		if keyboard_purpose == "search":
-			Settings.library_query = text
-			_refresh_query_chip()
-			search_timer = SEARCH_DELAY
-		elif keyboard_purpose == "settings_search":
-			settings_search.set_query(text))
-	keyboard.submitted.connect(_on_keyboard_submitted)
-	keyboard.cancelled.connect(func() -> void:
-		if keyboard_purpose == "search" and Settings.library_query != query_before_edit:
-			_set_query(query_before_edit)
-		elif keyboard_purpose == "settings_search":
-			settings_search.set_query(query_before_edit)
-			settings_search.field.grab_focus())
+func _on_source_scroll_changed(_value: float) -> void:
+	_update_source_navigation()
+
+
+func _update_source_navigation() -> void:
+	var source_scroll: ScrollContainer = %SourceScroll
+	var source_row: HBoxContainer = %SourceRow
+	var source_left: Button = %SourceLeft
+	var source_right: Button = %SourceRight
+	var source_range := source_scroll.get_h_scroll_bar()
+	var overflow: bool = source_row.get_combined_minimum_size().x > source_scroll.get_parent().size.x
+	source_left.visible = overflow
+	source_right.visible = overflow
+	source_left.disabled = source_range.value <= source_range.min_value
+	source_right.disabled = source_range.value >= source_range.max_value - source_range.page
+
+
+func _get_keyboard() -> Control:
+	if _keyboard == null:
+		_keyboard = load("res://scripts/keyboard.gd").new()
+		_keyboard.z_index = 110
+		add_child(_keyboard)
+		_keyboard.edited.connect(func(text: String) -> void:
+			if keyboard_purpose == "search":
+				Settings.library_query = text
+				_refresh_query_chip()
+				search_timer = SEARCH_DELAY
+			elif keyboard_purpose == "settings_search":
+				settings_search.set_query(text))
+		_keyboard.submitted.connect(_on_keyboard_submitted)
+		_keyboard.cancelled.connect(func() -> void:
+			if keyboard_purpose == "search" and Settings.library_query != query_before_edit:
+				_set_query(query_before_edit)
+			elif keyboard_purpose == "settings_search":
+				settings_search.set_query(query_before_edit)
+				settings_search.field.grab_focus())
+	return _keyboard
+
+
+func _get_discovery() -> Control:
+	if _discovery == null:
+		_discovery = load("res://scripts/radio_discovery.gd").new()
+		_discovery.visible = false
+		if _discovery_host != null:
+			_discovery_host.add_child(_discovery)
+			_discovery_host.move_child(_discovery, 0)
+		_discovery.keyboard_requested.connect(func(text: String) -> void:
+			keyboard_purpose = "radio_search"
+			keyboard.open("Find a radio station", text, "Station name"))
+		_discovery.link_requested.connect(_ask_link)
+		_discovery.results_changed.connect(func() -> void:
+			if Settings.library_source == Settings.LibrarySource.DISCOVER:
+				var scroll := file_scroll.scroll_vertical if not _discovery.directory.stations.is_empty() else 0
+				refresh_directory()
+				file_scroll.set_deferred("scroll_vertical", scroll))
+	return _discovery
 
 
 func _build_discovery() -> void:
-	discovery = preload("res://scripts/radio_discovery.gd").new()
-	discovery.visible = false
 	var content := VBoxContainer.new()
 	content.size_flags_horizontal = SIZE_EXPAND_FILL
 	content.add_theme_constant_override("separation", 12)
 	file_scroll.remove_child(file_list)
 	file_scroll.add_child(content)
-	content.add_child(discovery)
 	content.add_child(file_list)
-	discovery.keyboard_requested.connect(func(text: String) -> void:
-		keyboard_purpose = "radio_search"
-		keyboard.open("Find a radio station", text, "Station name"))
-	discovery.link_requested.connect(_ask_link)
-	discovery.results_changed.connect(func() -> void:
-		if Settings.library_source == Settings.LibrarySource.DISCOVER:
-			var scroll := file_scroll.scroll_vertical if not discovery.directory.stations.is_empty() else 0
-			refresh_directory()
-			file_scroll.set_deferred("scroll_vertical", scroll))
+	_discovery_host = content
+
+
+func _get_settings_search() -> Control:
+	if _settings_search == null:
+		_settings_search = load("res://scripts/settings_search.gd").new()
+		add_child(_settings_search)
+		_settings_search.keyboard_requested.connect(func() -> void:
+			keyboard_purpose = "settings_search"
+			query_before_edit = _settings_search.field.text
+			keyboard.open("Search settings", query_before_edit, "Part of a setting or action", true))
+		_settings_search.selected.connect(func(page: Control, target: Control, heading: Control) -> void:
+			_settings_search.expand_ancestors(target, page)
+			show_main()
+			show_page(page)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			if target.focus_mode == FOCUS_ALL:
+				target.grab_focus()
+			else:
+				_first_focusable(target)
+			page_scroll.scroll_vertical = int(maxf(heading.global_position.y - pages.global_position.y, 0.0)))
+	return _settings_search
 
 
 func _build_settings_search() -> void:
-	settings_search = preload("res://scripts/settings_search.gd").new()
-	add_child(settings_search)
-	settings_search.keyboard_requested.connect(func() -> void:
-		keyboard_purpose = "settings_search"
-		query_before_edit = settings_search.field.text
-		keyboard.open("Search settings", query_before_edit, "Part of a setting or action", true))
-	settings_search.selected.connect(func(page: Control, target: Control, heading: Control) -> void:
-		settings_search.expand_ancestors(target, page)
-		show_main()
-		show_page(page)
-		await get_tree().process_frame
-		await get_tree().process_frame
-		if target.focus_mode == FOCUS_ALL:
-			target.grab_focus()
-		else:
-			_first_focusable(target)
-		page_scroll.scroll_vertical = int(maxf(heading.global_position.y - pages.global_position.y, 0.0)))
 	var button := Button.new()
 	button.name = "SettingsSearch"
 	button.text = "Search"
@@ -1805,7 +1763,7 @@ func open_time_jump() -> bool:
 
 
 func _jump_to_time(text: String) -> void:
-	var target := TimeEntry.parse(text, player.stream_position, player.get_stream_length())
+	var target: float = load("res://scripts/time_entry.gd").parse(text, player.stream_position, player.get_stream_length())
 	if target < 0.0 or not time_jump_available():
 		status_requested.emit("Time not understood: %s" % text, false)
 		return
@@ -1834,28 +1792,6 @@ func _build_seek_extras() -> void:
 		var click := event as InputEventMouseButton
 		if click != null and click.pressed and click.button_index == MOUSE_BUTTON_LEFT:
 			open_time_jump())
-	previews = SeekPreviews.new()
-	add_child(previews)
-	previews.ready_for.connect(func(_path: String) -> void:
-		if get_viewport().render_target_update_mode != SubViewport.UPDATE_DISABLED and previews.request_owner == self and seek_bubble.visible and preview_time >= 0.0:
-			_show_bubble(preview_time, _slider_x(preview_time)))
-	scenes = SceneMarks.new()
-	add_child(scenes)
-	scenes.changed.connect(_refresh_marks)
-	marks = SeekMarks.new()
-	seek_slider.add_child(marks)
-	marks.mark_hovered.connect(func(time: float) -> void:
-		if seek_slider.editable and not seeking:
-			_show_bubble(time, _slider_x(time)))
-	marks.mark_selected.connect(func(time: float) -> void:
-		if seek_slider.editable and not seeking:
-			seek_edit_serial += 1
-			player.seek_to(time)
-			seek_slider.set_value_no_signal(time))
-	marks.mouse_entered.connect(func() -> void: marks_hover_active = true)
-	marks.mouse_exited.connect(func() -> void:
-		marks_hover_active = false
-		_maybe_hide_seek_bubble.call_deferred())
 	player.marks_changed.connect(_refresh_marks)
 	var time_parent := end_time_label.get_parent()
 	if time_parent != null:
@@ -1878,31 +1814,74 @@ func _build_seek_extras() -> void:
 	seek_bubble.remove_child(bubble_label)
 	seek_bubble.add_child(column)
 	preview_rect = TextureRect.new()
-	preview_rect.custom_minimum_size = Vector2(SeekPreviews.FRAME_SIZE)
+	preview_rect.custom_minimum_size = Vector2(352, 198)
 	preview_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	preview_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	preview_rect.mouse_filter = MOUSE_FILTER_IGNORE
 	preview_rect.visible = false
+	var seek_ctrl = load("res://scripts/vr_seek_controller.gd")
+	seek_ctrl.style_preview_rect(preview_rect)
+	seek_ctrl.attach_player_bar_pin(self)
 	column.add_child(preview_rect)
 	column.add_child(bubble_label)
 
 
-func _maybe_hide_seek_bubble() -> void:
+func _on_preview_ready(_path: String) -> void:
+	if get_viewport().render_target_update_mode != SubViewport.UPDATE_DISABLED and _previews != null and _previews.request_owner == self and seek_bubble.visible and preview_time >= 0.0:
+		_show_bubble(preview_time, _slider_x(preview_time))
+
+
+func _on_preview_cleared() -> void:
+	preview_rect.texture = null
+	preview_rect.visible = false
+
+
+func _on_mark_hovered(time: float) -> void:
+	if seek_slider.editable and not seeking:
+		_show_bubble(time, _slider_x(time))
+
+
+func _on_mark_selected(time: float) -> void:
+	if seek_slider.editable and not seeking:
+		seek_edit_serial += 1
+		player.seek_to(time)
+		seek_slider.set_value_no_signal(time)
+
+
+func _maybe_hide_seek_bubble(force := false) -> void:
 	if seeking or seek_hover_active or marks_hover_active:
+		seek_bubble_exit_at = 0
 		return
+	if not force and VpxTheme.is_vr() and seek_bubble.visible and _marks != null and _marks.near_pointer(pointer_position):
+		seek_bubble_exit_at = seek_bubble_exit_at if seek_bubble_exit_at > 0 else Time.get_ticks_msec() + 120
+		return
+	seek_bubble_exit_at = 0
 	seek_bubble.visible = false
-	previews.stop(self)
+	if _previews != null:
+		_previews.stop(self)
+
+
+func _get_scenes() -> Node:
+	if _scenes == null:
+		_scenes = load("res://scripts/scene_marks.gd").new()
+		add_child(_scenes)
+		_scenes.changed.connect(_refresh_marks)
+	return _scenes
 
 
 func _refresh_marks() -> void:
 	transport_marks_serial += 1
 	var has_media := player.playback != null
 	marks_length = player.get_stream_length() if has_media else 0.0
+	if not has_media and _marks == null:
+		return
 	var timed := has_media and not player.is_live()
-	if scenes != null:
-		scenes.prepare(player)
+	if has_media and not player.is_image():
+		_get_scenes().prepare(player)
+	elif _scenes != null:
+		_scenes.prepare(player)
 	var filter_segs: Array = player.marker_segments(player.marker_filter) if timed and not player.marker_filter.is_empty() else []
-	marks.show_marks(marks_length, _grabber_half(), player.chapters if has_media else [], player.bookmarks() if has_media else [], Vector2(player.loop_a, player.loop_b), player.session_start if timed else -1.0, player.jump_marks if timed else [], scenes.times if scenes != null else [], filter_segs)
+	marks.show_marks(marks_length, _grabber_half(), player.chapters if has_media else [], player.bookmarks() if has_media else [], Vector2(player.loop_a, player.loop_b), player.session_start if timed else -1.0, player.jump_marks if timed else [], _scenes.times if _scenes != null else [], filter_segs)
 
 
 func _open_search() -> void:
@@ -1972,7 +1951,7 @@ func _open_link(text: String) -> void:
 	if url.is_empty():
 		return
 	_clear_radio_queue()
-	if Network.plays_directly(url, VIDEO_EXTENSIONS):
+	if PerfHelpers.network_script().plays_directly(url, VIDEO_EXTENSIONS):
 		_set_playlist(PackedStringArray([url]), url)
 		open_media(url)
 		return
@@ -1989,13 +1968,13 @@ func _add_server(text: String) -> void:
 		if server.get("url", "") == clean:
 			_connect_share(clean)
 			return
-	servers.append({"name": Network.display_name(clean), "url": clean})
+	servers.append({"name": PerfHelpers.network_script().display_name(clean), "url": clean})
 	Settings.apply("network_servers", servers)
 	_connect_share(clean)
 
 
 func _normalized_url(text: String, share := false) -> String:
-	var result := Network.normalize_url(text, share)
+	var result: Dictionary = PerfHelpers.network_script().normalize_url(text, share)
 	if not result["ok"]:
 		_network_feedback(result["error"], false)
 		return ""
@@ -2004,14 +1983,16 @@ func _normalized_url(text: String, share := false) -> String:
 
 func _connect_share(url: String) -> void:
 	cancel_disc_open()
-	var waiting := network.is_mounting()
+	var waiting: bool = network.is_mounting()
 	player.cancel_open()
 	resolving_path = ""
-	web.cancel()
+	if _web != null:
+		_web.cancel()
 	recovery.begin(url, {}, "share")
 	recovery.mount_source = url
 	recovery.stage("Waiting for the previous connection attempt…" if waiting else "Connecting to network share…")
-	network_status = "Connecting to %s…" % Network.display_name(Network.strip_password(url))
+	var net_cls := PerfHelpers.network_script()
+	network_status = "Connecting to %s…" % net_cls.display_name(net_cls.strip_password(url))
 	network.mount(url)
 	if Settings.library_source == Settings.LibrarySource.NETWORK:
 		refresh_directory()
@@ -2041,6 +2022,7 @@ func navigate_library_up() -> bool:
 
 
 func _build_cheat_sheet() -> void:
+	var chip_style := VpxTheme.flat(VpxTheme.RAISED, 8, 10, 2)
 	for entry in CHEAT_SHEET:
 		var keys := HBoxContainer.new()
 		keys.add_theme_constant_override("separation", 6)
@@ -2051,7 +2033,7 @@ func _build_cheat_sheet() -> void:
 				plus.theme_type_variation = &"Hint"
 				keys.add_child(plus)
 			var chip := PanelContainer.new()
-			chip.add_theme_stylebox_override("panel", VpxTheme.flat(VpxTheme.RAISED, 8, 10, 2))
+			chip.add_theme_stylebox_override("panel", chip_style)
 			var label := Label.new()
 			label.text = part
 			label.add_theme_font_size_override("font_size", 20)
@@ -2111,8 +2093,9 @@ func _decorate() -> void:
 
 
 func _sync() -> void:
+	if not was_active and PerfHelpers.viewport_disabled(self):
+		return
 	_apply_accessibility()
-	clock_label.visible = Settings.show_clock
 	sync_logo.modulate = VpxTheme.ACCENT
 	_refresh_rail_style()
 	_sync_rail_mode()
@@ -2120,14 +2103,9 @@ func _sync() -> void:
 		var index := SPEEDS.find(Settings.playback_speed)
 		speed_button.select(maxi(index, 0))
 	fov_row.visible = Settings.projection == Settings.ProjectionMode.FISHEYE
-	if not calibration_rows.is_empty():
-		calibration_rows["equirect_fov"].visible = Settings.projection == Settings.ProjectionMode.EQUIRECT_180
-		calibration_rows["lens_k1"].visible = Settings.projection == Settings.ProjectionMode.FISHEYE
-		calibration_rows["lens_k2"].visible = Settings.projection == Settings.ProjectionMode.FISHEYE
-		calibration_rows["eye_roll"].visible = Settings.stereo != Settings.Stereo.MONO
+	PerfHelpers.sync_ui_calibration(calibration_rows)
 	_refresh_integrations()
 	_refresh_audio_info()
-	_refresh_photo_source_note()
 	sync_screen_section.visible = Settings.projection == Settings.ProjectionMode.FLAT
 	var flat_photo := player.is_image() and Settings.projection == Settings.ProjectionMode.FLAT
 	spirit_level_section.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
@@ -2165,7 +2143,9 @@ func _sync() -> void:
 		_refresh_now_playing()
 	Tooltips.set_text(shuffle_button, ("Disable" if Settings.shuffle else "Enable") + " shuffled playback (S)")
 	Tooltips.set_text(mute_button, ("Unmute" if Settings.muted or Settings.volume == 0 else "Mute") + " (M) · Wheel or thumbstick adjusts volume; right-click toggles mute")
-	Tooltips.set_text(sync_reset_angles, "Reset photo pan" if Settings.projection == Settings.ProjectionMode.FLAT and (player.is_image() or Settings.flat_video_pan) else "Reset yaw, pitch and roll to defaults")
+	var flat_video := Settings.projection == Settings.ProjectionMode.FLAT and not player.is_image()
+	var pan_only := Settings.projection == Settings.ProjectionMode.FLAT and (player.is_image() or (VpxTheme.is_vr() and Settings.flat_video_pan))
+	Tooltips.set_text(sync_reset_angles, "Reset photo pan" if pan_only else ("Reset orientation and pan" if flat_video and not VpxTheme.is_vr() else "Reset yaw, pitch and roll to defaults"))
 	shuffle_button.set_pressed_no_signal(Settings.shuffle)
 	mute_button.set_pressed_no_signal(Settings.muted)
 	mute_button.icon = VpxTheme.icon("volume_off" if Settings.muted or Settings.volume == 0 else "volume")
@@ -2187,7 +2167,10 @@ func _sync() -> void:
 	sync_grid_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.GRID)
 	sync_list_button.set_pressed_no_signal(Settings.library_view == Settings.LibraryView.LIST)
 	var discovering := Settings.library_source == Settings.LibrarySource.DISCOVER
-	discovery.visible = discovering
+	if discovering:
+		discovery.visible = true
+	elif _discovery != null:
+		_discovery.visible = false
 	search_button.visible = not discovering
 	if filter_option != null:
 		filter_option.visible = not discovering
@@ -2235,7 +2218,13 @@ func _connect_controls() -> void:
 	%SubtitleButton.pressed.connect(func() -> void: open_quick(QUICK_SUBTITLE_TAB))
 	%ResetPicture.pressed.connect(func() -> void: Settings.reset(PackedStringArray(PICTURE_SETTINGS)))
 	%ResetAngles.pressed.connect(func() -> void:
-		Settings.reset(PackedStringArray(PAN_SETTINGS if Settings.projection == Settings.ProjectionMode.FLAT and (player.is_image() or Settings.flat_video_pan) else ANGLE_SETTINGS)))
+		var flat := Settings.projection == Settings.ProjectionMode.FLAT
+		if flat and (player.is_image() or (VpxTheme.is_vr() and Settings.flat_video_pan)):
+			Settings.reset(PackedStringArray(PAN_SETTINGS))
+		elif flat and not VpxTheme.is_vr():
+			Settings.reset(PackedStringArray(ANGLE_SETTINGS + PAN_SETTINGS))
+		else:
+			Settings.reset(PackedStringArray(ANGLE_SETTINGS)))
 	mute_button.toggled.connect(func(on: bool) -> void:
 		Settings.apply("muted", on)
 		if not on and Settings.volume == 0:
@@ -2268,41 +2257,17 @@ func _connect_controls() -> void:
 func _process(delta: float) -> void:
 	var active: bool = get_viewport().render_target_update_mode != SubViewport.UPDATE_DISABLED
 	if active and not was_active:
-		_refresh_cards()
-		show_main()
-		if Settings.rail_collapsed:
-			rail_open = false
-			rail_suppressed = false
-			rail_hover_time = 0.0
-			rail_away_time = 0.0
-			rail_width = _rail_collapsed_width()
-			_layout_rail()
-	was_active = active
+		was_active = true
+		PerfHelpers.on_ui_opened(self)
+	else:
+		was_active = active
 	if not active:
 		return
 	spirit_level_section.visible = SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT)
 	_update_rail(delta)
 	_update_scroll_bars(delta)
 	_update_transport()
-	clock_timer += delta
-	if clock_timer >= 1.0:
-		clock_timer = 0.0
-		_update_clock()
-	stats_timer += delta
-	if stats_timer >= STATS_INTERVAL:
-		stats_timer = 0.0
-		_update_stats()
-	_update_fling(delta)
-	_update_scan_hint()
-	_update_refocus()
-	if search_timer >= 0.0:
-		search_timer -= delta
-		if search_timer < 0.0:
-			refresh_directory()
-	if prioritize_timer >= 0.0:
-		prioritize_timer -= delta
-		if prioritize_timer < 0.0:
-			MediaInfo.prioritize(_visible_paths())
+	PerfHelpers.tick_ui_timers(self, delta, STATS_INTERVAL)
 
 
 func _update_clock() -> void:
@@ -2375,6 +2340,8 @@ func _update_transport() -> void:
 	%ForwardButton.disabled = not player.can_seek()
 	if seeking:
 		_show_bubble(seek_slider.value, _slider_x(seek_slider.value))
+	elif seek_bubble_exit_at > 0 and (Time.get_ticks_msec() >= seek_bubble_exit_at or _marks == null or not _marks.near_pointer(pointer_position)):
+		_maybe_hide_seek_bubble(true)
 	if not is_equal_approx(length, marks_length):
 		_refresh_marks()
 
@@ -2422,7 +2389,7 @@ func _on_seek_hover(event: InputEvent) -> void:
 	var motion := event as InputEventMouseMotion
 	if motion == null or seeking or not seek_slider.editable:
 		return
-	var near := marks.mark_at(motion.position)
+	var near: float = marks.mark_at(motion.position)
 	if near >= 0.0:
 		_show_bubble(near, _slider_x(near))
 		return
@@ -2503,21 +2470,6 @@ func set_haptic_note(active: bool, vibrates: bool) -> void:
 		%HoverHapticsHint.text = "This controller has no vibration, so the buzz does nothing."
 
 
-func _refresh_photo_source_note() -> void:
-	var path := player.current_path
-	if not player.is_image():
-		photo_note_for = ""
-		%FormatHint.text = "Auto-detect reads the format from the filename and the alpha mask from the picture. A format you pick by hand is remembered for that video. Load from switches a 360° photo only when the folder has both one image and six cube faces."
-		return
-	if photo_note_for == path:
-		%FormatHint.text = photo_note
-		return
-	photo_note_for = path
-	var both := PanoramaFiles.cube_faces(path).size() == PanoramaFiles.CUBE_ORDER.size() and not PanoramaFiles.equirect_for(path).is_empty()
-	photo_note = "Load from switches this photo between the single 360° image and the six cube faces." if both else "This photo has only one source, so Load from does not change the picture."
-	%FormatHint.text = photo_note
-
-
 func _on_seek_value(value: float) -> void:
 	if updating_slider:
 		return
@@ -2539,7 +2491,8 @@ func _on_seek_ended(changed: bool) -> void:
 	seek_edit_serial += 1
 	seeking = false
 	seek_bubble.visible = false
-	previews.stop(self)
+	if _previews != null:
+		_previews.stop(self)
 	if changed and seek_slider.editable and seek_media_serial == player.open_serial:
 		player.seek_to(seek_slider.value)
 
@@ -2646,9 +2599,14 @@ func _on_opened(path: String) -> void:
 		_request_playlist(path)
 	elif Settings.shuffle and shuffle.members.has(entry):
 		shuffle.visit(entry)
+	if player.is_image() and player.is_rapid_browse():
+		now_path = path
+		player.prefetch_images(_neighbor_images(path), true)
+		return
 	Settings.apply("last_file", path)
 	var previous := now_path
-	previews.clear()
+	if _previews != null:
+		_previews.clear()
 	preview_rect.texture = null
 	preview_rect.visible = false
 	_sync()
@@ -2662,6 +2620,21 @@ func _on_opened(path: String) -> void:
 		MediaInfo.request(path)
 	_refresh_marks()
 	player.prefetch_images(_neighbor_images(path) if player.is_image() else PackedStringArray())
+	_refresh_audio_info()
+
+
+func flush_rapid_open(path: String) -> void:
+	if path.is_empty() or path != player.current_path:
+		return
+	Library.mark_played(path)
+	Settings.apply("last_file", path)
+	_sync()
+	_refresh_now_playing()
+	_highlight_current()
+	if not path.contains("://") and path.get_extension().to_lower() != "iso":
+		MediaInfo.request(path)
+	_refresh_marks()
+	player.prefetch_images(_neighbor_images(path) if player.is_image() else PackedStringArray(), false)
 	_refresh_audio_info()
 
 
@@ -2683,8 +2656,9 @@ func _refresh_now_playing() -> void:
 		now_title.text += "  ·  " + music_label()
 	Tooltips.set_text(now_title, now_title.text + "\nClick to show in Library")
 	var texture := MediaInfo.thumbnail(now_path)
-	if player.is_music_mode() and player.radio.artwork != null:
-		texture = player.radio.artwork
+	var r: Node = player._radio
+	if player.is_music_mode() and r != null and r.artwork != null:
+		texture = r.artwork
 	now_thumb.custom_minimum_size = Vector2(40, 40) if player.is_music_mode() else Vector2(64, 36)
 	now_thumb.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED if player.is_music_mode() else TextureRect.STRETCH_SCALE
 	(now_thumb.material as ShaderMaterial).set_shader_parameter("size", now_thumb.custom_minimum_size)
@@ -3137,9 +3111,10 @@ func music_label() -> String:
 	if path.is_empty():
 		return ""
 	var name := MediaCard.pretty_name(path)
-	if player.radio.path == path and not str(player.radio.metadata.get("title", "")).is_empty():
-		var artist := str(player.radio.metadata.get("artist", ""))
-		return (artist + " — " if not artist.is_empty() else "") + str(player.radio.metadata["title"])
+	var r: Node = player._radio
+	if r != null and r.path == path and not str(r.metadata.get("title", "")).is_empty():
+		var artist := str(r.metadata.get("artist", ""))
+		return (artist + " — " if not artist.is_empty() else "") + str(r.metadata["title"])
 	if music_playlist.is_empty():
 		return name
 	var index: int = music_playlist_index.get(path, -1)
@@ -3258,25 +3233,7 @@ func _next_entry(entry: String) -> String:
 
 
 func _neighbor_images(path: String) -> PackedStringArray:
-	var entry := _entry_for(path)
-	var index: int = playlist_index.get(entry, -1)
-	var neighbors := PackedStringArray()
-	prefetch_sets.clear()
-	if index < 0 or playlist.size() < 2:
-		return neighbors
-	var candidates := [shuffle.peek_next(), shuffle.peek_previous()] if Settings.shuffle else [playlist[wrapi(index + 1, 0, playlist.size())], playlist[wrapi(index - 1, 0, playlist.size())]]
-	for candidate: String in candidates:
-		var neighbor := candidate
-		if candidate.ends_with("/"):
-			var folder := candidate.trim_suffix("/")
-			if not folder_covers.has(folder):
-				prefetch_sets[folder] = true
-				scanner.cover(folder)
-				continue
-			neighbor = folder_covers[folder].get("cover", "")
-		if not neighbor.is_empty() and neighbor != path and PanoramaFiles.is_image(neighbor) and neighbor.get_extension().to_lower() not in PanoramaFiles.HDR_EXTENSIONS and neighbor not in neighbors:
-			neighbors.append(neighbor)
-	return neighbors
+	return PanoramaStepper.neighbor_images(self, path, pending_direction, player.is_rapid_browse(), Settings.shuffle)
 
 
 func _highlight_current() -> void:
@@ -3458,7 +3415,7 @@ func _on_cover_found(path: String, cover: Dictionary) -> void:
 			pending_entry = ""
 			open_media(cover["cover"])
 	elif prefetch_sets.has(path) and player.is_image():
-		player.prefetch_images(_neighbor_images(player.current_path))
+		player.prefetch_images(_neighbor_images(player.current_path), player.is_rapid_browse())
 	if cover.is_empty() or not cards.has(path):
 		return
 	var card: Button = cards[path]
@@ -3525,12 +3482,14 @@ func _apply_folder_scroll() -> void:
 		return
 	var serial := paths_serial
 	for frame in 300:
-		await get_tree().process_frame
-		if serial != paths_serial:
+		if not is_inside_tree():
 			return
-		if not folder_grid.is_empty() or not media_grid.is_empty():
+		await get_tree().process_frame
+		if not is_inside_tree() or serial != paths_serial:
+			return
+		if scan_started_msec < 0 and (not folder_grid.is_empty() or not media_grid.is_empty()):
 			break
-	if serial != paths_serial:
+	if serial != paths_serial or scan_started_msec >= 0:
 		return
 	var value := pending_folder_scroll
 	pending_folder_scroll = -1
@@ -3551,7 +3510,7 @@ func open_dropped(paths: PackedStringArray) -> String:
 			folder = path if folder.is_empty() else folder
 		elif extension in MediaTracks.SUBTITLE_EXTENSIONS:
 			subtitle = path if subtitle.is_empty() else subtitle
-		elif media.is_empty() and FileAccess.file_exists(path) and (extension in VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ArchiveFiles.ARCHIVE_EXTENSIONS or PanoramaFiles.is_image(path)):
+		elif media.is_empty() and FileAccess.file_exists(path) and (extension in VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ARCHIVE_EXTENSIONS or PanoramaFiles.is_image(path)):
 			media = path
 	if not media.is_empty():
 		if Settings.library_source != Settings.LibrarySource.FOLDER or directory != media.get_base_dir():
@@ -3574,12 +3533,12 @@ func open_file_picker() -> bool:
 	if is_instance_valid(open_picker) and not open_picker.is_queued_for_deletion():
 		return true
 	var patterns := PackedStringArray()
-	for extension: String in VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ArchiveFiles.ARCHIVE_EXTENSIONS + PanoramaFiles.IMAGE_EXTENSIONS + MediaTracks.SUBTITLE_EXTENSIONS:
+	for extension: String in VIDEO_EXTENSIONS + VPXPlayer.AUDIO_EXTENSIONS + DISC_EXTENSIONS + ARCHIVE_EXTENSIONS + PanoramaFiles.IMAGE_EXTENSIONS + MediaTracks.SUBTITLE_EXTENSIONS:
 		patterns.append("*." + extension)
 	var start := directory if DirAccess.dir_exists_absolute(directory) else OS.get_system_dir(OS.SYSTEM_DIR_MOVIES)
 	if start.is_empty():
 		start = PlatformPaths.home()
-	open_picker = QuickPanel.SubtitleFilePicker.new()
+	open_picker = load("res://scripts/quick_panel.gd").SubtitleFilePicker.new()
 	add_child(open_picker)
 	open_picker.configure(start, PackedStringArray([",".join(patterns) + "; Media and subtitles"]), "Open media", "Open")
 	open_picker.file_selected.connect(func(path: String) -> void:
@@ -3600,7 +3559,7 @@ func _sync_panorama_scene() -> void:
 	var active := Settings.background == Settings.Background.PANORAMA
 	var path := Settings.scene_panorama_path.strip_edges()
 	var has_path := not path.is_empty()
-	var is_hdr := (panorama_scene != null and panorama_scene.is_hdr) or path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	var is_hdr: bool = (panorama_scene != null and panorama_scene.is_hdr) or path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
 	sync_panorama_row.visible = active
 	sync_panorama_clear.visible = active and has_path
 	sync_panorama_exposure.visible = active and has_path and is_hdr
@@ -3624,7 +3583,7 @@ func open_panorama_picker() -> bool:
 	var start := current_dir if not current_dir.is_empty() and DirAccess.dir_exists_absolute(current_dir) else (directory if DirAccess.dir_exists_absolute(directory) else OS.get_system_dir(OS.SYSTEM_DIR_PICTURES))
 	if start.is_empty() or not DirAccess.dir_exists_absolute(start):
 		start = PlatformPaths.home()
-	panorama_picker = QuickPanel.SubtitleFilePicker.new()
+	panorama_picker = load("res://scripts/quick_panel.gd").SubtitleFilePicker.new()
 	add_child(panorama_picker)
 	panorama_picker.configure(start, PackedStringArray([",".join(patterns) + "; Panoramas, HDRI and EXR"]), "Choose scene image", "Use")
 	panorama_picker.file_selected.connect(func(path: String) -> void:
@@ -3716,9 +3675,9 @@ func show_recent() -> void:
 func _select_source(source: int) -> void:
 	if Settings.library_source == source:
 		return
-	if source != Settings.LibrarySource.DISCOVER and discovery.directory.busy:
-		discovery.directory.cancel()
-		discovery.directory.started = false
+	if source != Settings.LibrarySource.DISCOVER and _discovery != null and _discovery.directory.busy:
+		_discovery.directory.cancel()
+		_discovery.directory.started = false
 	Settings.apply("library_source", source)
 	if source == Settings.LibrarySource.RECENT and Settings.library_sort == Settings.LibrarySort.NAME:
 		Settings.apply("library_sort", Settings.LibrarySort.LAST_WATCHED)
@@ -3887,7 +3846,7 @@ func _show_scan(result: Dictionary) -> void:
 		directory = result["path"]
 		_build_crumbs()
 		up_button.disabled = _is_root(directory)
-	if result["kind"] == "folder":
+	if result["kind"] == "folder" and done:
 		directory_fallbacks = false
 		Library.mark_folder_visited(directory)
 		Settings.apply("last_directory", directory)
@@ -4203,13 +4162,13 @@ func _list_network() -> void:
 		var title := MediaCard.pretty_name(url)
 		if not _wanted(url, title):
 			continue
-		_queue_item(url, false, title, "Opened link  ·  " + Network.strip_password(url), "link")
+		_queue_item(url, false, title, "Opened link  ·  " + PerfHelpers.network_script().strip_password(url), "link")
 		link_count += 1
 	for i in Settings.network_servers.size():
 		var server: Dictionary = Settings.network_servers[i]
 		if not _query_matches(server.get("url", ""), server.get("name", "")):
 			continue
-		_queue_item("server:%d" % i, true, server.get("name", ""), ("Tap to remove  ·  " if removing_servers else "") + Network.strip_password(server.get("url", "")), "trash" if removing_servers else "network")
+		_queue_item("server:%d" % i, true, server.get("name", ""), ("Tap to remove  ·  " if removing_servers else "") + PerfHelpers.network_script().strip_password(server.get("url", "")), "trash" if removing_servers else "network")
 		count += 1
 	for i in network.media_servers.size():
 		var server: Dictionary = network.media_servers[i]
@@ -4225,7 +4184,7 @@ func _list_network() -> void:
 	if network.media_servers.is_empty() and not network.is_searching() and not network.get_meta("scanned", false):
 		network.set_meta("scanned", true)
 		network.discover()
-		get_tree().create_timer(Network.SEARCH_SECONDS + 0.2).timeout.connect(func() -> void:
+		get_tree().create_timer(float(PerfHelpers.network_script().SEARCH_SECONDS) + 0.2).timeout.connect(func() -> void:
 			if Settings.library_source == Settings.LibrarySource.NETWORK and dlna_stack.is_empty():
 				refresh_directory())
 
@@ -4274,7 +4233,7 @@ func _list_media_server() -> void:
 
 func _item_context(item: Dictionary) -> String:
 	var parts := PackedStringArray()
-	var seconds := Network.parse_duration(item.get("duration", ""))
+	var seconds: float = PerfHelpers.network_script().parse_duration(item.get("duration", ""))
 	if seconds > 0.0:
 		parts.append(MediaInfo.duration_text(seconds))
 	if not item.get("resolution", "").is_empty():
@@ -4381,14 +4340,23 @@ func _flush_items() -> void:
 
 
 func _build_card(key: String, parent: VirtualGrid) -> Control:
-	var card: Button = MediaCard.new()
-	parent.add_child(card)
 	var is_dir := parent == folder_grid
 	var meta: Dictionary = item_meta.get(key, {})
 	var scanned := meta.is_empty()
 	var context: String = meta.get("context", "")
 	if scanned and ((Settings.library_flat_view and Settings.library_source == Settings.LibrarySource.FOLDER) or not Settings.library_query.strip_edges().is_empty()):
 		context = _relative_dir(key.get_base_dir())
+	var recycled: Control = parent.pop_recycled() if not is_dir and not meta.has("station") else null
+	if recycled != null:
+		recycled.plain = _is_virtual(key)
+		recycled.online_quality = meta.get("station", {})
+		recycled.rebind_card(key, meta.get("title", ""), context, meta.get("icon", ""))
+		cards[key] = recycled
+		if not _is_virtual(key): _track_cover(key, recycled)
+		_sync_card_playback(recycled)
+		return recycled
+	var card: Button = MediaCard.new()
+	parent.add_child(card)
 	card.plain = _is_virtual(key)
 	card.online_quality = meta.get("station", {})
 	card.setup(key, is_dir, parent.layout, _click_allowed, meta.get("title", ""), context, meta.get("icon", ""), folder_covers.get(key, {}) if is_dir else {})
@@ -4404,8 +4372,8 @@ func _build_card(key: String, parent: VirtualGrid) -> Control:
 	card.context_requested.connect(_show_card_menu.bind(card))
 	card.rate_requested.connect(open_rating_picker)
 	card.toggled.connect(func(_on: bool) -> void: _highlight_current())
-	if previews != null:
-		card.set_preview_source(previews)
+	if _previews != null:
+		card.set_preview_source(_previews)
 	cards[key] = card
 	if is_dir and scanned and not folder_covers.has(key):
 		scanner.cover(key)
@@ -4419,7 +4387,7 @@ func _track_cover(key: String, card: Button) -> void:
 	var media: String = card.media_path()
 	if media.is_empty():
 		return
-	if media.get_extension().to_lower() in DISC_EXTENSIONS or media.get_extension().to_lower() in ArchiveFiles.ARCHIVE_EXTENSIONS:
+	if media.get_extension().to_lower() in DISC_EXTENSIONS or media.get_extension().to_lower() in ARCHIVE_EXTENSIONS:
 		return
 	MediaInfo.request(media)
 	if media != key:
@@ -4461,7 +4429,7 @@ func _is_virtual(path: String) -> bool:
 
 func _on_item_activated(path: String, is_dir: bool) -> void:
 	cancel_disc_open()
-	if path.get_extension().to_lower() in ArchiveFiles.ARCHIVE_EXTENSIONS:
+	if path.get_extension().to_lower() in ARCHIVE_EXTENSIONS:
 		_open_archive(path)
 		return
 	disc_status = ""
@@ -4533,24 +4501,24 @@ func cancel_disc_open() -> void:
 			recovery.hide()
 
 
-func _disc_current(job: DiscImage, serial: int) -> bool:
+func _disc_current(job: Node, serial: int) -> bool:
 	return disc_job == job and serial == sacd_serial and not job.cancelled
 
 
-func _finish_disc(job: DiscImage) -> void:
+func _finish_disc(job: Node) -> void:
 	if disc_job == job:
 		disc_job = null
 	job.queue_free()
 
 
 func _open_disc(path: String, extra: Dictionary) -> void:
-	var job := DiscImage.new()
+	var job: Node = load("res://scripts/disc_image.gd").new()
 	add_child(job)
 	disc_job = job
 	var serial := sacd_serial
 	recovery.begin(path, extra, "disc")
 	recovery.stage("Reading disc image…")
-	var inspected := await job.inspect(path)
+	var inspected: Dictionary = await job.inspect(path)
 	if not _disc_current(job, serial):
 		_finish_disc(job)
 		return
@@ -4586,7 +4554,7 @@ func _open_disc(path: String, extra: Dictionary) -> void:
 		_set_playlist(PackedStringArray([path]), path)
 		return
 	recovery.stage("Mounting disc image…")
-	var mounted := await job.mount(path)
+	var mounted: Dictionary = await job.mount(path)
 	if not _disc_current(job, serial):
 		_finish_disc(job)
 		return
@@ -4609,14 +4577,14 @@ func _exit_tree() -> void:
 func _on_archive_member_selected(id: int) -> void:
 	if id < 0 or id >= archive_members.size() or archive_path.is_empty():
 		return
-	var uri := ArchiveFiles.stream_uri(archive_path, archive_members[id])
+	var uri: String = load("res://scripts/archive_files.gd").stream_uri(archive_path, archive_members[id])
 	_set_playlist(PackedStringArray([uri]), uri)
 	open_media(uri)
 
 
 func _open_archive(path: String) -> void:
 	archive_path = path
-	archive_members = ArchiveFiles.media_members(path)
+	archive_members = load("res://scripts/archive_files.gd").media_members(path)
 	archive_popup.clear()
 	for i in archive_members.size():
 		archive_popup.add_item(archive_members[i].get_file(), i)
@@ -4645,7 +4613,7 @@ func _on_sacd_area_selected(id: int) -> void:
 	for entry in entries:
 		var title := str(entry)
 		var virtual_path := "/%s/%s/%s" % [album, area_name, title]
-		tracks.append(DiscImage.sacd_track_uri(path, virtual_path, title))
+		tracks.append(load("res://scripts/disc_image.gd").sacd_track_uri(path, virtual_path, title))
 	if tracks.is_empty():
 		disc_status = "No tracks found in this SACD area"
 		refresh_directory()
@@ -4844,7 +4812,7 @@ func _make_focusable(node: Variant, recursive := true) -> void:
 	if not is_instance_valid(node) or not node is Control or not (node == self or is_ancestor_of(node)):
 		return
 	var control := node as Control
-	if keyboard != null and keyboard.is_ancestor_of(control):
+	if _keyboard != null and _keyboard.is_ancestor_of(control):
 		return
 	var parent := control.get_parent()
 	while parent != self and parent != null:
@@ -4860,7 +4828,7 @@ func _make_focusable(node: Variant, recursive := true) -> void:
 
 func handle_key(event: InputEventKey) -> bool:
 	var modal_picker: Control
-	var candidates: Array = [recovery.picker if recovery != null else null, backup_picker, open_picker, panorama_picker, quick.picker]
+	var candidates: Array = [_recovery.picker if _recovery != null else null, backup_picker, open_picker, panorama_picker, _quick.picker if _quick != null else null]
 	for candidate: Variant in candidates:
 		if is_instance_valid(candidate) and candidate.visible and not candidate.is_queued_for_deletion():
 			modal_picker = candidate
@@ -4877,30 +4845,31 @@ func handle_key(event: InputEventKey) -> bool:
 			if is_instance_valid(modal_picker) and modal_picker.visible and not modal_picker.is_queued_for_deletion():
 				modal_picker.contain_focus()
 		return true
-	if recovery != null and recovery.visible:
-		if event.pressed and event.keycode == KEY_ESCAPE:
-			recovery.cancel()
-		else:
-			_forward(event)
-		return true
 	if not event.pressed:
 		if forwarded_keys.erase(event.keycode):
 			get_viewport().push_input(event)
 			return true
 		return false
 	var focus := get_viewport().gui_get_focus_owner()
-	if keyboard != null and keyboard.visible:
+	if _keyboard != null and _keyboard.visible:
 		if event.keycode == KEY_ESCAPE:
-			keyboard.cancel()
+			_keyboard.cancel()
 		elif event.keycode != KEY_TAB:
 			_forward(event)
 		return true
-	if settings_search.visible:
+	if _settings_search != null and _settings_search.visible:
 		if event.keycode == KEY_ESCAPE:
-			settings_search.close()
+			_settings_search.close()
 		else:
 			_forward(event)
 		return true
+	if _recovery != null and _recovery.visible:
+		if event.keycode == KEY_ESCAPE:
+			_recovery.dismiss_or_cancel()
+			return true
+		if _recovery.has_focus_inside() and not (event.ctrl_pressed or event.meta_pressed):
+			_forward(event)
+			return true
 	if focus is LineEdit:
 		if event.keycode == KEY_ESCAPE:
 			focus.release_focus()
@@ -4912,7 +4881,7 @@ func handle_key(event: InputEventKey) -> bool:
 	var ctrl := event.ctrl_pressed or event.meta_pressed
 	match event.keycode:
 		KEY_ESCAPE:
-			if quick.visible:
+			if _quick != null and _quick.visible:
 				show_main()
 				return true
 			return false
@@ -4920,7 +4889,7 @@ func handle_key(event: InputEventKey) -> bool:
 			step_page(-1 if event.shift_pressed else 1)
 			return true
 		KEY_BACKSPACE:
-			if not %Library.visible or quick.visible:
+			if not %Library.visible or (_quick != null and _quick.visible):
 				return false
 			refocus_key = directory if Settings.library_source == Settings.LibrarySource.FOLDER else ""
 			refocus = true
@@ -5013,11 +4982,11 @@ func reveal_current() -> bool:
 
 
 func _update_refocus() -> void:
-	if recovery != null and recovery.visible:
+	if _recovery != null and _recovery.visible and _recovery.has_focus_inside():
 		return
 	if not refocus:
 		return
-	if not %Library.visible or quick.visible:
+	if not %Library.visible or (_quick != null and _quick.visible):
 		refocus = false
 		reveal_pending = false
 		return
@@ -5038,8 +5007,8 @@ func _focus_control(control: Control) -> void:
 
 
 func _focus_start() -> void:
-	if quick.visible:
-		_first_focusable(quick)
+	if _quick != null and _quick.visible:
+		_first_focusable(_quick)
 		return
 	if %Library.visible:
 		var start := _library_start()
@@ -5142,7 +5111,7 @@ func _input(event: InputEvent) -> void:
 		rail_key_nav = true
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		pointer_held = event.pressed
-	if not %Library.visible or settings_search.visible or keyboard.visible:
+	if not %Library.visible or (_settings_search != null and _settings_search.visible) or (_keyboard != null and _keyboard.visible):
 		return
 	var button := event as InputEventMouseButton
 	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
@@ -5218,50 +5187,19 @@ func _network_feedback(message: String, busy: bool) -> void:
 		refresh_directory()
 
 
+func _get_media_rename() -> Node:
+	if _media_rename == null:
+		_media_rename = load("res://scripts/media_rename.gd").new()
+		_media_rename.player = player
+		_media_rename.ui = self
+		add_child(_media_rename)
+	return _media_rename
+
+
 func _build_media_rename() -> void:
-	media_rename = load("res://scripts/media_rename.gd").new()
-	media_rename.player = player
-	media_rename.ui = self
-	add_child(media_rename)
-	var rows := Rows.collapsible_section(pages.get_node("Format"), "Rename from current format", false)
-	rename_name = LineEdit.new()
-	rename_name.custom_minimum_size.y = VpxTheme.row_height()
-	rename_name.placeholder_text = "Proposed filename"
-	rows.add_child(rename_name)
-	var actions := HBoxContainer.new()
-	actions.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	rows.add_child(actions)
-	var edit_name := _action_button("Edit name", "keyboard")
-	edit_name.theme_type_variation = &"Button"
-	edit_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	edit_name.pressed.connect(func() -> void:
-		keyboard_purpose = "rename_media"
-		keyboard.open("Edit proposed filename", rename_name.text, "Keep format tags and extension"))
-	actions.add_child(edit_name)
-	rename_button = _action_button("Rename file", "format")
-	rename_button.theme_type_variation = &"Button"
-	rename_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	Tooltips.set_text(rename_button, "Rename this local file and matching subtitle sidecars using the proposed filename")
-	rename_button.pressed.connect(func() -> void:
-		rename_button.disabled = true
-		var result: Dictionary = await media_rename.rename_current(rename_name.text)
-		_refresh_rename()
-		rename_status.text = ("Renamed: " + result.get("name", rename_name.text)) if result["ok"] else result["error"])
-	actions.add_child(rename_button)
-	var undo := _action_button("Undo rename", "reset")
-	undo.theme_type_variation = &"Button"
-	undo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	undo.pressed.connect(func() -> void:
-		var result: Dictionary = await media_rename.undo()
-		_refresh_rename()
-		rename_status.text = "Rename undone" if result["ok"] else result["error"])
-	actions.add_child(undo)
-	rename_status = Rows.hint(rows, "")
-	rename_name.text_changed.connect(_validate_rename_name)
-	Rows.hint(rows, "Renames one local file and matching subtitle sidecars. Saved picture choices stay with the file; embedded metadata still takes precedence in other players.")
-	player.opened.connect(func(_path: String) -> void: _refresh_rename())
-	Settings.changed.connect(_refresh_rename)
-	_refresh_rename()
+	if FileAccess.file_exists("user://rename-transaction.cfg"):
+		_get_media_rename()
+	Rows.lazy_collapsible(pages.get_node("Format"), "Rename from current format", Rows.lazy_ui(&"build_media_rename", self))
 
 
 func _validate_rename_name(text: String) -> void:
@@ -5278,7 +5216,7 @@ func _validate_rename_name(text: String) -> void:
 
 
 func _refresh_rename() -> void:
-	if media_rename.busy:
+	if rename_name == null or media_rename.busy or (not was_active and PerfHelpers.viewport_disabled(self)):
 		return
 	var proposal: Dictionary = media_rename.proposal()
 	rename_name.text = proposal.get("name", "")
@@ -5287,14 +5225,7 @@ func _refresh_rename() -> void:
 
 
 func _build_view_profiles() -> void:
-	var rows := Rows.collapsible_section(pages.get_node("System"), "Viewing profiles", false)
-	var controls = load("res://scripts/profile_controls.gd").new()
-	controls.manager = true
-	controls.name_requested.connect(func(renaming: bool) -> void:
-		keyboard_purpose = "profile_rename" if renaming else "profile_save"
-		var entry: Dictionary = Settings.profiles.find_entry(Settings.profiles.active)
-		keyboard.open("Rename viewing profile" if renaming else "Save viewing profile", entry.get("name", "") if renaming else "", "Lying down · 3D viewing · Flat viewing"))
-	rows.add_child(controls)
+	Rows.lazy_collapsible(pages.get_node("System"), "Viewing profiles", Rows.lazy_ui(&"build_view_profiles", self))
 
 
 func _build_position_reset() -> void:
@@ -5321,63 +5252,22 @@ func _build_spirit_level() -> void:
 	reset.custom_minimum_size.y = VpxTheme.min_hit()
 	reset.pressed.connect(level_requested.emit)
 	section.add_child(reset)
-	Rows.toggle(Rows.section(pages.get_node("Controls"), "Spirit level"), "Show spirit level while dragging", &"show_level")
-	Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Laser only on menus", &"laser_menu_only")
+	_add_vr_only(Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Laser only on menus", &"laser_menu_only"))
 	Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Keep quick wheel open (B/Y goes back)", &"radial_sticky")
 
 
 func _build_format_help() -> void:
-	var rows := Rows.collapsible_section(pages.get_node("Controls"), "Filename format guide", false)
-	for example: Array in FormatDetector.FILENAME_EXAMPLES:
-		Rows.hint(rows, "%s — %s" % [example[0], example[1]])
-	Rows.hint(rows, "Use spaces, underscores, dots or dashes around tags. SBS / LR = side by side; OU / TB = top and bottom. RL / BT reverse the eyes. Saved file choices override detection; explicit media metadata overrides filename tags. Untagged files keep your manual session format. A renamed download cannot restore a projection that was flattened by the source.")
+	Rows.lazy_collapsible(pages.get_node("Controls"), "Filename format guide", Rows.lazy_ui(&"build_format_help"))
 
 
 
 func _build_settings_backup() -> void:
-	var rows := Rows.collapsible_section(pages.get_node("System"), "Settings backup", false)
-	var include := CheckButton.new()
-	include.text = "Include library data"
-	include.custom_minimum_size.y = VpxTheme.row_height()
-	Tooltips.set_text(include, "Also export or import formats, bookmarks, favourites and resume positions")
-	rows.add_child(include)
-	var status := Rows.hint(rows, "Library data includes formats, bookmarks, favourites and resume positions. Passwords and generated caches are excluded. Import creates a rollback backup first.")
-	var buttons := HBoxContainer.new()
-	buttons.add_theme_constant_override("separation", VpxTheme.gap_inner())
-	rows.add_child(buttons)
-	for importing: bool in [false, true]:
-		var button := _action_button("Import settings" if importing else "Export settings", "folder" if importing else "download")
-		button.theme_type_variation = &"Button"
-		button.custom_minimum_size.y = VpxTheme.min_hit()
-		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		buttons.add_child(button)
-		button.pressed.connect(func() -> void:
-			if is_instance_valid(backup_picker):
-				return
-			backup_picker = QuickPanel.SubtitleFilePicker.new()
-			add_child(backup_picker)
-			var directory := OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS)
-			if directory.is_empty():
-				directory = PlatformPaths.home()
-			backup_picker.configure(directory, PackedStringArray(["*.cfg; VPX settings"]), "Import settings" if importing else "Export settings", "Import" if importing else "Save", not importing)
-			if not importing:
-				backup_picker.filename_field.text = "VPX-settings.cfg"
-			backup_picker.file_selected.connect(func(path: String) -> void:
-				if path.get_extension().to_lower() != "cfg":
-					status.text = "Choose a .cfg settings file"
-					backup_picker.queue_free()
-					return
-				var backup = load("res://scripts/settings_backup.gd")
-				var result: Dictionary = backup.import_settings(path, include.button_pressed) if importing else backup.export_settings(path, include.button_pressed)
-				status.text = ("Settings imported. Previous settings: %s" % result["backup"] if importing else "Settings exported: " + path) if result["ok"] else result["error"]
-				if importing and result["ok"]:
-					refresh_directory()
-				backup_picker.queue_free())
-			backup_picker.canceled.connect(backup_picker.queue_free))
+	Rows.lazy_page(Rows.collapsible_section(pages.get_node("System"), "Settings backup", false), Rows.lazy_ui(&"build_settings_backup", self))
 
 
 func close_pickers() -> void:
-	quick.close_picker()
+	if _quick != null:
+		_quick.close_picker()
 	card_popup.hide()
 	if format_presets_popup != null:
 		format_presets_popup.hide()
@@ -5385,9 +5275,10 @@ func close_pickers() -> void:
 		rating_popup.hide()
 	if library_tabs != null:
 		library_tabs.close_popup()
-	settings_search.close()
-	if keyboard_purpose == "settings_search":
-		keyboard.close()
+	if _settings_search != null:
+		_settings_search.close()
+	if keyboard_purpose == "settings_search" and _keyboard != null:
+		_keyboard.close()
 	if is_instance_valid(backup_picker):
 		backup_picker.cancel()
 	if is_instance_valid(open_picker) and not open_picker.is_queued_for_deletion():
@@ -5449,6 +5340,9 @@ func refresh_profile() -> void:
 		vr_settings_wrapper.visible = vr
 		if vr and vr_settings_header != null:
 			vr_settings_header.button_pressed = true
+	for row in vr_only_rows:
+		if is_instance_valid(row):
+			row.visible = vr
 	var page_gap := VpxTheme.gap_group()
 	var inner_gap := VpxTheme.gap_inner()
 	for page in pages.get_children():
@@ -5514,10 +5408,10 @@ func refresh_profile() -> void:
 	_refresh_rating_picker_profile()
 	if library_tabs != null:
 		library_tabs.refresh_profile()
-	if quick != null:
-		quick.refresh_profile()
-	if settings_search != null:
-		settings_search.refresh_profile()
+	if _quick != null:
+		_quick.refresh_profile()
+	if _settings_search != null:
+		_settings_search.refresh_profile()
 	accessibility_size = Vector2.ZERO
 	refresh_adaptive_layout()
 	_sync_player_bar_padding.call_deferred()
@@ -5566,8 +5460,8 @@ func refresh_adaptive_layout() -> void:
 	accessibility_size = wanted
 	accessibility_text_size = Settings.text_size
 	accessibility_rail_collapsed = Settings.rail_collapsed
-	if quick != null:
-		quick._apply_panel_bounds()
+	if _quick != null:
+		_quick._apply_panel_bounds()
 	var columns := _grid_columns(wanted.x)
 	for grid in [folder_grid, media_grid]:
 		if is_instance_valid(grid):

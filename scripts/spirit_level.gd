@@ -66,24 +66,39 @@ static func measure(world: Basis, gaze: Basis) -> Vector3:
 	return Vector3(rad_to_deg(roll), rad_to_deg(asin(clampf(-world.z.y, -1.0, 1.0))), rad_to_deg(centre))
 
 
+var _last_angles := Vector3(INF, INF, INF)
+var _last_roll_avail := false
+var _bg_box: StyleBoxFlat
+
+
 func _process(_delta: float) -> void:
-	if not is_visible_in_tree() or not is_instance_valid(screen) or not is_instance_valid(camera):
+	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self) or not is_instance_valid(screen) or not is_instance_valid(camera):
 		return
 	var cfg := _settings()
+	var next_angles := angles
+	var next_roll := roll_available
 	if _is_desktop_flat() and cfg != null:
-		angles = Vector3(float(cfg.get("flat_rotation")), 0.0, 0.0)
-		roll_available = true
+		next_angles = Vector3(float(cfg.get("flat_rotation")), 0.0, 0.0)
+		next_roll = true
 	else:
-		angles = measure(screen.global_basis, camera.global_basis)
-		roll_available = Vector2(screen.global_basis.x.y, screen.global_basis.y.y).length() > 0.01
+		next_angles = measure(screen.global_basis, camera.global_basis)
+		next_roll = Vector2(screen.global_basis.x.y, screen.global_basis.y.y).length() > 0.01
 		if _is_flat_tilt_axis() and cfg != null:
-			angles.x = float(cfg.get("flat_rotation"))
-			roll_available = true
+			next_angles.x = float(cfg.get("flat_rotation"))
+			next_roll = true
+	if next_angles.is_equal_approx(_last_angles) and next_roll == _last_roll_avail:
+		return
+	angles = next_angles
+	roll_available = next_roll
+	_last_angles = next_angles
+	_last_roll_avail = next_roll
 	queue_redraw()
 
 
 func _draw() -> void:
-	draw_style_box(VpxTheme.flat(VpxTheme.OVERLAY, 18, 0, 0), Rect2(Vector2.ZERO, size))
+	if _bg_box == null:
+		_bg_box = VpxTheme.outlined(Color(VpxTheme.SURFACE_1, VpxTheme.OVERLAY_ALPHA), VpxTheme.RIM_BORDER, 1, 18, 0, 0)
+	draw_style_box(_bg_box, Rect2(Vector2.ZERO, size))
 	var font := get_theme_default_font()
 	var desktop_flat := _is_desktop_flat()
 	var level := roll_available and absf(angles.x) <= LEVEL_TOLERANCE and (desktop_flat or absf(angles.y) <= LEVEL_TOLERANCE)
@@ -278,10 +293,10 @@ func _draw_axis(axis: int, title: String, value: float, available := true) -> vo
 	var start := track[0]
 	var end := track[1]
 	var middle := (start + end) * 0.5
-	draw_line(start, end, VpxTheme.TRACK, 4.0, true)
+	draw_line(start, end, Color(1.0, 1.0, 1.0, 0.14), 4.0, true)
 	var zone := (end.x - start.x) * LEVEL_TOLERANCE / BUBBLE_RANGE * 0.5
-	draw_style_box(VpxTheme.flat(Color(LEVEL_COLOR, 0.25), 4, 0, 0), Rect2(middle - Vector2(maxf(zone, 5), 10), Vector2(maxf(zone, 5) * 2, 20)))
-	draw_line(middle - Vector2(0, 13), middle + Vector2(0, 13), VpxTheme.TEXT, 2.0, true)
+	draw_style_box(VpxTheme.flat(Color(LEVEL_COLOR, 0.22), 4, 0, 0), Rect2(middle - Vector2(maxf(zone, 5), 10), Vector2(maxf(zone, 5) * 2, 20)))
+	draw_line(middle - Vector2(0, 12), middle + Vector2(0, 12), Color(VpxTheme.TEXT, 0.72), 2.0, true)
 	if available:
 		var bubble := middle + Vector2(clampf(value / BUBBLE_RANGE, -1.0, 1.0) * (end.x - start.x) * 0.5, 0)
 		var active := dragging_axis == axis

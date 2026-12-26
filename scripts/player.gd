@@ -14,7 +14,7 @@ const AUDIO_EXTENSIONS := ["mp3", "flac", "wav", "ogg", "opus", "oga", "m4a", "a
 const ALPHA_PROBE_KEY := "alpha_detected"
 
 const FORMAT_NAMES := {0: "rgba", 1: "yuv420p", 2: "yuva420p", 3: "nv12", 4: "p010", 5: "yuv420p10"}
-const POSITION_SAVE_INTERVAL := 5.0
+const POSITION_SAVE_INTERVAL := 30.0
 const BOOKMARK_MERGE := 2.0
 const BOOKMARK_NAME_MAX := 64
 const BOOKMARK_HISTORY_MAX := 32
@@ -27,8 +27,8 @@ const SLEEP_FADE := 20.0
 const OUTPUT_BUS := "VPX media output"
 const TEXTURE_WAIT_MSEC := 6000
 const PanoramaFiles := preload("res://scripts/panorama_files.gd")
+const PanoramaCache := preload("res://scripts/panorama_cache.gd")
 const MediaTracks := preload("res://scripts/media_tracks.gd")
-const AutoCrop := preload("res://scripts/auto_crop.gd")
 const FormatDetector := preload("res://scripts/format_detector.gd")
 
 var current_path := ""
@@ -50,9 +50,9 @@ var loading_file_info := {}
 var image_loader: VPXPanorama
 var loading_path := ""
 var loading_started_msec := 0
-var image_source := -1
 var discarded_loaders: Array[VPXPanorama] = []
 var prefetched := {}
+var panorama_cache := PanoramaCache.new()
 var open_serial := 0
 var load_state := {}
 var load_options := {}
@@ -87,10 +87,14 @@ var content_rotation := Basis.IDENTITY
 var cube_padding := 0.0
 var stream_metadata := {}
 var source_title := ""
-var auto_crop: AutoCrop = AutoCrop.new()
+var _auto_crop: Node
+var auto_crop: Node:
+	get: return PerfHelpers.ensure_auto_crop(self)
 var auto_cropped := false
 var auto_crop_key := ""
-var radio := preload("res://scripts/radio_metadata.gd").new()
+var _radio: Node
+var radio: Node:
+	get: return PerfHelpers.ensure_radio(self)
 var radio_metadata_timer := 0.0
 var watch_history := preload("res://scripts/watch_history.gd").new()
 
@@ -104,10 +108,6 @@ func _ready() -> void:
 		AudioServer.set_bus_send(output_index, "Master")
 	bus = OUTPUT_BUS
 	add_child(tracks)
-	add_child(auto_crop)
-	add_child(radio)
-	radio.changed.connect(music_metadata_changed.emit)
-	auto_crop.detected.connect(_on_crop_detected)
 	finished.connect(_on_finished)
 	visible = false
 	Settings.changed.connect(apply_audio)
@@ -130,10 +130,8 @@ func _process(delta: float) -> void:
 	for i in range(retired_streams.size() - 1, -1, -1):
 		if retired_streams[i].get_playback().is_io_stopped():
 			retired_streams.remove_at(i)
-	if image_loader != null:
-		_poll_image()
-	elif not prefetched.is_empty():
-		_poll_prefetch()
+	if image_loader != null or not prefetched.is_empty() or panorama_cache.needs_poll:
+		panorama_cache.poll_all(self, delta)
 	for i in range(discarded_loaders.size() - 1, -1, -1):
 		if discarded_loaders[i].is_decoded():
 			discarded_loaders.remove_at(i)
@@ -144,6 +142,8 @@ func _process(delta: float) -> void:
 	_update_sleep(delta)
 	if playback != null and not watch_history.path.is_empty() and not watch_history.counted:
 		watch_history.sample(stream_position, get_stream_length(), not paused and is_playing() and (not is_image() or not music_path.is_empty()) and (image_loader == null or not music_path.is_empty()), _audio_only_playing())
+	var vtex := get_video_texture() if (playback != null and not paused and is_playing() and not is_image()) else null
+	MediaInfo.throttled = vtex != null and vtex.get_width() >= 3840
 	if current_path.is_empty() or paused or not is_playing():
 		return
 	if loop_b > loop_a and loop_a >= 0.0 and stream_position >= loop_b:
@@ -158,6 +158,7 @@ func _process(delta: float) -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_EXIT_TREE:
+		open_serial += 1
 		remember_position()
 		if opening_stream != null:
 			opening_stream.cancel_open()
@@ -165,11 +166,16 @@ func _notification(what: int) -> void:
 			video.cancel_open()
 		if playback != null:
 			playback.cancel_io()
+		for loader in ([image_loader] if image_loader != null else []) + discarded_loaders:
+			loader.abort()
+		for task in source_tasks:
+			WorkerThreadPool.wait_for_task_completion(task)
+		source_tasks.clear()
 
 
 func _update_radio_metadata(delta: float) -> void:
 	if playback == null or not _audio_only_playing() or not stream is FFmpegVideoStream or not _network_path((stream as FFmpegVideoStream).file):
-		radio.follow("", "")
+		if _radio != null: _radio.follow("", "")
 		return
 	radio.follow(bookmark_path(), (stream as FFmpegVideoStream).file)
 	radio_metadata_timer -= delta
@@ -418,7 +424,11 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		return false
 	if not load_error.is_empty():
 		return false
-	var source_info := await _inspect_source(path, serial)
+	var source_info := panorama_cache.fast_source_info(self, path)
+	if source_info.is_empty():
+		source_info = await _inspect_source(path, serial)
+		if serial == open_serial and source_info.get("exists", false) and PanoramaFiles.is_image(path):
+			panorama_cache.remember_source_info(path, source_info)
 	if serial != open_serial:
 		return false
 	if load_state.get("status") == "failed":
@@ -426,22 +436,25 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	if not source_info.get("exists", true):
 		_fail_load("missing", "This file is missing or its drive is disconnected.", "File not found: " + path)
 		return false
-	remember_position()
+	var fast_image := panorama_cache.rapid_browse and PanoramaFiles.is_image(path)
+	if not fast_image:
+		remember_position()
 	if _is_audio_item(path):
 		Settings.remember_position(path, 0.0, 0.0)
 	var keep_music := _audio_only_playing()
 	var picture := image != null or image_loader != null
 	source_title = str(options.get("title", ""))
-	Library.mark_played(path)
-	if not path.contains("://") and path.get_extension().to_lower() != "iso":
-		MediaInfo.request(path, true)
+	if not fast_image:
+		Library.mark_played(path)
+		if not PanoramaFiles.is_image(path) and not path.contains("://") and path.get_extension().to_lower() != "iso":
+			MediaInfo.request(path, true)
 	if PanoramaFiles.is_image(path):
 		Settings.format_path = ""
 		if not keep_music:
 			stream_metadata = {}
 		content_rotation = Basis.IDENTITY
 		cube_padding = 0.0
-		auto_crop.cancel()
+		if _auto_crop != null: _auto_crop.cancel()
 		auto_cropped = false
 		_load_stage("Decoding image…")
 		_open_image(path, keep_music, source_info)
@@ -458,7 +471,7 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	stream_metadata = {}
 	content_rotation = Basis.IDENTITY
 	cube_padding = 0.0
-	auto_crop.cancel()
+	if _auto_crop != null: _auto_crop.cancel()
 	auto_cropped = false
 	music_path = ""
 	_close_image()
@@ -483,6 +496,7 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	if not is_playing():
 		Log.warn("cannot play %s" % path)
 		push_warning("Cannot play %s" % path)
+		stream = null; playback = null; current_path = ""
 		return false
 	playback = video.get_playback()
 	apply_priority()
@@ -508,6 +522,7 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		Log.warn("no video texture after waiting")
 		_fail_load("decode", "The video did not produce a picture. Try software decoding or another file.", "No decoded video frame arrived within %d seconds." % (TEXTURE_WAIT_MSEC / 1000))
 		stop()
+		stream = null; playback = null; current_path = ""
 		return false
 	tracks.load_for(path, playback, source_info.get("subtitles", []))
 	chapters = playback.get_chapters() if playback != null else []
@@ -642,16 +657,7 @@ func _cache_remote_image(url: String, serial: int) -> String:
 
 
 func apply_audio_processing() -> void:
-	if playback == null:
-		return
-	playback.set_spatial_audio(Settings.spatial_audio)
-	if playback.has_method("set_spatial_params"):
-		playback.set_spatial_params(Settings.spatial_values().merged(Settings.stereo_values()))
-	playback.set_audio_mono(Settings.audio_mono)
-	playback.set_dialogue_boost(1.0 if Settings.dialogue_boost else 0.0)
-	playback.set_audio_filter(Settings.audio_filter)
-	if playback.has_method("set_visualizer_enabled"):
-		playback.set_visualizer_enabled((Settings.music_visualizer and _audio_only_playing()) or is_immersive_visualizer_active())
+	PerfHelpers.apply_audio_processing(playback, (Settings.music_visualizer and _audio_only_playing()) or is_immersive_visualizer_active())
 
 
 func _request_auto_crop() -> void:
@@ -692,7 +698,7 @@ func _update_auto_crop_state() -> void:
 
 
 func clear_auto_crop() -> void:
-	auto_crop.cancel()
+	if _auto_crop != null: _auto_crop.cancel()
 	if not auto_cropped:
 		return
 	auto_cropped = false
@@ -701,14 +707,25 @@ func clear_auto_crop() -> void:
 	Settings.detecting = false
 
 
+var _bm_path := "\n"
+var _bm_cache: Array = []
+
+
 func bookmarks() -> Array:
 	var path := bookmark_path()
 	if path.is_empty() or (is_image() and music_path.is_empty()):
 		return []
-	var saved: Variant = Library.get_pref(path, "bookmarks", [])
-	var times: Array = (saved as Array).duplicate() if saved is Array else []
-	times.sort()
-	return times
+	var key := "%d:%s" % [Library.bookmark_rev, path]
+	if key == _bm_path:
+		return _bm_cache.duplicate()
+	_bm_path = key
+	var saved: Variant = Library.get_pref(path, "bookmarks", null)
+	if not (saved is Array) or (saved as Array).is_empty():
+		_bm_cache = []
+		return []
+	_bm_cache = (saved as Array).duplicate()
+	_bm_cache.sort()
+	return _bm_cache.duplicate()
 
 
 func bookmark_path() -> String:
@@ -935,11 +952,11 @@ func rename_bookmark(time: float, text: String) -> bool:
 	return true
 
 
-func add_bookmark() -> float:
+func add_bookmark(at_time := -1.0) -> float:
 	var path := bookmark_path()
 	if path.is_empty() or (is_image() and music_path.is_empty()):
 		return -1.0
-	var time := snappedf(stream_position, 0.1)
+	var time := snappedf(at_time if at_time >= 0.0 else stream_position, 0.1)
 	var times := bookmarks()
 	for existing: float in times:
 		if absf(existing - time) < BOOKMARK_MERGE:
@@ -1207,80 +1224,23 @@ func has_picture() -> bool:
 
 
 func _open_image(path: String, keep_music := false, source_info := {}) -> void:
-	loading_file_info = source_info
-	if keep_music:
-		if music_path.is_empty():
-			music_path = current_path
-		Log.info("picture over music %s" % music_path.get_file())
-	else:
-		tracks.reset()
-		_retire_stream()
-		stop()
-		stream = null
-		playback = null
-		playback_state.clear()
-		music_path = ""
-		frame_info = {}
-		video_fps = 0.0
-	probe_wanted = false
-	current_path = path
-	file_bytes = int(source_info.get("bytes", 0))
-	_discard_loader()
-	image_source = Settings.panorama_source
-	loading_path = path
-	loading_started_msec = Time.get_ticks_msec()
-	if prefetched.has(path):
-		image_loader = prefetched[path]
-		prefetched.erase(path)
-		Log.info("open image %s from prefetch" % path)
-	else:
-		image_loader = _start_loader(path, source_info)
-	if image_loader != null:
-		_poll_image()
-	else:
-		load_error = "The image loader could not start for this source."
+	panorama_cache.open_image(self, path, keep_music, source_info)
 
 
-func prefetch_images(paths: PackedStringArray) -> void:
-	prefetch_serial += 1
-	for path: String in prefetched.keys():
-		if path not in paths:
-			_discard(prefetched[path])
-			prefetched.erase(path)
-	for path in paths:
-		if path != current_path and not prefetched.has(path) and PanoramaFiles.is_image(path):
-			_prefetch_image(path, prefetch_serial)
+func prefetch_images(paths: PackedStringArray, prefer_preview := false) -> void:
+	panorama_cache.prefetch_images(self, paths, prefer_preview)
 
 
-func _prefetch_image(path: String, serial: int) -> void:
-	var info := await _inspect_source(path)
-	if serial != prefetch_serial or path == current_path or prefetched.has(path) or not info.get("exists", false):
-		return
-	var loader := _start_loader(path, info)
-	if loader != null:
-		prefetched[path] = loader
+func set_rapid_browse(active: bool) -> void:
+	panorama_cache.set_rapid_browse(self, active)
 
 
-func _start_loader(path: String, info: Dictionary) -> VPXPanorama:
-	var faces: PackedStringArray = info.get("faces", PackedStringArray())
-	var equirect: String = info.get("equirect", "")
-	var use_cube := faces.size() == PanoramaFiles.CUBE_ORDER.size() and (Settings.panorama_source == Settings.PanoramaSource.CUBE or equirect.is_empty())
-	var sources := faces if use_cube else PackedStringArray([equirect if not equirect.is_empty() else path])
-	var wraps := use_cube
-	if not use_cube:
-		var saved: Variant = Library.get_pref(path, "format")
-		if saved is Dictionary:
-			wraps = int(saved.get("projection", -1)) == Settings.ProjectionMode.EQUIRECT_360 and int(saved.get("stereo", 0)) == Settings.Stereo.MONO
-		else:
-			var size: Vector2i = info.get("size", Vector2i.ZERO)
-			var format := guess_format(path, float(size.x) / float(size.y) if size.y > 0 else 0.0)
-			wraps = format["projection"] == Settings.ProjectionMode.EQUIRECT_360 and format["stereo"] == Settings.Stereo.MONO
-	var loader := VPXPanorama.new()
-	Log.info("load image %s as %s from %s" % [path, "cube" if use_cube else "single image", ", ".join(PackedStringArray(Array(sources).map(func(p: String) -> String: return p.get_file())))])
-	if loader.start(sources, VPXPanorama.LAYOUT_CUBE if use_cube else VPXPanorama.LAYOUT_TILED, wraps) != OK:
-		Log.warn("cannot load %s" % path)
-		return null
-	return loader
+func is_rapid_browse() -> bool:
+	return panorama_cache.rapid_browse
+
+
+func _start_loader(path: String, info: Dictionary, prefer_preview := false) -> VPXPanorama:
+	return panorama_cache.start_loader(self, path, info, prefer_preview)
 
 
 func _inspect_source(path: String, serial := -1) -> Dictionary:
@@ -1308,9 +1268,7 @@ static func _source_info(path: String, imported: Array) -> Dictionary:
 	if not exists:
 		return result
 	if PanoramaFiles.is_image(path):
-		result["faces"] = PanoramaFiles.cube_faces(path)
-		result["equirect"] = PanoramaFiles.equirect_for(path)
-		result["size"] = PanoramaFiles.probe_size(result["equirect"] if not str(result["equirect"]).is_empty() else path)
+		result.merge(PanoramaFiles.inspect_image(path))
 	else:
 		var subtitles := MediaTracks.find_external(path)
 		for external_path in imported:
@@ -1322,40 +1280,11 @@ static func _source_info(path: String, imported: Array) -> Dictionary:
 
 
 func _poll_prefetch() -> void:
-	for path: String in prefetched.keys():
-		if prefetched[path].poll() == VPXPanorama.STATUS_FAILED:
-			Log.warn("prefetch %s failed: %s" % [path, prefetched[path].get_error()])
-			prefetched.erase(path)
+	panorama_cache.poll_prefetch(self)
 
 
 func _poll_image() -> void:
-	var status := image_loader.poll()
-	if status == VPXPanorama.STATUS_LOADING:
-		return
-	var loader := image_loader
-	var path := loading_path
-	image_loader = null
-	if status == VPXPanorama.STATUS_FAILED:
-		load_error = loader.get_error()
-		if str(load_state.get("path", "")).begins_with("http") and path.begins_with(ProjectSettings.globalize_path("user://cache/photos")):
-			DirAccess.remove_absolute(path)
-		Log.warn("image %s failed: %s" % [path, load_error])
-		push_warning("Cannot open %s" % path)
-		return
-	if path != current_path:
-		return
-	image = loader
-	image_file_info = loading_file_info
-	image_path = path
-	image_info = loader.get_info()
-	image_info["total_msec"] = Time.get_ticks_msec() - loading_started_msec
-	Log.info("image %dx%d %s, %d layer(s), read %.0f ms, pinned alloc %.0f ms, decode %.0f ms, decoded after %.0f ms, %s %.0f ms, mips %.0f ms in %d frames, shown after %d ms, %.0f MB VRAM" % [
-		image_info["width"], image_info["height"], "cube" if image_info["layout"] == VPXPanorama.LAYOUT_CUBE else "tiled",
-		image_info["layers"], image_info["read_msec"], image_info["alloc_msec"], image_info["decode_msec"], image_info["decoded_msec"],
-		"dma" if image_info["dma"] else "staged upload", image_info["transfer_msec"] if image_info["dma"] else image_info["upload_msec"],
-		image_info["mip_msec"], image_info["mip_frames"], image_info["total_msec"], image_info["vram_bytes"] / 1048576.0])
-	_apply_image_format(path)
-	opened.emit(path)
+	panorama_cache.poll_image(self)
 
 
 func _apply_image_format(path: String) -> void:
@@ -1378,33 +1307,19 @@ func _apply_image_format(path: String) -> void:
 
 
 func _discard_loader() -> void:
-	if image_loader != null:
-		_discard(image_loader)
-	image_loader = null
+	panorama_cache.discard_loader(self)
 
 
 func _discard(loader: VPXPanorama) -> void:
-	loader.abort()
-	if not loader.is_decoded():
-		discarded_loaders.append(loader)
+	panorama_cache.discard(self, loader)
 
 
 func _close_image() -> void:
-	_discard_loader()
-	prefetch_images(PackedStringArray())
-	image = null
-	image_path = ""
-	image_info = {}
+	panorama_cache.close_image(self)
 
 
 func _on_settings_changed() -> void:
 	_update_auto_crop_state()
-	if image_source >= 0 and image_source != Settings.panorama_source and not current_path.is_empty() and (is_image() or is_loading()):
-		image_source = Settings.panorama_source
-		prefetch_images(PackedStringArray())
-		var info: Dictionary = loading_file_info if image_loader != null else image_file_info
-		if info.get("faces", PackedStringArray()).size() == PanoramaFiles.CUBE_ORDER.size() and not str(info.get("equirect", "")).is_empty():
-			open(current_path)
 
 
 func apply_priority() -> void:
@@ -1413,8 +1328,6 @@ func apply_priority() -> void:
 
 
 func apply_speed() -> void:
-	if playback != null and playback.has_method("set_tempo_quality"):
-		playback.set_tempo_quality(Settings.audio_stretch_quality)
 	var speed := 1.0 if is_live() else Settings.playback_speed
 	if playback != null and not is_equal_approx(playback.get_speed(), speed):
 		playback.set_speed(speed)
@@ -1466,6 +1379,8 @@ func toggle_pause() -> void:
 	if playback == null:
 		return
 	paused = not paused
+	if paused:
+		remember_position()
 	Log.info("playback %s at %.1f s" % ["paused" if paused else "resumed", stream_position])
 
 
@@ -1493,7 +1408,7 @@ func restart() -> void:
 
 
 func seek_to(seconds: float, record_jump := true) -> void:
-	if not can_seek():
+	if not can_seek() or is_nan(seconds) or is_inf(seconds):
 		return
 	var target := clampf(seconds, 0.0, get_stream_length())
 	if is_equal_approx(stream_position, target):
@@ -1517,7 +1432,9 @@ func seek_to(seconds: float, record_jump := true) -> void:
 
 func aspect_ratio() -> float:
 	if is_image():
-		return float(image_info["width"]) / maxf(float(image_info["height"]), 1.0)
+		var w := float(image_info.get("source_width", image_info["width"]))
+		var h := float(image_info.get("source_height", image_info["height"]))
+		return w / maxf(h, 1.0)
 	var texture := get_video_texture()
 	if texture == null or texture.get_height() == 0:
 		return 16.0 / 9.0

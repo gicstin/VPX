@@ -20,8 +20,10 @@ func run() -> void:
 	field.set_active(true)
 	var bands := PackedFloat32Array()
 	bands.resize(2400)
-	for band in 96:
-		bands[band] = 0.65
+	for band in 48:
+		var t := float(band) / 47.0
+		bands[band] = 0.25 + 0.65 * (0.5 + 0.5 * sin(t * TAU * 1.5))
+		bands[48 + band] = 0.2 + 0.55 * (0.5 + 0.5 * cos(t * TAU * 2.0))
 	var wave := PackedFloat32Array()
 	wave.resize(512)
 	for sample in 256:
@@ -32,6 +34,9 @@ func run() -> void:
 		field.reset()
 		for frame in 90:
 			field.feed(bands, {"channels": 2, "rms": 0.12, "onset": 0.0})
+			field.clock += 1.0 / 60.0
+			field.travel += 0.02
+			field.spin += 0.015
 			field.beat_age += 1.0 / 60.0
 			field._process(1.0 / 60.0)
 		var steady := await capture()
@@ -50,5 +55,14 @@ func run() -> void:
 		field._process(0.0)
 		var repeated := await capture()
 		check(difference(captured, repeated) < 0.00001, title + " has no animation independent of its controlled clocks")
+		var black := Image.create_empty(captured.get_width(), captured.get_height(), false, captured.get_format())
+		black.fill(Color.BLACK)
+		for quality in 3:
+			field.quality = quality
+			field._apply_quality()
+			var qshot := await capture()
+			check(difference(qshot, black) > 0.002, title + " renders across quality " + str(quality))
+		field.quality = 1
+		field._apply_quality()
 	print("LIVE_VISUALIZERS checks=%d failures=%d" % [checks, failures])
 	quit(1 if failures else 0)

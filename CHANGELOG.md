@@ -6,6 +6,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Added
+
+- Fast panorama browsing with instant previews that sharpen automatically when you pause, a memory cache for instant back-stepping, lookahead preloading (including in shuffle mode), faster hold-to-step browsing (`N`/`P`/`PageUp`/`PageDown` or VR thumbstick, hold `Shift` or Trigger for turbo), and `0–9`/`Home`/`End` jumps.
+- Built-in media probing, thumbnail extraction, keyframe indexing, folder scanning, cover lookup, and natural sorting (no external `ffprobe`/`ffmpeg` launches).
+- Windows hardware video decoding (`D3D11VA`/`DXVA2`) and native AV1/VP9 hardware decoding with automatic software fallback.
+- OpenXR foveated rendering on supported headsets, plus an opaque VR screen path and a 2D video compositor layer.
+
+### Changed
+
+- Rebuilt 4K/8K video seeking with keyframe indexing, cached frames, and smoother scrubbing, cutting typical 8K seeks from seconds to milliseconds.
+- Seek previews are now always on, sharper, and respond instantly from memory while scrubbing.
+- Redesigned the VR floating seek bar into a gaze-aligned seek and pin dock with a larger preview card, jump-delta badge, live scrubbing, markers, fine-scrub ticks, haptics, thumbstick nudging, one-press `A`/`X` pinning, playback/pin/A–B loop buttons, and a direct Pin button on the VR player bar.
+- Much faster panorama loading, cubemap opening, and folder scanning, with sharper image scaling, less edge ringing, and subtle sharpening for standard and HDR panoramas.
+- Switched the interface to a dark neutral charcoal theme with clean hairline borders and removed the cursor-tracking spotlight glow.
+- Refreshed the visualizer mini player, floating music mini player, popups, tooltips, Desktop seek previews, Spirit Level, Zoom Indicator, and Help Card to match the new look, with live accent updates.
+- Replaced blocking full-screen loaders, search, keyboard, and file-picker overlays with a compact top status pill in fullscreen, non-blocking bottom banners in the menu, and floating sheets over soft scrims.
+- Reorganized the stereo and studio music visualizers with refreshed low-poly meshes and more consistent quality scaling.
+- Much faster app startup (~1.2 s to ~0.7 s), library scrolling, visualizer gallery loading, accent switching, and lower idle CPU, GPU, and VRAM usage.
+- Smoother 8K and VR playback with faster shaders, automatic opaque mode for 360°/EAC/Cubemap videos, and major speedups across spatial audio, music analysis, HDR/EXR loading, media probing, and subtitles.
+
+### Fixed
+
+- Overhauled visualizer audio sync and beat detection so bass, kicks, snares, and hats stay locked to the music across refresh rates, speed changes, audio offsets, pauses, and seeks, with better fallback when beat maps drift.
+- Fixed visual, framing, seam, color, preset-switch, and paused-redraw glitches across the music visualizers.
+- Fixed a crash and heavy stutter on videos beyond hardware decoder limits (such as 12K 60fps) by falling back cleanly to software decoding and matching desktop frame pacing to the monitor's live refresh rate.
+- Stopped VR 180°, 360°, fisheye, EAC, and cubemap panoramas and backgrounds from shifting or auto-recentering when you look around.
+- Fixed VR seek bar hover label flicker, preview alignment, marker snapping, and seek-bubble tremor.
+- Fixed top status pill centering, spacing, sizing, and truncation of long filenames.
+- Fixed frosted menus, status pills, and radial overlays looking washed out over bright or white video.
+- Fixed a stray VR controller laser appearing in Desktop VR/3D views and at startup.
+- Fixed web videos overwriting saved resume positions and ensured paused playback saves immediately.
+- Fixed crashes, stuck controls, laser visibility, radial menu glitches, stale tooltips, recycled card state, empty Desktop seek previews, and unintended resolution drops across VR and Desktop playback.
+- Fixed navigation rail clicks over overlays, narrow-window virtual keyboard scaling, title bar dragging/resizing, 3D subtitle stability, Mini Player audio tracks, radial menu dismissal, image edge seams, stereo/alpha artifacts, and leftover video memory when switching to audio.
+- Fixed library indexing/rename, network/DLNA/radio/remote-control, seek-preview/media-info cache, settings search, and hardware-decoding stability and memory bugs.
+
+### Removed
+
+- Removed redundant toggles by locking sensible defaults on: dithering, photo supersampling, auto-swap eyes, clock and level displays, cubemap-preferred 360° loading, Rubber Band time-stretching (with automatic fallback), and zoomed flat-video mouse panning on Desktop.
+- Turned off automatic flat-3D subtitle depth adjustment by default and removed the legacy downmix-normalization toggle from Fine-tune sound.
+- Replaced the advanced spatial-audio toggle with a collapsible `Fine-tune sound` section and combined the compact visualizer switches into a single `Off / Spectrum / Oscilloscope` control.
+- Hid VR-only controls in Desktop mode across Settings and Quick Panel.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

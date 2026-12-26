@@ -56,7 +56,7 @@ func setup(owner_ui) -> void:
 	add_button.focus_mode = Control.FOCUS_NONE
 	add_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	add_button.custom_minimum_size = Vector2(VpxTheme.min_hit(), VpxTheme.min_hit())
-	add_button.tooltip_text = "New Library tab (Ctrl+T)"
+	Tooltips.set_text(add_button, "New Library tab (Ctrl+T)")
 	add_button.pressed.connect(new_tab)
 	add_child(add_button)
 	_build_list_popup()
@@ -257,8 +257,13 @@ func _populate_list_popup() -> void:
 		pick.text = title if subtitle.is_empty() else "%s   —   %s" % [title, subtitle]
 		Tooltips.set_text(pick, str(state["directory"]) if int(state["library_source"]) == Settings.LibrarySource.FOLDER else title)
 		if is_active:
-			pick.add_theme_stylebox_override("normal", VpxTheme.accent_flat(VpxTheme.radius_sm(), 12, 6, &"soft"))
-			pick.add_theme_stylebox_override("pressed", VpxTheme.accent_flat(VpxTheme.radius_sm(), 12, 6, &"soft"))
+			var active_box := VpxTheme.outlined(Color(VpxTheme.ACCENT, 0.16), Color(VpxTheme.ACCENT, 0.42), 1, VpxTheme.radius_sm(), 12, 6)
+			pick.add_theme_stylebox_override("normal", active_box)
+			pick.add_theme_stylebox_override("pressed", active_box)
+			pick.add_theme_color_override("font_color", VpxTheme.ACCENT_HOVER)
+			pick.add_theme_color_override("font_pressed_color", VpxTheme.ACCENT_HOVER)
+			pick.add_theme_color_override("icon_normal_color", VpxTheme.ACCENT_HOVER)
+			pick.add_theme_color_override("icon_pressed_color", VpxTheme.ACCENT_HOVER)
 		else:
 			pick.theme_type_variation = &"QuietButton"
 		var target_index := index
@@ -325,7 +330,7 @@ func restore() -> void:
 	views = restored
 	var selected: Variant = session.get("active", 0)
 	active = clampi(selected if selected is int else 0, 0, views.size() - 1)
-	_activate()
+	_activate(false)
 
 
 func _save() -> void:
@@ -409,7 +414,7 @@ func close(index: int) -> void:
 		_save()
 
 
-func _activate() -> void:
+func _activate(persist := true) -> void:
 	var state := views[active].duplicate(true)
 	pending_scroll = int(state["scroll"])
 	ui.search_timer = -1.0
@@ -422,16 +427,17 @@ func _activate() -> void:
 	for key in VIEW_KEYS:
 		Settings.set(key, state[key])
 	Settings.last_directory = ui.directory
-	Settings.save_config()
+	if persist:
+		Settings.save_config()
 	Settings.changed.emit()
-	if Settings.library_source != Settings.LibrarySource.DISCOVER and ui.discovery.directory.busy:
-		ui.discovery.directory.cancel()
-		ui.discovery.directory.started = false
+	if Settings.library_source != Settings.LibrarySource.DISCOVER and ui._discovery != null and ui._discovery.directory.busy:
+		ui._discovery.directory.cancel()
+		ui._discovery.directory.started = false
 	ui.refresh_directory()
-	_restore_scroll(int(state["scroll"]), ui.paths_serial)
+	_restore_scroll(int(state["scroll"]), ui.paths_serial, persist)
 
 
-func _restore_scroll(value: int, paths_serial: int) -> void:
+func _restore_scroll(value: int, paths_serial: int, persist := true) -> void:
 	restore_serial += 1
 	var serial := restore_serial
 	while ui.scan_started_msec >= 0 or is_instance_valid(ui.paths_job):
@@ -452,7 +458,13 @@ func _restore_scroll(value: int, paths_serial: int) -> void:
 			return
 	ui.file_scroll.scroll_vertical = value
 	pending_scroll = -1
-	capture()
+	if persist:
+		capture()
+	else:
+		_scroll_save_pending = false
+		set_process(false)
+		views[active] = _snapshot()
+		_rebuild()
 
 
 func handle_key(event: InputEvent) -> bool:

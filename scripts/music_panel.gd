@@ -14,6 +14,10 @@ var placement := Transform3D.IDENTITY
 var placed_by_user := false
 var grab_offset := Transform3D.IDENTITY
 var grab_controller: XRController3D
+var _last_ver := -1
+var _last_menu := false
+var _last_collapsed := false
+var _last_alpha := -1.0
 
 
 func _init() -> void:
@@ -22,12 +26,15 @@ func _init() -> void:
 	distance = 1.3
 	drop = 0.5
 	tilt = -20.0
+	always_update = true
+	accepts_input = true
 
 
 func _build() -> Control:
 	view = MusicControls.new()
 	view.player = player
 	view.ui = ui
+	view.minimum_size_changed.connect(func() -> void: _last_ver = -1)
 	return view
 
 
@@ -41,6 +48,7 @@ func _process(delta: float) -> void:
 		shown = wanted
 		view.seeking = false
 		if shown:
+			_last_ver = -1
 			present(camera)
 		else:
 			dismiss()
@@ -49,10 +57,30 @@ func _process(delta: float) -> void:
 	super._process(delta)
 	if not visible:
 		return
+	var prev_ver := view._layout_ver
+	var prev_time := view._last_time_sec
 	view.refresh()
-	var wanted_size := view.wanted_size() / texture_density
-	if not wanted_size.is_equal_approx(panel_size):
-		resize(wanted_size)
+	var menu_open: bool = view.scene_picker != null and view.scene_picker.menu.visible
+	if menu_open or view._layout_ver != _last_ver or menu_open != _last_menu or view.collapsed != _last_collapsed:
+		_last_ver = view._layout_ver
+		_last_menu = menu_open
+		_last_collapsed = view.collapsed
+		var wanted_size := view.wanted_size() / texture_density
+		if not wanted_size.is_equal_approx(panel_size):
+			resize(wanted_size)
+	var cur_alpha := view.fade_group.self_modulate.a
+	var alpha_moving := not is_equal_approx(cur_alpha, _last_alpha)
+	_last_alpha = cur_alpha
+	var live_spectrum := Settings.music_visualizer and not player.paused and player.is_playing()
+	var needs_continuous := live_spectrum or menu_open or view.seeking or view.adjusting_volume or grab_controller != null or alpha_moving or (viewport != null and viewport.gui_get_hovered_control() != null)
+	if viewport != null:
+		if needs_continuous:
+			if viewport.render_target_update_mode != SubViewport.UPDATE_ALWAYS:
+				viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		elif view._layout_ver != prev_ver or view._last_time_sec != prev_time:
+			viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		elif viewport.render_target_update_mode == SubViewport.UPDATE_ALWAYS:
+			viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if grab_controller != null:
 		_follow_grab()
 

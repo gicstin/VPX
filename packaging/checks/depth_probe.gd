@@ -46,7 +46,7 @@ func _measure(probe: Node, texture: Texture2D, swapped := false) -> Array:
 	probe.material.set_shader_parameter("plane_y", texture)
 	probe.material.set_shader_parameter("packed_rgb", false)
 	probe.material.set_shader_parameter("sample_scale", 1.0)
-	probe.material.set_shader_parameter("stereo_layout", Settings.Stereo.SIDE_BY_SIDE)
+	probe.material.set_shader_parameter("stereo_layout", 1)
 	probe.material.set_shader_parameter("swap_eyes", swapped)
 	probe.material.set_shader_parameter("crop", Vector4.ZERO)
 	probe.valid = false

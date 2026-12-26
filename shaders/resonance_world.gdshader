@@ -3,10 +3,9 @@ render_mode unshaded, blend_add, depth_draw_never, cull_disabled, shadows_disabl
 
 #include "res://shaders/resonance_world.gdshaderinc"
 
-varying vec3 tint;
-varying float light;
+varying vec3 v_color;
 varying vec2 quad_uv;
-varying float profile_kind;
+varying flat float profile_kind;
 
 struct Part {
 	vec3 position;
@@ -71,11 +70,11 @@ Part motes(float id, vec2 uv, mat3 view_to_model) {
 	}
 	vec3 outward = normalize(home + vec3(0.0001));
 	vec3 p = home + drift + outward * percussive * (0.45 - radius * 0.01) * (0.5 + h4);
-	float size = (0.018 + 0.035 * h4) * (1.0 + radius * 0.045) * (1.0 + percussive * 0.4 + flash * 0.5);
+	float size = (0.018 + 0.035 * h4) * (1.0 + radius * 0.045) * (1.0 + percussive * 0.4 + transients.z * 0.45 + flash * 0.5);
 	billboard(p, uv, size, view_to_model);
 	part.position = p;
-	float twinkle = 0.65 + 0.35 * sin(t * (1.0 + h1 * 3.0) + h2 * 40.0) * treble;
-	float lift = 0.14 + harmonic * 0.45 + section_energy * 0.2 + build * 0.35 + drop_pulse * 0.5 + percussive * 0.55;
+	float twinkle = 0.65 + 0.35 * sin(t * (1.0 + h1 * 3.0) + h2 * 40.0) * (treble + transients.z * 0.5);
+	float lift = 0.14 + harmonic * 0.45 + section_energy * 0.2 + build * 0.35 + drop_pulse * 0.5 + percussive * 0.55 + beat_pulse * 0.25;
 	part.colour = palette3(h2 + h3 * 0.3);
 	part.glow = lift * twinkle * exp(-radius / 30.0) * (world_style == 2 ? 0.8 : 1.0) * mix(0.35, 1.4, sound_at(a, radius * 0.02));
 	return part;
@@ -154,8 +153,9 @@ Part structures(float id, float u, float y) {
 			vec3 p = base + vec3(0.0, u * height, 0.0);
 			part.position = p + facing_right(base) * y * (1.1 + sound * 0.4);
 			float rise = fract(beat_phase + 0.0);
-			float band = exp(-pow((u - rise) * 10.0, 2.0)) * (0.3 + beat_glow() * 0.7);
-			part.glow = 0.05 + sound * 0.35 + band * (0.25 + percussive * 0.5) + harmonic * 0.08 + (1.0 - u) * min(bass, 1.0) * 0.35 + u * u * min(treble, 1.0) * 0.6 + build * u * 0.35;
+			float bd = (u - rise) * 10.0;
+			float band = exp(-(bd * bd)) * (0.3 + beat_glow() * 0.7);
+			part.glow = 0.05 + sound * 0.35 + band * (0.25 + percussive * 0.5) + harmonic * 0.08 + (1.0 - u) * min(bass + sub * 0.5, 1.2) * 0.35 + u * u * min(treble, 1.0) * 0.6 + transients.y * 0.25 + build * u * 0.35;
 			part.colour = palette3(pillar / 16.0);
 		} else {
 			vec3 top = base + vec3(0.0, 26.0, 0.0);
@@ -178,7 +178,8 @@ Part structures(float id, float u, float y) {
 		float sway = sin(t * 0.35 + h1 * 9.0 + u * 2.2) * (0.3 + u * 1.6) + percussive * u * 0.6;
 		vec3 p = base + vec3(sway * cos(a), u * height, sway * sin(a));
 		part.position = p + facing_right(base) * y * (0.12 + (1.0 - u) * 0.12);
-		float dot_run = exp(-pow((fract(u * 3.0 - beat_phase) - 0.5) * 6.0, 2.0));
+		float dd = (fract(u * 3.0 - beat_phase) - 0.5) * 6.0;
+		float dot_run = exp(-(dd * dd));
 		float near_sound = sound_at(a, u);
 		part.glow = 0.025 + near_sound * 0.2 + (dot_run * beat_glow() * 0.25 + harmonic * 0.05) * mix(0.25, 1.2, near_sound) + (1.0 - u) * min(bass, 1.0) * 0.12 + u * min(treble, 1.0) * 0.18;
 		part.colour = palette3(h1 * 0.5 + u * 0.3);
@@ -192,8 +193,10 @@ Part structures(float id, float u, float y) {
 		vec3 ring = right * cos(angle) + vec3(0.0, 1.0, 0.0) * sin(angle);
 		vec3 p = centre + ring * radius;
 		part.position = p + ring * y * (0.12 + sound * 0.25);
-		float sweep = exp(-pow(wrap_angle(a - TAU * fract(bar_phase)) * 2.0, 2.0)) * bar_pulse;
-		part.glow = 0.05 + sound * 0.5 + sweep * 0.4 + anticipation * 0.35 * exp(-pow(wrap_angle(a) * 1.5, 2.0));
+		float sd = wrap_angle(a - TAU * fract(bar_phase)) * 2.0;
+		float sweep = exp(-(sd * sd)) * bar_pulse;
+		float ad = wrap_angle(a) * 1.5;
+		part.glow = 0.05 + sound * 0.5 + sweep * 0.4 + anticipation * 0.35 * exp(-(ad * ad));
 		part.colour = palette3(a / TAU + section_energy * 0.2);
 	}
 	return part;
@@ -202,9 +205,9 @@ Part structures(float id, float u, float y) {
 void vertex() {
 	float id = float(INSTANCE_ID);
 	vec2 uv = VERTEX.xy;
-	mat3 view_to_model = inverse(mat3(MODEL_MATRIX)) * mat3(INV_VIEW_MATRIX);
 	Part part;
 	if (shape == 1) {
+		mat3 view_to_model = inverse(mat3(MODEL_MATRIX)) * mat3(INV_VIEW_MATRIX);
 		part = motes(id, uv, view_to_model);
 	} else if (shape == 2) {
 		part = sources_part(id, VERTEX.x, VERTEX.y);
@@ -212,8 +215,8 @@ void vertex() {
 		part = structures(id, VERTEX.x, VERTEX.y);
 	}
 	VERTEX = part.position;
-	tint = part.colour;
-	light = part.glow;
+	float scale = shape == 1 ? 0.9 : (shape == 2 ? 1.0 : 0.8);
+	v_color = part.colour * (part.glow * scale * intensity * dim * energy_level() * (1.0 + flash * 0.35));
 	quad_uv = part.uv;
 	profile_kind = part.kind;
 }
@@ -222,11 +225,11 @@ void fragment() {
 	float profile;
 	if (profile_kind > 1.5) {
 		float r = dot(quad_uv, quad_uv);
-		profile = exp(-r * 5.0) * 0.7 + exp(-r * 28.0) * 0.3;
+		profile = exp2(-r * 7.213475) * 0.7 + (r < 0.35 ? exp2(-r * 40.39546) * 0.3 : 0.0);
 	} else {
 		float e = abs(quad_uv.y);
-		profile = pow(max(0.0, 1.0 - e), 2.0) * 0.7 + (1.0 - smoothstep(0.1, 0.2, e)) * 0.3;
+		float fe = max(0.0, 1.0 - e);
+		profile = (fe * fe) * 0.7 + (1.0 - smoothstep(0.1, 0.2, e)) * 0.3;
 	}
-	float scale = shape == 1 ? 0.9 : (shape == 2 ? 1.0 : 0.8);
-	ALBEDO = tint * light * profile * scale * intensity * dim * energy_level() * (1.0 + flash * 0.35);
+	ALBEDO = v_color * profile;
 }

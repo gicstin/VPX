@@ -7,7 +7,6 @@
 [ext_resource type="Script" path="res://scripts/player.gd" id="5"]
 [ext_resource type="PackedScene" path="res://scenes/ui.tscn" id="6"]
 [ext_resource type="Script" path="res://scripts/osd.gd" id="7"]
-[ext_resource type="Script" path="res://scripts/help_card.gd" id="8"]
 [ext_resource type="Script" path="res://scripts/photo_bar.gd" id="10"]
 
 [sub_resource type="Environment" id="env"]
@@ -19,12 +18,16 @@ ambient_light_source = 1
 top_radius = 0.002
 bottom_radius = 0.002
 height = 1.0
+radial_segments = 6
+rings = 1
 
 [sub_resource type="StandardMaterial3D" id="laser_material"]
 shading_mode = 0
 albedo_color = Color(1, 1, 1, 1)
 transparency = 1
 no_depth_test = true
+disable_fog = true
+disable_receive_shadows = true
 render_priority = 20
 
 [node name="Main" type="Node3D"]
@@ -45,6 +48,7 @@ viewport = NodePath("../../UIViewport")
 screen = NodePath("../../ScreenAnchor/Screen")
 
 [node name="Ray" type="RayCast3D" parent="Origin/Left"]
+enabled = false
 target_position = Vector3(0, 0, -10)
 collision_mask = 2
 collide_with_areas = true
@@ -52,6 +56,8 @@ collide_with_bodies = false
 
 [node name="Laser" type="MeshInstance3D" parent="Origin/Left"]
 transform = Transform3D(1, 0, 0, 0, 0, 1, 0, -1, 0, 0, 0, -0.5)
+visible = false
+cast_shadow = 0
 mesh = SubResource("laser_mesh")
 surface_material_override/0 = SubResource("laser_material")
 
@@ -63,6 +69,7 @@ viewport = NodePath("../../UIViewport")
 screen = NodePath("../../ScreenAnchor/Screen")
 
 [node name="Ray" type="RayCast3D" parent="Origin/Right"]
+enabled = false
 target_position = Vector3(0, 0, -10)
 collision_mask = 2
 collide_with_areas = true
@@ -70,6 +77,8 @@ collide_with_bodies = false
 
 [node name="Laser" type="MeshInstance3D" parent="Origin/Right"]
 transform = Transform3D(1, 0, 0, 0, 0, 1, 0, -1, 0, 0, 0, -0.5)
+visible = false
+cast_shadow = 0
 mesh = SubResource("laser_mesh")
 surface_material_override/0 = SubResource("laser_material")
 
@@ -86,9 +95,9 @@ player = NodePath("../../Player")
 disable_3d = true
 transparent_bg = true
 handle_input_locally = true
-msaa_2d = 2
+msaa_2d = 0
 gui_embed_subwindows = true
-size = Vector2i(3108, 1920)
+size = Vector2i(2331, 1440)
 size_2d_override = Vector2i(1554, 960)
 size_2d_override_stretch = true
 render_target_update_mode = 4
@@ -104,18 +113,17 @@ player = NodePath("../Player")
 script = ExtResource("10")
 layer = 12
 
-[node name="HelpCard" type="Node3D" parent="." node_paths=PackedStringArray("player")]
-script = ExtResource("8")
-player = NodePath("../Player")
-
 [node name="Panel" type="Node3D" parent="." node_paths=PackedStringArray("viewport")]
 script = ExtResource("3")
 viewport = NodePath("../UIViewport")
 
 [node name="Quad" type="MeshInstance3D" parent="Panel"]
+cast_shadow = 0
 
 [node name="Area" type="Area3D" parent="Panel"]
 collision_layer = 2
 collision_mask = 0
+monitoring = false
+monitorable = false
 
 [node name="Shape" type="CollisionShape3D" parent="Panel/Area"]

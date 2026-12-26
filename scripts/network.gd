@@ -25,8 +25,13 @@ var mounted_is_directory := false
 var mount_serial := 0
 
 
+func _ready() -> void:
+	set_process(false)
+
+
 func _process(delta: float) -> void:
 	if socket == null:
+		set_process(false)
 		return
 	while socket.get_available_packet_count() > 0:
 		_read_ssdp(socket.get_packet().get_string_from_utf8())
@@ -34,6 +39,7 @@ func _process(delta: float) -> void:
 	if search_left <= 0.0:
 		socket.close()
 		socket = null
+		set_process(false)
 
 
 static func normalize_url(text: String, share := false) -> Dictionary:
@@ -77,22 +83,39 @@ static func plays_directly(url: String, media_extensions: Array) -> bool:
 	return kind in ["rtsp", "rtmp", "rtmps", "srt", "udp", "rtp"] or name.get_extension().to_lower() in media_extensions
 
 
+static func _authority_end(url: String, start: int) -> int:
+	var end := url.length()
+	for sep in ["/", "?", "#"]:
+		var idx := url.find(sep, start)
+		if idx >= 0 and idx < end:
+			end = idx
+	return end
+
+
 static func display_name(url: String) -> String:
-	var rest := url.substr(url.find("://") + 3) if url.contains("://") else url
-	if rest.contains("@"):
-		rest = rest.substr(rest.rfind("@") + 1)
+	var scheme_idx := url.find("://")
+	var start := scheme_idx + 3 if scheme_idx >= 0 else 0
+	var auth_end := _authority_end(url, start)
+	var authority := url.substr(start, auth_end - start)
+	var at := authority.rfind("@")
+	var rest := (authority.substr(at + 1) if at >= 0 else authority) + url.substr(auth_end)
 	return rest.trim_suffix("/").uri_decode()
 
 
 static func strip_password(url: String) -> String:
-	var start := url.find("://") + 3
-	var at := url.find("@", start)
-	if start < 3 or at < 0:
+	var scheme_idx := url.find("://")
+	if scheme_idx < 0:
 		return url
-	var credentials := url.substr(start, at - start)
+	var start := scheme_idx + 3
+	var auth_end := _authority_end(url, start)
+	var authority := url.substr(start, auth_end - start)
+	var at := authority.rfind("@")
+	if at < 0:
+		return url
+	var credentials := authority.substr(0, at)
 	if not credentials.contains(":"):
 		return url
-	return url.substr(0, start) + credentials.get_slice(":", 0) + url.substr(at)
+	return url.substr(0, start) + credentials.get_slice(":", 0) + authority.substr(at) + url.substr(auth_end)
 
 
 func is_mounting() -> bool:
@@ -127,6 +150,9 @@ func cancel_mount() -> void:
 
 func _exit_tree() -> void:
 	cancel_mount()
+	if socket != null:
+		socket.close()
+		socket = null
 
 
 func _command(program: String, arguments: PackedStringArray, serial: int, deadline: int) -> Dictionary:
@@ -261,6 +287,7 @@ func discover() -> void:
 	for attempt in 2:
 		socket.put_packet(request.to_utf8_buffer())
 	search_left = SEARCH_SECONDS
+	set_process(true)
 
 
 func is_searching() -> bool:
@@ -287,6 +314,7 @@ func _fetch_description(location: String) -> void:
 			return
 		var server := parse_description(body, location)
 		if server.is_empty():
+			locations.erase(location)
 			return
 		for existing in media_servers:
 			if existing["control"] == server["control"]:
@@ -307,6 +335,7 @@ static func parse_description(body: PackedByteArray, location: String) -> Dictio
 	var base := ""
 	var control := ""
 	var service_type := ""
+	var service_control := ""
 	var element := ""
 	var in_service := false
 	while parser.read() == OK:
@@ -316,8 +345,11 @@ static func parse_description(body: PackedByteArray, location: String) -> Dictio
 				if element == "service":
 					in_service = true
 					service_type = ""
+					service_control = ""
 			XMLParser.NODE_ELEMENT_END:
 				if parser.get_node_name() == "service":
+					if in_service and service_type.contains("ContentDirectory") and not service_control.is_empty() and control.is_empty():
+						control = service_control
 					in_service = false
 				element = ""
 			XMLParser.NODE_TEXT:
@@ -330,8 +362,8 @@ static func parse_description(body: PackedByteArray, location: String) -> Dictio
 					base = value
 				elif in_service and element == "serviceType":
 					service_type = value
-				elif in_service and element == "controlURL" and service_type.contains("ContentDirectory") and control.is_empty():
-					control = value
+				elif in_service and element == "controlURL":
+					service_control = value
 	if control.is_empty():
 		return {}
 	return {"name": name if not name.is_empty() else display_name(location), "control": resolve(base if not base.is_empty() else location, control)}
@@ -356,13 +388,16 @@ func browse(control: String, object_id: String, done: Callable) -> void:
 		request.queue_free()
 		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
 			Log.warn("browse %s %s failed: result %d http %d" % [control, object_id, result, code])
-			done.call({"error": "The media server did not answer"})
+			if done.is_valid():
+				done.call({"error": "The media server did not answer"})
 			return
-		done.call(parse_browse(body)))
+		if done.is_valid():
+			done.call(parse_browse(body)))
 	var headers := PackedStringArray(["Content-Type: text/xml; charset=\"utf-8\"", "SOAPACTION: \"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\""])
 	if request.request(control, headers, HTTPClient.METHOD_POST, SOAP_BROWSE % [object_id.xml_escape(), BROWSE_LIMIT]) != OK:
 		request.queue_free()
-		done.call({"error": "Could not reach the media server"})
+		if done.is_valid():
+			done.call({"error": "Could not reach the media server"})
 
 
 static func parse_browse(body: PackedByteArray) -> Dictionary:
@@ -408,11 +443,15 @@ static func parse_didl(didl: String) -> Dictionary:
 					current["title"] = value
 				elif element == "upnp:class":
 					current["class"] = value
-				elif element == "res" and current["url"].is_empty() and not value.is_empty():
-					current["url"] = value
-					current["protocol"] = res_attributes.get("protocol", "")
-					current["duration"] = res_attributes.get("duration", "")
-					current["resolution"] = res_attributes.get("resolution", "")
+				elif element == "res" and not value.is_empty():
+					var proto: String = res_attributes.get("protocol", "")
+					var existing_proto: String = current.get("protocol", "")
+					var take: bool = str(current["url"]).is_empty() or (proto.contains(":video/") and not existing_proto.contains(":video/"))
+					if take:
+						current["url"] = value
+						current["protocol"] = proto
+						current["duration"] = res_attributes.get("duration", "")
+						current["resolution"] = res_attributes.get("resolution", "")
 			XMLParser.NODE_ELEMENT_END:
 				var name := parser.get_node_name()
 				if (name == "container" or name == "item") and not current.is_empty():
