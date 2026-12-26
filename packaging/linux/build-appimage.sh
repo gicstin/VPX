@@ -53,8 +53,8 @@ done
 mkdir -p "$BUILD" "$DIST" "$ROOT/build"
 touch "$ROOT/build/.gdignore"
 
-GODOT_VERSION="$("$GODOT" --version | awk -F. '{print $1"."$2"."$3"-"$4}')"
-[[ "$GODOT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9]+$ ]] || die "cannot parse Godot version: $("$GODOT" --version)"
+GODOT_VERSION="$("$GODOT" --version | awk -F. '{if ($3 ~ /^[0-9]+$/) print $1"."$2"."$3"-"$4; else print $1"."$2"-"$3}')"
+[[ "$GODOT_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-[a-z0-9]+$ ]] || die "cannot parse Godot version: $("$GODOT" --version)"
 
 VPX_VERSION="$(python3 "$ROOT/packaging/release_version.py" "${VPX_VERSION:-}")"
 
