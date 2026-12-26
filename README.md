@@ -84,7 +84,7 @@ Neon Mirror during playback. You can also use the compact spectrum or oscillosco
 
 </details>
 
-Sample imagery: [NASA](https://images.nasa.gov/) and [Poly Haven](https://polyhaven.com/a/kloppenheim_06). Screenshots captured on an earlier UI theme.
+Sample imagery: [NASA](https://images.nasa.gov/) and [Poly Haven](https://polyhaven.com/a/kloppenheim_06).
 
 ## Controls & help
 
