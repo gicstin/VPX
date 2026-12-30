@@ -5,6 +5,7 @@ const SWITCH_HEIGHT := 34
 const ICON_ROLES := ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_hover_pressed_color", "icon_focus_color"]
 
 var button: Button
+var _row_pressed := false
 
 
 func _switch_icon_height() -> int:
@@ -27,6 +28,7 @@ func _build() -> void:
 		write(on))
 	add_child(button)
 	gui_input.connect(_on_row_input)
+	mouse_exited.connect(func() -> void: _row_pressed = false)
 
 
 func _apply_switch_styles() -> void:
@@ -59,9 +61,15 @@ func _on_profile_changed() -> void:
 
 func _on_row_input(event: InputEvent) -> void:
 	var click := event as InputEventMouseButton
-	if click != null and click.button_index == MOUSE_BUTTON_LEFT and not click.pressed:
-		button.button_pressed = not button.button_pressed
-		accept_event()
+	if click == null or click.button_index != MOUSE_BUTTON_LEFT:
+		return
+	if click.pressed:
+		_row_pressed = not button.disabled
+	else:
+		if _row_pressed and not button.disabled:
+			button.button_pressed = not button.button_pressed
+			accept_event()
+		_row_pressed = false
 
 
 func _show(on: bool) -> void:

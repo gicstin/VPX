@@ -97,30 +97,35 @@ static func decay_rate(period: float, mult := 4.5, lo := 3.0, hi := 18.0) -> flo
 	return clampf(mult / maxf(period, 0.25), lo, hi)
 
 
+static func _finite(value: float, fallback := 0.0) -> float:
+	return value if is_finite(value) else fallback
+
+
 static func band_rms(data: PackedFloat32Array, from: int, to: int) -> float:
 	var power := 0.0
 	var count := maxi(1, to - from)
 	for band in range(from, to):
-		var value := maxf(data[band], data[BANDS + band])
+		var value := maxf(_finite(data[band]), _finite(data[BANDS + band]))
 		if value > 0.0:
 			var mag := db_to_linear(value * 60.0 - 60.0)
-			power += mag * mag
+			if is_finite(mag):
+				power += mag * mag
 	return clampf(sqrt(power / count) * 4.5, 0.0, 1.0)
 
 
 func feed(data: PackedFloat32Array, features: Dictionary, step_dt: float) -> void:
-	var dt := clampf(step_dt, 0.001, 0.1)
-	var lfe := clampf(float(features.get("lfe", 0.0)) * 4.0, 0.0, 1.0)
+	var dt := clampf(_finite(step_dt, 1.0 / 60.0), 0.001, 0.1)
+	var lfe := clampf(_finite(float(features.get("lfe", 0.0))) * 4.0, 0.0, 1.0)
 	if features.has("kick_flux") and features.has("sub") and features.has("bass_sustained"):
 		native_active = true
-		sub_target = maxf(float(features["sub"]), lfe * 0.8)
-		bass_target = float(features["bass_sustained"])
-		kick_flux = float(features.get("kick_flux", 0.0))
-		snare_flux = float(features.get("snare_flux", 0.0))
-		hat_flux = float(features.get("hat_flux", 0.0))
-		var nk := float(features.get("kick", 0.0))
-		var ns := float(features.get("snare", 0.0))
-		var nh := float(features.get("hat", 0.0))
+		sub_target = maxf(_finite(float(features["sub"])), lfe * 0.8)
+		bass_target = _finite(float(features["bass_sustained"]))
+		kick_flux = _finite(float(features.get("kick_flux", 0.0)))
+		snare_flux = _finite(float(features.get("snare_flux", 0.0)))
+		hat_flux = _finite(float(features.get("hat_flux", 0.0)))
+		var nk := _finite(float(features.get("kick", 0.0)))
+		var ns := _finite(float(features.get("snare", 0.0)))
+		var nh := _finite(float(features.get("hat", 0.0)))
 		kick = maxf(kick, nk)
 		snare = maxf(snare, ns)
 		hat = maxf(hat, nh)
@@ -150,9 +155,13 @@ func _detect_fallback_flux(data: PackedFloat32Array, dt: float) -> void:
 	var s_pwr := 0.0
 	var h_pwr := 0.0
 	for band in BANDS:
-		var value := maxf(data[band], data[BANDS + band])
+		var value := maxf(_finite(data[band]), _finite(data[BANDS + band]))
 		var mag := db_to_linear(value * 60.0 - 60.0) if value > 0.0 else 0.0
+		if not is_finite(mag):
+			mag = 0.0
 		var comp := log(1.0 + 12.0 * mag)
+		if not is_finite(comp):
+			comp = 0.0
 		var prev := flux_ref[band] if flux_primed else comp
 		var pos := maxf(0.0, comp - prev * 1.08)
 		if band >= KICK_START and band < KICK_END:
@@ -233,27 +242,27 @@ func apply_uniforms(material: ShaderMaterial, period: float) -> void:
 
 
 func feed_field(field: Variant, data: PackedFloat32Array, features: Dictionary) -> void:
-	field.desired_presence = clampf(float(features.get("rms", 0.0)) * 5.0, 0.0, 1.0)
-	var feed_time := float(features.get("time", -1.0))
+	field.desired_presence = clampf(_finite(float(features.get("rms", 0.0))) * 5.0, 0.0, 1.0)
+	var feed_time := _finite(float(features.get("time", -1.0)), -1.0)
 	var last_t: float = field._last_feed_time
 	var step_dt := feed_time - last_t if feed_time >= 0.0 and last_t >= 0.0 and feed_time > last_t and feed_time - last_t < 0.2 else 1.0 / 60.0
 	if feed_time >= 0.0:
 		field._last_feed_time = feed_time
 	feed(data, features, step_dt)
 	field._pending_kick_conf = maxf(float(field._pending_kick_conf), consume_kick_hit())
-	field.impulse = maxf(float(field.impulse), maxf(clampf(float(features.get("onset", 0.0)) * 8.0, 0.0, 1.0), kick))
-	field.stereo_width = float(features.get("width", 0.0))
-	field.correlation = clampf(float(features.get("correlation", 1.0)), -1.0, 1.0)
+	field.impulse = maxf(float(field.impulse), maxf(clampf(_finite(float(features.get("onset", 0.0))) * 8.0, 0.0, 1.0), kick))
+	field.stereo_width = _finite(float(features.get("width", 0.0)))
+	field.correlation = clampf(_finite(float(features.get("correlation", 1.0)), 1.0), -1.0, 1.0)
 	var energy := Vector3.ZERO
 	for band in BANDS:
-		var value := maxf(data[band], data[BANDS + band])
+		var value := maxf(_finite(data[band]), _finite(data[BANDS + band]))
 		if band < 14:
 			energy.x += value / 14.0
 		elif band < 34:
 			energy.y += value / 20.0
 		else:
 			energy.z += value / 14.0
-	energy.x = maxf(energy.x, clampf(float(features.get("lfe", 0.0)) * 4.0, 0.0, 1.0))
+	energy.x = maxf(energy.x, clampf(_finite(float(features.get("lfe", 0.0))) * 4.0, 0.0, 1.0))
 	var rise := (energy - Vector3(field.bass, field.mids, field.treble)).max(Vector3.ZERO)
 	var peak := Vector3(kick, snare, hat)
 	if not native_active:
@@ -262,8 +271,10 @@ func feed_field(field: Variant, data: PackedFloat32Array, features: Dictionary) 
 	if (int(field._caps) & 128) != 0:
 		var low_power := 0.0
 		for band in 10:
-			var value := maxf(data[band], data[BANDS + band])
+			var value := maxf(_finite(data[band]), _finite(data[BANDS + band]))
 			var magnitude := db_to_linear(value * 60.0 - 60.0) if value > 0.0 else 0.0
+			if not is_finite(magnitude):
+				magnitude = 0.0
 			low_power += magnitude * magnitude / 10.0
 		field.psyche_bass = sqrt(low_power) * 5.0
 	field.domain_targets = energy

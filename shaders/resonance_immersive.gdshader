@@ -58,7 +58,7 @@ float energy(float pitch, float channel, float age) {
 		past *= 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.05, age);
 		val = mix(current, past, smoothstep(0.0, 0.12, age));
 	}
-	return 1.0 - exp(-pow(max(val, 0.0), 1.6) * sensitivity * 1.8);
+	return val > 0.0001 ? 1.0 - exp(-pow(val, 1.6) * sensitivity * 1.8) : 0.0;
 }
 
 vec3 colour(float seed, float channel) {
@@ -120,7 +120,8 @@ vec3 surface(float u, float v, float id, float signal, float wave, float t) {
 		az += (u - 0.5) * 2.7 + t * 0.09;
 		float r = 9.0 + sin(u * 12.0 + id + t * 0.6) * 1.5 + signal * 0.6;
 		centre = vec3(cos(az) * r, sin(u * TAU + id * 2.1 + t * 0.3) * 5.5, sin(az) * r);
-		float girth = (0.08 + pow(max(0.0, sin(u * PI)), 0.6) * (0.45 + signal * 0.28)) * (1.0 + hit * 0.15);
+		float s_girth = max(0.0, sin(u * PI));
+		float girth = (0.08 + (s_girth > 1e-6 ? pow(s_girth, 0.6) : 0.0) * (0.45 + signal * 0.28)) * (1.0 + hit * 0.15);
 		return centre + vec3(cos(az) * cos(v * TAU) * girth, sin(v * TAU) * girth + wave * 0.35, sin(az) * cos(v * TAU) * girth);
 	}
 	if (immersive_style == 3) {
@@ -158,7 +159,8 @@ vec3 surface(float u, float v, float id, float signal, float wave, float t) {
 		centre = vec3(cos(az) * 11.0, 0.0, sin(az) * 11.0);
 		float address = mod(id, 16.0);
 		vec3 offset = tetra(mod(address, 4.0)) * 2.8 + tetra(floor(address / 4.0)) * 1.4;
-		vec3 rim = vec3(polygon(u, 3.0).x, -0.7, polygon(u, 3.0).y) * 0.85;
+		vec3 tri = polygon(u, 3.0);
+		vec3 rim = vec3(tri.x, -0.7, tri.y) * 0.85;
 		vec3 p = mix(rim, vec3(0.0, 1.2, 0.0), v) * (0.9 + signal * 0.2);
 		p += offset * (1.0 + hit * 0.12) + vec3(0.0, wave * 0.2, 0.0);
 		float turn = t * 0.12;

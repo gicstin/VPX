@@ -15,6 +15,9 @@ const MAX_PREVIEW_IN_FLIGHT_BUSY := 1
 const MAX_FULL_IN_FLIGHT := 2
 
 var warm := {}
+var failed_prefetch := {}
+var failed_upgrade := {}
+var inspecting := {}
 var source_cache := {}
 var source_order: Array[String] = []
 var touch_seq := 0
@@ -71,15 +74,8 @@ func open_image(player: Node, path: String, keep_music: bool, source_info: Dicti
 			player.music_path = player.current_path
 		Log.info("picture over music %s" % player.music_path.get_file())
 	else:
-		player.tracks.reset()
-		player._retire_stream()
-		player.stop()
-		player.stream = null
-		player.playback = null
-		player.playback_state.clear()
 		player.music_path = ""
-		player.frame_info = {}
-		player.video_fps = 0.0
+		stop_stream(player, false)
 	player.probe_wanted = false
 	_abort_upgrade(player)
 	if player.image != null and not player.image_path.is_empty() and player.image_path != path:
@@ -89,12 +85,31 @@ func open_image(player: Node, path: String, keep_music: bool, source_info: Dicti
 	discard_loader(player)
 	player.loading_path = path
 	player.loading_started_msec = Time.get_ticks_msec()
+	failed_prefetch.erase(path)
+	failed_upgrade.erase(path)
 	if warm.has(path):
 		var entry: Dictionary = warm[path]
 		warm.erase(path)
-		Log.info("open image %s from cache" % path)
-		_finish_image(player, entry["loader"], path, entry.get("file_info", source_info), entry.get("info", {}))
-		return
+		var use_warm := true
+		if bool(entry.get("preview", false)) and player.prefetched.has(path):
+			var pf_loader: VPXPanorama = player.prefetched[path]
+			var pf_state := pf_loader.poll()
+			if pf_state == VPXPanorama.STATUS_READY:
+				discard(player, entry["loader"])
+				use_warm = false
+			elif pf_state == VPXPanorama.STATUS_LOADING:
+				player.prefetched.erase(path)
+				upgrade_loader = pf_loader
+				upgrade_path = path
+				upgrade_file_info = entry.get("file_info", source_info)
+			else:
+				player.prefetched.erase(path)
+				discard(player, pf_loader)
+				failed_upgrade[path] = true
+		if use_warm:
+			Log.info("open image %s from cache" % path)
+			_finish_image(player, entry["loader"], path, entry.get("file_info", source_info), entry.get("info", {}))
+			return
 	if player.prefetched.has(path):
 		player.image_loader = player.prefetched[path]
 		player.prefetched.erase(path)
@@ -141,7 +156,7 @@ func _fill_prefetch(player: Node) -> void:
 		if player.prefetched[path].poll() == VPXPanorama.STATUS_LOADING:
 			in_flight += 1
 	for path in pending_prefetch_paths:
-		if path == player.current_path or player.prefetched.has(path) or not PanoramaFiles.is_image(path):
+		if path == player.current_path or player.prefetched.has(path) or failed_prefetch.has(path) or inspecting.has(path) or not PanoramaFiles.is_image(path):
 			continue
 		if warm.has(path):
 			touch_seq += 1
@@ -162,10 +177,19 @@ func _fill_prefetch(player: Node) -> void:
 
 
 func _prefetch_image(player: Node, path: String, serial: int, use_preview: bool) -> void:
+	inspecting[path] = serial
 	var info: Dictionary = await player._inspect_source(path)
-	if info.get("exists", false) and PanoramaFiles.is_image(path):
+	if int(inspecting.get(path, -1)) == serial:
+		inspecting.erase(path)
+	if serial != player.prefetch_serial:
+		if path in pending_prefetch_paths:
+			_fill_prefetch(player)
+		return
+	if path == player.current_path or player.prefetched.has(path) or failed_prefetch.has(path) or not info.get("exists", false):
+		return
+	if PanoramaFiles.is_image(path):
 		remember_source_info(path, info)
-	if serial != player.prefetch_serial or path == player.current_path or player.prefetched.has(path) or not info.get("exists", false):
+	if warm.has(path) and (use_preview or not bool(warm[path].get("preview", false))):
 		return
 	var loader := start_loader(player, path, info, use_preview)
 	if loader != null:
@@ -212,6 +236,7 @@ func poll_prefetch(player: Node) -> void:
 		var status: int = player.prefetched[path].poll()
 		if status == VPXPanorama.STATUS_FAILED:
 			Log.warn("prefetch %s failed: %s" % [path, player.prefetched[path].get_error()])
+			failed_prefetch[path] = true
 			player.prefetched.erase(path)
 			progressed = true
 		elif status == VPXPanorama.STATUS_READY:
@@ -278,6 +303,8 @@ func _poll_upgrade(player: Node, delta: float) -> void:
 		upgrade_path = ""
 		upgrade_file_info = {}
 		if status != VPXPanorama.STATUS_READY:
+			if not path.is_empty():
+				failed_upgrade[path] = true
 			_sync_needs_poll(player)
 			return
 		if path == player.image_path and player.image_loader == null:
@@ -293,7 +320,7 @@ func _poll_upgrade(player: Node, delta: float) -> void:
 		if not pending_prefetch_paths.is_empty():
 			_fill_prefetch(player)
 		return
-	if not bool(player.image_info.get("preview", false)):
+	if not bool(player.image_info.get("preview", false)) or failed_upgrade.has(player.image_path):
 		needs_poll = false
 		return
 	upgrade_delay -= delta
@@ -309,11 +336,13 @@ func _poll_upgrade(player: Node, delta: float) -> void:
 	if upgrade_loader != null:
 		upgrade_path = player.image_path
 		upgrade_file_info = info
+	else:
+		failed_upgrade[player.image_path] = true
 	_sync_needs_poll(player)
 
 
 func _sync_needs_poll(player: Node) -> void:
-	needs_poll = upgrade_loader != null or (not rapid_browse and player != null and player.image != null and bool(player.image_info.get("preview", false)))
+	needs_poll = upgrade_loader != null or (not rapid_browse and player != null and player.image != null and bool(player.image_info.get("preview", false)) and not failed_upgrade.has(player.image_path))
 
 
 func _stash_current(player: Node) -> void:
@@ -338,7 +367,7 @@ func _stash_ready(path: String, loader: VPXPanorama, file_info: Dictionary, know
 		"vram": vram,
 		"touched": touch_seq,
 	}
-	_evict_warm(PackedStringArray())
+	_evict_warm(pending_prefetch_paths)
 
 
 func _evict_warm(protected: PackedStringArray) -> void:
@@ -387,6 +416,9 @@ func clear_cache(player: Node) -> void:
 		discard(player, player.prefetched[path])
 	player.prefetched.clear()
 	pending_prefetch_paths = PackedStringArray()
+	failed_prefetch.clear()
+	failed_upgrade.clear()
+	inspecting.clear()
 	warm.clear()
 	source_cache.clear()
 	source_order.clear()
@@ -408,3 +440,44 @@ func is_ready_cached(player: Node, path: String) -> bool:
 	if player.prefetched.has(path):
 		return player.prefetched[path].poll() == VPXPanorama.STATUS_READY
 	return false
+
+
+static func reset_stream_state(player: Node) -> void:
+	player.tracks.reset()
+	player.chapters = []
+	player.clear_loop()
+	player.frame_info = {}
+	player.stream_metadata = {}
+	player.video_fps = 0.0
+	player.hardware_decoding = false
+	player.probe_wanted = false
+
+
+static func stop_stream(player: Node, clear_title := true) -> void:
+	player._retire_stream()
+	player.stop()
+	player.stream = null
+	player.playback = null
+	player.playback_state.clear()
+	reset_stream_state(player)
+	if clear_title:
+		player.source_title = ""
+
+
+static func cancel_image_request(player: Node) -> void:
+	if is_instance_valid(player.image_request):
+		player.image_request.cancel_request()
+		player.image_request.queue_free()
+		player.image_request = null
+
+
+func abort_all(player: Node) -> void:
+	cancel_image_request(player)
+	if upgrade_loader != null:
+		upgrade_loader.abort()
+	for loader in player.prefetched.values():
+		if loader != null:
+			loader.abort()
+	for loader in ([player.image_loader] if player.image_loader != null else []) + player.discarded_loaders:
+		if loader != null:
+			loader.abort()

@@ -125,7 +125,7 @@ func update(main: Node, delta: float) -> void:
 			else:
 				repeat_timer -= delta * (KEY_FAST_FACTOR if fast else 1.0)
 				if repeat_timer <= 0.0:
-					repeat_timer += SEEK_REPEAT_INTERVAL
+					repeat_timer = SEEK_REPEAT_INTERVAL
 					main.seek_relative((main.DESKTOP_SEEK_STEP_LARGE if fast else main.DESKTOP_SEEK_STEP) * held_direction)
 	if held_key == KEY_NONE and not external_hold and pending_settle:
 		settle_timer -= delta
@@ -153,6 +153,8 @@ func flush_settle(main: Node) -> void:
 
 func handle_vr_stick_hold(pointer: Node, main: Node, axis: Vector2, delta: float) -> bool:
 	if main == null or not main._image_navigation_active() or axis.x == 0.0 or (pointer.grip_held and pointer.trigger_held):
+		if main != null:
+			release_vr_stick_hold(main)
 		return false
 	pointer.hold_time += delta
 	if pointer.hold_time < IMAGE_REPEAT_DELAY:

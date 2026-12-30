@@ -82,7 +82,7 @@ float hash(float n) {
 }
 
 float shaped(float value) {
-	return 1.0 - exp(-pow(max(0.0, value), 1.35) * sensitivity * 1.5);
+	return value > 0.0001 ? 1.0 - exp(-pow(value, 1.35) * sensitivity * 1.5) : 0.0;
 }
 
 float gate(float value) {

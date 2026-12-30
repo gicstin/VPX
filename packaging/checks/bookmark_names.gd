@@ -56,7 +56,7 @@ func _run() -> void:
 	quick._rebuild_marks()
 	await frames()
 	quick.bookmark_list.get_child(0).get_child(1).pressed.emit()
-	check(quick.bookmark_editor.visible and quick.bookmark_presets.item_count == 3, "Rename opens editor with history presets")
+	check(quick.bookmark_editor.visible and quick.bookmark_presets.item_count >= 3 and quick.bookmark_presets.get_item_text(1) == "ACTION" and quick.bookmark_presets.get_item_text(2) == "Opening Ελληνικά", "Rename opens editor with history presets")
 	quick.bookmark_presets.item_selected.emit(1)
 	check(quick.bookmark_name_field.text == "ACTION", "preset fills editable name")
 	quick._save_bookmark_name()
@@ -72,7 +72,7 @@ func _run() -> void:
 	check(player.bookmark_name(24.0) == "Keyboard name", "VR name saves")
 	quick._edit_bookmark(24.0)
 	quick.bookmark_name_field.text = "Discard me"
-	quick.bookmark_editor.get_child(2).get_child(2).pressed.emit()
+	quick.bookmark_editor.get_child(3).get_child(2).pressed.emit()
 	check(player.bookmark_name(24.0) == "Keyboard name" and not quick.bookmark_editor.visible, "cancel leaves saved name untouched")
 	quick._edit_bookmark(24.0)
 	player.current_path = "bookmark-test.mp4"

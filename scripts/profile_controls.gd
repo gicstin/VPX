@@ -10,6 +10,7 @@ var status: Label
 var update_button: Button
 var rename_button: Button
 var delete_button: Button
+var _action_buttons: Array[Button] = []
 
 
 func _ready() -> void:
@@ -26,7 +27,7 @@ func _ready() -> void:
 	selector.clip_text = true
 	selector.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	selector.size_flags_horizontal = SIZE_EXPAND_FILL
-	selector.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+	selector.custom_minimum_size.y = VpxTheme.row_height()
 	selector.item_selected.connect(func(index: int) -> void:
 		Settings.profiles.select(selector.get_item_metadata(index))
 		_sync())
@@ -51,27 +52,47 @@ func _ready() -> void:
 	visibility_changed.connect(func() -> void:
 		if _sync_dirty and is_visible_in_tree():
 			_sync())
+	set_process(false)
 	_sync()
 
 
 var _sync_dirty := false
 
 
+func refresh_profile() -> void:
+	if selector != null:
+		selector.custom_minimum_size.y = VpxTheme.row_height()
+	var hit := VpxTheme.min_hit()
+	for button in _action_buttons:
+		button.custom_minimum_size.y = hit
+
+
+func _process(_delta: float) -> void:
+	if not _sync_dirty:
+		set_process(false)
+		return
+	if is_visible_in_tree() and not PerfHelpers.viewport_disabled(self):
+		_sync()
+
+
 func _button(row: HBoxContainer, text: String) -> Button:
 	var button := Button.new()
 	button.text = text
 	Tooltips.set_text(button, {"Save current": "Save current viewing settings as a new profile", "Update": "Replace the selected profile with current viewing settings", "Rename": "Rename the selected viewing profile", "Delete": "Delete the selected viewing profile"}.get(text, text))
-	button.custom_minimum_size.y = SettingRow.ROW_HEIGHT
+	button.custom_minimum_size.y = VpxTheme.min_hit()
 	button.size_flags_horizontal = SIZE_EXPAND_FILL
 	row.add_child(button)
+	_action_buttons.append(button)
 	return button
 
 
 func _sync() -> void:
 	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self):
 		_sync_dirty = true
+		set_process(true)
 		return
 	_sync_dirty = false
+	set_process(false)
 	selector.clear()
 	selector.add_item("Custom")
 	selector.set_item_metadata(0, "")

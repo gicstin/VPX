@@ -62,7 +62,6 @@ func _pull() -> void:
 		buttons[i].set_pressed_no_signal(hit)
 		matched = matched or hit
 	_paint(custom_button, current)
-	if not matched:
-		custom_button.set_pressed_no_signal(true)
+	custom_button.set_pressed_no_signal(not matched)
 	if custom_row != null:
 		custom_row.visible = custom_button.button_pressed

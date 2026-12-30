@@ -131,3 +131,68 @@ def layout_changes_mid_stream(ctx):
         x = (rng.standard_normal((4800, channels)) * 0.2).astype(np.float32)
         y = r.run(x)
         ctx.true("finite after switching to %s" % layout, bool(np.isfinite(y).all()))
+
+
+@check("robustness", "rate_changes_mid_stream")
+def rate_changes_mid_stream(ctx):
+    rng = np.random.default_rng(14)
+    r = ctx.engine.new(layout="stereo", rate=44100, stereo_mode=1, room_amount=0.8)
+    for rate in (48000, 96000, 22050, 32000, 192000, 48000):
+        r.lib.vsa_configure(r.handle, b"stereo", rate)
+        x = (rng.standard_normal((4800, 2)) * 0.2).astype(np.float32)
+        y = r.run(x)
+        ctx.true("finite and bounded after switching to %d Hz" % rate, bool(np.isfinite(y).all()) and float(np.abs(y).max()) <= 1.0)
+
+
+@check("robustness", "sse2_matches_scalar_room")
+def sse2_matches_scalar_room(ctx):
+    import ctypes
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    raw = (ctx.source_dir / "vpx_spatial_audio.cpp").read_text()
+    if "defined(__SSE2__)" not in raw:
+        ctx.true("source contains SSE2 path", False)
+        return
+    prefix = engine_module.find_ffmpeg_prefix()
+    hdr = Path(engine_module.HERE) / "native"
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        scalar_src = td / "vpx_spatial_audio.cpp"
+        scalar_src.write_text(raw.replace("defined(__SSE2__)", "0"))
+        scalar_so = td / "libvsa_scalar.so"
+        cmd = ["g++", "-std=c++17", "-O2", "-fPIC", "-shared", "-DGDEXTENSION",
+               "-I" + str(hdr / "stubs"), "-I" + str(ctx.source_dir), "-I" + str(prefix / "include"),
+               str(hdr / "vsa.cpp"), str(scalar_src), "-o", str(scalar_so),
+               "-L" + str(prefix / "lib"), "-lavutil", "-Wl,-rpath," + str(prefix / "lib")]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        ctx.true("scalar build succeeds", result.returncode == 0, result.stderr[-200:])
+        if result.returncode != 0:
+            return
+        scalar_lib = ctypes.CDLL(str(scalar_so))
+        scalar_lib.vsa_new.restype = ctypes.c_void_p
+        scalar_lib.vsa_free.argtypes = [ctypes.c_void_p]
+        scalar_lib.vsa_configure.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        scalar_lib.vsa_set_param.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+        scalar_lib.vsa_apply.argtypes = [ctypes.c_void_p]
+        scalar_lib.vsa_process.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+        rng = np.random.default_rng(42)
+        x = (rng.standard_normal((24000, 2)) * 0.25).astype(np.float32)
+        x[:, 1] *= 0.35
+        for mode in (1, 2, 3):
+            r = ctx.engine.new(layout="stereo", stereo_mode=mode, room_amount=1.0, stereo_distance=0.7)
+            a = r.run(x)
+            h = ctypes.c_void_p(scalar_lib.vsa_new())
+            scalar_lib.vsa_set_param(h, b"stereo_mode", float(mode))
+            scalar_lib.vsa_set_param(h, b"room_amount", 1.0)
+            scalar_lib.vsa_set_param(h, b"stereo_distance", 0.7)
+            scalar_lib.vsa_apply(h)
+            scalar_lib.vsa_configure(h, b"stereo", 48000)
+            b = np.empty_like(x)
+            for s in range(0, len(x), 1024):
+                blk = np.ascontiguousarray(x[s:s + 1024])
+                ob = np.empty_like(blk)
+                scalar_lib.vsa_process(h, blk.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(blk), ob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                b[s:s + 1024] = ob
+            scalar_lib.vsa_free(h)
+            ctx.le("SSE2 vs scalar max diff (mode %d, room+distance)" % mode, float(np.abs(a - b).max()), 1e-5)

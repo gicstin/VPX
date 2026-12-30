@@ -19,6 +19,7 @@ var scene_material := ShaderMaterial.new()
 
 var loaded_path := ""
 var loading_path := ""
+var _failed_path := ""
 var status_text := ""
 var is_hdr := false
 var image: VPXPanorama
@@ -103,7 +104,10 @@ func _on_settings_changed() -> void:
 		scene_material.set_shader_parameter("scene_brightness", float(Settings.scene_panorama_brightness))
 		scene_material.set_shader_parameter("hdr_exposure", pow(2.0, float(Settings.scene_panorama_exposure)))
 	var path := Settings.scene_panorama_path.strip_edges()
+	if path != _failed_path:
+		_failed_path = ""
 	if Settings.background != Settings.Background.PANORAMA:
+		_failed_path = ""
 		_discard_loader()
 		if path != loaded_path:
 			_clear_loaded()
@@ -117,7 +121,7 @@ func _on_settings_changed() -> void:
 		_clear_loaded()
 		_set_status("")
 		return
-	if path == loaded_path or path == loading_path:
+	if path == loaded_path or path == loading_path or path == _failed_path:
 		return
 	_start_load(path)
 
@@ -126,24 +130,31 @@ func _start_load(path: String) -> void:
 	_discard_loader()
 	if not PanoramaFiles.is_image(path):
 		_clear_loaded()
+		_failed_path = path
 		_set_status("Unsupported image format")
 		return
 	if not FileAccess.file_exists(path):
 		_clear_loaded()
+		_failed_path = path
 		_set_status("File not found")
 		return
 	var faces := PanoramaFiles.cube_faces(path)
-	var equirect := PanoramaFiles.equirect_for(path)
 	var use_cube := faces.size() == PanoramaFiles.CUBE_ORDER.size()
-	var sources := faces if use_cube else PackedStringArray([equirect if not equirect.is_empty() else path])
+	var sources: PackedStringArray
+	if use_cube:
+		sources = faces
+	else:
+		var equirect := PanoramaFiles.equirect_for(path)
+		sources = PackedStringArray([equirect if not equirect.is_empty() else path])
 	var next_loader := VPXPanorama.new()
 	if next_loader.start(sources, VPXPanorama.LAYOUT_CUBE if use_cube else VPXPanorama.LAYOUT_TILED, true) != OK:
 		_clear_loaded()
+		_failed_path = path
 		_set_status("Could not load scene image")
 		return
 	loader = next_loader
 	loading_path = path
-	is_hdr = path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	is_hdr = sources[0].get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
 	_set_status("Loading…")
 
 
@@ -161,6 +172,8 @@ func _poll_loader() -> void:
 		var reason := finished.get_error()
 		Log.warn("panorama scene %s failed: %s" % [path, reason])
 		_clear_loaded()
+		if Settings.background == Settings.Background.PANORAMA and path == Settings.scene_panorama_path.strip_edges():
+			_failed_path = path
 		_set_status("Failed to load" if reason.is_empty() else reason)
 		return
 	if Settings.background != Settings.Background.PANORAMA or path != Settings.scene_panorama_path.strip_edges():

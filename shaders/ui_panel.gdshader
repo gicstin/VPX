@@ -3,7 +3,7 @@ render_mode unshaded, cull_back, depth_test_disabled, depth_draw_never, shadows_
 
 #include "res://shaders/yuv.gdshaderinc"
 
-uniform sampler2D panel_texture : source_color, filter_linear;
+uniform sampler2D panel_texture : source_color, filter_linear, repeat_disable;
 uniform float opacity = 1.0;
 uniform bool video_glow = false;
 uniform bool has_mipmaps = false;

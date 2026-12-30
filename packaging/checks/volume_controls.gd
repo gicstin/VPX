@@ -86,6 +86,8 @@ func run() -> void:
 	check(settings.volume == 50, "VR thumbstick down lowers mini volume")
 	pointer.last_uv = Vector2(-1, -1)
 	check(not pointer._hovering_volume(), "VR ignores stale hover outside panel")
+	main.player.current_path = "volume-test.mp4"
+	main.ui._update_transport()
 	main.ui.set_process(false)
 	main.ui.reparent(viewport)
 	controls.hide()

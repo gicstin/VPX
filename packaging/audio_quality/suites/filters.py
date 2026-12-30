@@ -165,3 +165,38 @@ def resampling_quality(ctx):
             y = filterchain.apply(tone, "aresample=%d%s" % (dst, options), rate=src, out_rate=dst)
             image = analysis.thdn(y[:, 0], high, fs=dst, skip=0.5, guard_hz=60.0)
             ctx.le("no images of a %.0f Hz tone (%d to %d)" % (high, src, dst), image, -80.0, " dBc")
+
+
+@check("filters", "resample_native_continuity")
+def resample_native_continuity(ctx):
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    import engine as engine_module
+    prefix = engine_module.find_ffmpeg_prefix()
+    native_dir = Path(engine_module.HERE) / "native"
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        if (ctx.source_dir / "vpx_audio_resample.cpp").exists() and (ctx.source_dir / "vpx_audio_resample.h").exists():
+            rdir = ctx.source_dir
+        else:
+            patch_path = engine_module.PATCHES / "audio-static-fix.patch"
+            wanted = "".join(chunk for name, chunk in engine_module._sections(patch_path.read_text()) if name in ("vpx_audio_resample.cpp", "vpx_audio_resample.h"))
+            pf = td / "resample.patch"
+            pf.write_text(wanted)
+            res = subprocess.run(["patch", "-p1", "-N", "-s", "-d", str(td), "-i", str(pf)], capture_output=True, text=True)
+            ctx.true("extract vpx_audio_resample from audio-static-fix.patch", res.returncode == 0, res.stderr[-200:])
+            if res.returncode != 0:
+                return
+            rdir = td
+        binary = td / "test_resample"
+        cmd = ["g++", "-std=c++17", "-O2", "-Wall", "-I" + str(rdir), "-I" + str(prefix / "include"),
+               str(native_dir / "test_resample.cpp"), str(rdir / "vpx_audio_resample.cpp"),
+               "-o", str(binary), "-L" + str(prefix / "lib"), "-lavfilter", "-lswresample", "-lavutil",
+               "-Wl,-rpath," + str(prefix / "lib")]
+        build = subprocess.run(cmd, capture_output=True, text=True)
+        ctx.true("native resampler test builds cleanly", build.returncode == 0, build.stderr[-400:])
+        if build.returncode != 0:
+            return
+        run = subprocess.run([str(binary)], capture_output=True, text=True, env=dict(__import__("os").environ, LD_LIBRARY_PATH=str(prefix / "lib")))
+        ctx.true("native resampler continuity and drain tests pass", run.returncode == 0, (run.stdout + run.stderr)[-400:])

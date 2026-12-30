@@ -24,14 +24,14 @@ float stars(vec3 d) {
 		return 0.0;
 	}
 	vec3 centre = (cell + 0.5) * (1.0 / 160.0);
-	float near = smoothstep(0.0026, 0.0, length(d - normalize(centre)));
+	float near = 1.0 - smoothstep(0.0, 0.0026, length(d - normalize(centre)));
 	return near * (0.6 + 0.4 * sin(clock * (1.0 + n * 4.0) + n * 30.0));
 }
 
 void fragment() {
 	vec3 d = normalize(direction);
 	float elevation = asin(clamp(d.y, -1.0, 1.0));
-	float a = atan(d.x, -d.z);
+	float a = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 	float t = clock;
 	float horizon = exp2(-abs(elevation) * 8.65617);
 	float toward = mix(0.35, 1.45, sound_at(a, 0.15));
@@ -61,7 +61,7 @@ void fragment() {
 		float c2 = c_val * c_val;
 		float caustic = c2 * c2 * c2;
 		colour = mix(colour_a * 0.006, colour_a * 0.03, surface) + colour_c * caustic * surface * (0.01 + (harmonic * 0.05 + percussive * 0.03) * toward * sky_const.y);
-		colour *= 1.0 - smoothstep(0.0, -0.5, elevation) * 0.7;
+		colour *= 0.3 + 0.7 * smoothstep(-0.5, 0.0, elevation);
 	}
 	if (build > 0.0001) {
 		float f_arg = wrap_angle(a) * sky_const.z;

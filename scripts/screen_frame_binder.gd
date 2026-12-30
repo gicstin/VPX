@@ -55,14 +55,19 @@ func reset(targets: Array) -> void:
 
 
 func invalidate(target: ShaderMaterial) -> void:
-	_target_fmt_gen.erase(target)
+	if target != null:
+		_target_fmt_gen.erase(target.get_instance_id())
 
 
 func bind_target(target: ShaderMaterial, playback: FFmpegVideoStreamPlayback, current: int, rgb: bool, picture: Texture2D) -> void:
-	var need_fmt: bool = int(_target_fmt_gen.get(target, -1)) != _fmt_gen
+	var target_id := target.get_instance_id()
+	var need_fmt: bool = int(_target_fmt_gen.get(target_id, -1)) != _fmt_gen
 	if rgb:
 		target.set_shader_parameter("plane_y", picture)
 		if need_fmt:
+			target.set_shader_parameter("plane_c", null)
+			target.set_shader_parameter("plane_c2", null)
+			target.set_shader_parameter("plane_a", null)
 			target.set_shader_parameter("packed_rgb", true)
 			target.set_shader_parameter("has_alpha", has_alpha)
 			target.set_shader_parameter("has_mipmaps", false)
@@ -71,7 +76,7 @@ func bind_target(target: ShaderMaterial, playback: FFmpegVideoStreamPlayback, cu
 			target.set_shader_parameter("full_range", true)
 			target.set_shader_parameter("transfer_function", 0)
 			target.set_shader_parameter("wide_gamut", false)
-			_target_fmt_gen[target] = _fmt_gen
+			_target_fmt_gen[target_id] = _fmt_gen
 		return
 	target.set_shader_parameter("plane_y", playback.get_plane_texture(0, current))
 	target.set_shader_parameter("plane_c", picture)
@@ -81,7 +86,7 @@ func bind_target(target: ShaderMaterial, playback: FFmpegVideoStreamPlayback, cu
 		target.set_shader_parameter("packed_rgb", false)
 		target.set_shader_parameter("has_mipmaps", _has_mips)
 		apply_format(target, _info, _chroma_alpha)
-		_target_fmt_gen[target] = _fmt_gen
+		_target_fmt_gen[target_id] = _fmt_gen
 	else:
 		if not _semi:
 			target.set_shader_parameter("plane_c2", playback.get_plane_texture(2, current))

@@ -1,5 +1,6 @@
 extends Node
 
+const VRFlatGrab := preload("res://scripts/vr_flat_grab.gd")
 static var _layer_shader: Shader
 const PIXELS_PER_DEGREE := 32.0
 const MAX_SIZE := 4096
@@ -17,6 +18,7 @@ var screen: MeshInstance3D
 var menu_panel: Node3D
 var subtitle_view: Node
 var overlays: Array[Node3D] = []
+var blocking_overlays: Array[Node3D] = []
 var origin: XROrigin3D
 var xr_active := false
 var force_offscreen := false
@@ -32,10 +34,34 @@ var unsupported_kinds := {}
 var last_span := -1.0
 var pending_passes := 0
 var _scaled_main_vp := false
+var _flat_rot_latched := false
+var _latch_path := ""
+var _latch_proj := -1
 
 
 func _ready() -> void:
-	Settings.changed.connect(func() -> void: dirty = true)
+	process_priority = 10
+	if not Settings.changed.is_connected(_on_settings_changed):
+		Settings.changed.connect(_on_settings_changed)
+
+
+func _exit_tree() -> void:
+	_teardown()
+	if Settings.changed.is_connected(_on_settings_changed):
+		Settings.changed.disconnect(_on_settings_changed)
+
+
+func _on_settings_changed() -> void:
+	dirty = true
+
+
+func _sync_rot_latch() -> void:
+	if player != null and (player.current_path != _latch_path or Settings.projection != _latch_proj):
+		_latch_path = player.current_path
+		_latch_proj = Settings.projection
+		_flat_rot_latched = false
+	if Settings.projection == Settings.ProjectionMode.FLAT and (absf(Settings.flat_rotation) > 0.001 or (screen != null and screen.get("flat_rotating") == true)):
+		_flat_rot_latched = true
 
 
 func is_active() -> bool:
@@ -47,6 +73,9 @@ func _wanted() -> bool:
 		return false
 	if subtitle_view != null and subtitle_view.has_method("needs_3d_overlay") and bool(subtitle_view.call("needs_3d_overlay")):
 		return false
+	for node in blocking_overlays:
+		if is_instance_valid(node) and node.visible:
+			return false
 	if not Settings.compositor_layer or (not xr_active and not force_offscreen):
 		return false
 	if xr_active and unsupported_kinds.get(_kind(), false):
@@ -60,6 +89,7 @@ func _wanted() -> bool:
 
 
 func _process(delta: float) -> void:
+	_sync_rot_latch()
 	var wanted := _wanted()
 	if not wanted:
 		if active:
@@ -70,14 +100,15 @@ func _process(delta: float) -> void:
 		var eyes := 2 if Settings.stereo != Settings.Stereo.MONO and not Settings.single_eye else 1
 		var key := "%s %d %s %s" % [_kind(), eyes, sizes, Settings.background]
 		if key != config_key:
-			_teardown()
+			_teardown(false)
 			if not _build(eyes, sizes):
 				return
 			config_key = key
 			active = true
 			pending_passes = 2
-			last_span = -1.0
-			dirty = true
+			last_span = clampf(deg_to_rad(_span_degrees()), 0.001, MAX_CENTRAL_ANGLE)
+			dirty = false
+			last_serial = screen.bound_serial
 	_place()
 	_sync_main_vp_scale()
 	var serial: int = screen.bound_serial
@@ -94,11 +125,39 @@ func _process(delta: float) -> void:
 			viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 
+func _prune_nodes(list: Array[Node3D]) -> void:
+	var write := 0
+	for i in list.size():
+		if is_instance_valid(list[i]):
+			list[write] = list[i]
+			write += 1
+	list.resize(write)
+
+
 func set_overlays(nodes: Array) -> void:
 	overlays.clear()
 	for node in nodes:
-		if node is Node3D:
+		if is_instance_valid(node) and node is Node3D:
 			overlays.append(node)
+
+
+func set_blocking_overlays(nodes: Array) -> void:
+	blocking_overlays.clear()
+	for node in nodes:
+		if is_instance_valid(node) and node is Node3D:
+			blocking_overlays.append(node)
+
+
+func register_overlay(node: Node, blocks_layer := false) -> void:
+	_prune_nodes(overlays)
+	_prune_nodes(blocking_overlays)
+	if not is_instance_valid(node) or not (node is Node3D):
+		return
+	var node3d := node as Node3D
+	if not overlays.has(node3d):
+		overlays.append(node3d)
+	if blocks_layer and not blocking_overlays.has(node3d):
+		blocking_overlays.append(node3d)
 
 
 var _host_siblings: Array[Node3D] = []
@@ -160,7 +219,9 @@ func _sync_materials(sync_params: bool) -> void:
 	var dir_id: bool = screen.is_direction_identity()
 	var has_mips := Settings.playback_priority == Settings.PlaybackPriority.SHARP
 	var flat_tiles := 1
-	var flat_angles := Vector2(Settings.screen_size, Settings.screen_size / maxf(screen.flat_rotated_aspect(), 0.1))
+	var base_w := Settings.flat_screen_width()
+	var flat_target := VRFlatGrab.flat_quad_size(base_w, screen.flat_source_aspect(), Settings.flat_rotation)
+	var flat_angles := VRFlatGrab.flat_angles(flat_target, base_w)
 	var sharpness: float = float(Settings.SHARPNESS_GAINS[clampi(Settings.sharpness_level, 0, Settings.SHARPNESS_GAINS.size() - 1)])
 	var deband: Vector2 = Settings.DEBAND_PARAMS[clampi(Settings.deband, 0, Settings.DEBAND_PARAMS.size() - 1)]
 	var crop := Settings.crop_rect()
@@ -247,9 +308,11 @@ func _source_eye_size() -> Vector2:
 func _layer_sizes() -> Vector2i:
 	var source := _source_eye_size()
 	if Settings.projection == Settings.ProjectionMode.FLAT:
-		var raw_width := minf(maxf(source.x, source.y) if absf(Settings.flat_rotation) > 0.001 else source.x, Settings.screen_size * PIXELS_PER_DEGREE)
+		_sync_rot_latch()
+		var rotating := _flat_rot_latched
+		var raw_width := minf(maxf(source.x, source.y) if rotating else source.x, Settings.screen_size * PIXELS_PER_DEGREE)
 		var width := ceilf(raw_width / float(SIZE_BUCKET)) * float(SIZE_BUCKET)
-		var height := width / maxf(screen.flat_rotated_aspect(), 0.1)
+		var height := width if rotating else width / maxf(screen.flat_rotated_aspect(), 0.1)
 		return _clamp_size(Vector2(width, height))
 	var span := _span_degrees()
 	var source_density := source.x / span
@@ -321,28 +384,48 @@ func _build(eyes: int, size: Vector2i) -> bool:
 		_teardown()
 		return false
 	screen.hidden_by_layer = native
+	_sync_screen_visibility()
 	_sync_materials(true)
 	Log.info("compositor layer %s, %d eye image(s) %dx%d%s" % [kind, eyes, size.x, size.y, "" if native else " (offscreen)"])
 	return true
 
 
-func _teardown() -> void:
+func _teardown(restore_screen := true) -> void:
 	if _scaled_main_vp:
 		_scaled_main_vp = false
 		var vp := get_viewport()
 		if vp != null:
 			vp.scaling_3d_scale = 1.0
 	for layer in layers:
+		if not is_instance_valid(layer):
+			continue
+		layer.visible = false
+		if layer.get_parent() != null:
+			layer.get_parent().remove_child(layer)
 		layer.queue_free()
 	for viewport in viewports:
+		if not is_instance_valid(viewport):
+			continue
+		if viewport.get_parent() != null:
+			viewport.get_parent().remove_child(viewport)
 		viewport.queue_free()
 	layers.clear()
 	viewports.clear()
 	materials.clear()
 	config_key = ""
 	active = false
-	if screen != null:
+	if is_instance_valid(screen):
 		screen.hidden_by_layer = false
+		if restore_screen:
+			_sync_screen_visibility()
+
+
+func _sync_screen_visibility() -> void:
+	if not is_instance_valid(screen) or not screen.is_inside_tree() or not screen.has_method("sync_layer_visibility"):
+		return
+	var scr_player: Variant = screen.get("player")
+	if is_instance_valid(scr_player) and not scr_player.is_image():
+		screen.sync_layer_visibility()
 
 
 func _place() -> void:

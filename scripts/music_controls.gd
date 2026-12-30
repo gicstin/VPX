@@ -289,7 +289,11 @@ func refresh_profile() -> void:
 	Style.style_play_button(play_button, _play_size(), _play_icon_size())
 	favorite_state = -1
 	rating_state = -1
-	if rate_button != null:
+	if player != null:
+		_refresh_rating()
+		_refresh_favorite()
+		_refresh_volume()
+	elif rate_button != null:
 		Style.style_rate_button(rate_button, 0, hit)
 	if quick_mix != null and quick_mix.has_method("refresh_profile"):
 		quick_mix.call("refresh_profile")
@@ -300,6 +304,7 @@ func refresh_profile() -> void:
 
 func _process(delta: float) -> void:
 	if not is_visible_in_tree():
+		seeking = false
 		adjusting_volume = false
 		return
 	var hovered := get_viewport().gui_get_hovered_control()
@@ -349,7 +354,9 @@ func refresh() -> void:
 		if int(pos_val) != _last_time_sec or int(len_val) != _last_len_sec:
 			_last_time_sec = int(pos_val)
 			_last_len_sec = int(len_val)
+			refreshing = true
 			progress.max_value = maxf(len_val, 1.0)
+			refreshing = false
 			time_label.text = "%s / %s" % [_format_time(pos_val), "LIVE" if live else _format_time(len_val)]
 		return
 	_refresh_sig = sig
@@ -418,6 +425,7 @@ func _cycle_style(direction: int) -> void:
 func set_collapsed(value: bool) -> void:
 	collapsed = value
 	seeking = false
+	adjusting_volume = false
 	if collapsed:
 		scene_picker.close()
 	rows.visible = not collapsed
@@ -578,7 +586,7 @@ func _rate_button(parent: Control) -> Button:
 
 
 func _format_time(seconds: float) -> String:
-	var total := int(seconds)
+	var total := maxi(0, int(seconds)) if is_finite(seconds) else 0
 	if total >= 3600:
 		return "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]
 	return "%d:%02d" % [total / 60, total % 60]

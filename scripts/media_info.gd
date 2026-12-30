@@ -21,7 +21,8 @@ const THUMB_POSITION := 0.3
 const NICE := "15"
 const PROBE_SCRIPT := "exec nice -n %s ffprobe -v error -select_streams V:0 -read_intervals \"%%+#1\" -show_entries stream=width,height,avg_frame_rate,codec_name:stream_tags=stereo_mode:stream_side_data:frame=width,height:frame_tags=stereo_mode:frame_side_data:format=duration -of json \"$1\" > \"$2\""
 const AUDIO_THUMB_SCRIPT := "exec nice -n %s ffmpeg -v error -y -i \"$1\" -map 0:v -frames:v 1 -vf \"$4\" -q:v 3 \"$2\""
-const VIDEO_THUMB_SCRIPT := "nice -n %s ffmpeg -v error -y -noaccurate_seek -skip_frame nokey -ss \"$3\" -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\" 2>/dev/null; [ -s \"$2\" ] || exec nice -n 15 ffmpeg -v error -y -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\""
+const VIDEO_THUMB_SCRIPT := "exec nice -n %s ffmpeg -v error -y -noaccurate_seek -skip_frame nokey -ss \"$3\" -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\" 2>/dev/null"
+const VIDEO_THUMB_FALLBACK_SCRIPT := "exec nice -n %s ffmpeg -v error -y -i \"$1\" -frames:v 1 -an -sn -dn -vf \"$4\" -q:v 3 \"$2\""
 const IMAGE_THUMB_SCRIPT := "exec nice -n %s ffmpeg -v error -y -i \"$1\" -frames:v 1 -vf \"$4\" -q:v 3 \"$2\""
 const CROP_SHARE := {
 	Settings.ProjectionMode.FLAT: 1.0,
@@ -127,6 +128,9 @@ func _verify(path: String) -> void:
 
 func thumbnail(path: String) -> Texture2D:
 	if textures.has(path):
+		if texture_order.is_empty() or texture_order[-1] != path:
+			texture_order.erase(path)
+			texture_order.append(path)
 		return textures[path]
 	var entry := info(path)
 	if not entry.get("thumb", "").is_empty() and not loading.has(path) and path not in pending_loads:
@@ -428,9 +432,11 @@ func _thumb_job(job: Dictionary) -> Dictionary:
 	if not native.is_empty():
 		return native
 	var ran := _run(job["script"], job["args"])
+	var output: String = job["output"]
+	if ran and (not FileAccess.file_exists(output) or FileAccess.get_size(output) <= 0) and job.has("fallback_script"):
+		ran = _run(job["fallback_script"], job["args"])
 	if job.has("hdr_source"):
 		DirAccess.remove_absolute(job["args"][0])
-	var output: String = job["output"]
 	if not ran or not FileAccess.file_exists(output) or FileAccess.get_size(output) <= 0:
 		DirAccess.remove_absolute(output)
 		return {"timeout": true} if not ran else {"failed": true}
@@ -444,28 +450,29 @@ func _finish_probe(result: Dictionary) -> void:
 		if requested.has(path):
 			request(path)
 		return
-	signatures[path] = result["sig"]
 	if result.get("missing", false):
 		in_flight.erase(path)
 		return
+	signatures[path] = result["sig"]
 	if result.get("timeout", false):
 		_store_failure(path, "timeout in probe")
 		return
 	var data: Variant = result.get("data")
-	if not data is Dictionary or (data.get("streams", []) as Array).is_empty():
+	var streams: Variant = data.get("streams") if data is Dictionary else null
+	if not streams is Array or (streams as Array).is_empty() or not (streams as Array)[0] is Dictionary:
 		if path.get_extension().to_lower() in VPXPlayer.AUDIO_EXTENSIONS and data is Dictionary:
 			_begin_audio(path, result)
 			return
 		_store_failure(path, "no video stream")
 		return
-	var stream: Dictionary = data["streams"][0]
+	var stream: Dictionary = (streams as Array)[0]
 	var entry := {
 		"sig": result["sig"],
 		"width": int(stream.get("width", 0)),
 		"height": int(stream.get("height", 0)),
 		"codec": str(stream.get("codec_name", "")),
 		"fps": _parse_rate(str(stream.get("avg_frame_rate", "0/1"))),
-		"duration": float(data.get("format", {}).get("duration", 0.0)) if not PanoramaFiles.is_image(path) else 0.0,
+		"duration": 0.0 if PanoramaFiles.is_image(path) else _parse_duration(data),
 		"created": Time.get_unix_time_from_system(),
 	}
 	if entry["width"] <= 0 or entry["height"] <= 0:
@@ -475,6 +482,15 @@ func _finish_probe(result: Dictionary) -> void:
 	if not metadata.is_empty():
 		entry["meta"] = metadata
 	_begin_thumb(path, entry, result)
+
+
+static func _parse_duration(data: Dictionary) -> float:
+	var fmt: Variant = data.get("format")
+	if not fmt is Dictionary:
+		return 0.0
+	var raw: Variant = (fmt as Dictionary).get("duration")
+	var val: float = float(raw) if raw is int or raw is float else (raw.to_float() if raw is String and raw.is_valid_float() else 0.0)
+	return val if is_finite(val) and val > 0.0 else 0.0
 
 
 static func metadata_from_side_data(side_data: Array, width: int, height := 0) -> Dictionary:
@@ -489,7 +505,7 @@ func _begin_audio(path: String, probe: Dictionary) -> void:
 		"height": 0,
 		"codec": "audio",
 		"fps": 0.0,
-		"duration": float(data.get("format", {}).get("duration", 0.0)),
+		"duration": _parse_duration(data),
 		"audio": true,
 		"cover_aspect_preserved": true,
 		"created": Time.get_unix_time_from_system(),
@@ -533,6 +549,7 @@ func _begin_thumb(path: String, entry: Dictionary, probe: Dictionary) -> void:
 			job["args"][0] = output.get_basename() + "-hdr.jpg"
 	else:
 		job["script"] = VIDEO_THUMB_SCRIPT % NICE
+		job["fallback_script"] = VIDEO_THUMB_FALLBACK_SCRIPT % NICE
 		job["args"] = [source, output, "%.3f" % (float(entry["duration"]) * THUMB_POSITION), filter]
 	in_flight[path] = job
 	_push_work(job)
@@ -552,10 +569,7 @@ func _finish_thumb(result: Dictionary) -> void:
 	if not entries.has(path) or not job is Dictionary:
 		return
 	var entry: Dictionary = entries[path].duplicate()
-	if result.get("timeout", false):
-		_store_failure(path, "timeout in thumb")
-		return
-	var image: Image = result.get("image")
+	var image: Image = null if result.get("timeout", false) else result.get("image")
 	if image != null and not image.is_empty():
 		entry["thumb"] = job["thumb"]
 		entries[path] = entry
@@ -564,7 +578,7 @@ func _finish_thumb(result: Dictionary) -> void:
 		entry["thumb_failed"] = true
 		entry["thumb_failed_at"] = Time.get_unix_time_from_system()
 		entries[path] = entry
-		Log.warn("media info: thumbnail extraction failed for %s" % path)
+		Log.warn("media info: %s for %s" % ["timeout in thumb" if result.get("timeout", false) else "thumbnail extraction failed", path])
 	_mark_dirty()
 	updated.emit(path)
 
@@ -652,6 +666,9 @@ func _finish_load(result: Dictionary) -> void:
 	if image == null or image.is_empty():
 		if entries.has(path):
 			var entry: Dictionary = entries[path].duplicate()
+			var bad_thumb: String = str(entry.get("thumb", ""))
+			if not bad_thumb.is_empty():
+				DirAccess.remove_absolute(ProjectSettings.globalize_path(THUMB_DIR.path_join(bad_thumb)))
 			entry.erase("thumb")
 			entry["thumb_failed"] = true
 			entry["thumb_failed_at"] = Time.get_unix_time_from_system()

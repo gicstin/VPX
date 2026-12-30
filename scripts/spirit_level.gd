@@ -19,6 +19,7 @@ var interactive := true:
 			hovered_axis = -1
 			dragging_axis = -1
 			_update_cursor()
+			queue_redraw()
 var hovered_axis := -1
 var dragging_axis := -1
 var drag_gaze_heading := 0.0
@@ -71,6 +72,16 @@ var _last_roll_avail := false
 var _bg_box: StyleBoxFlat
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		if dragging_axis != -1:
+			dragging_axis = -1
+			_commit_settings()
+		hovered_axis = -1
+		_update_cursor()
+		queue_redraw()
+
+
 func _process(_delta: float) -> void:
 	if not is_visible_in_tree() or PerfHelpers.viewport_disabled(self) or not is_instance_valid(screen) or not is_instance_valid(camera):
 		return
@@ -86,6 +97,8 @@ func _process(_delta: float) -> void:
 		if _is_flat_tilt_axis() and cfg != null:
 			next_angles.x = float(cfg.get("flat_rotation"))
 			next_roll = true
+	if not next_angles.is_finite():
+		return
 	if next_angles.is_equal_approx(_last_angles) and next_roll == _last_roll_avail:
 		return
 	angles = next_angles

@@ -100,7 +100,6 @@ const CHEAT_SHEET := [
 	["Space", "Play / pause"],
 	["◀ ▶", "Seek 10 s, or previous / next photo; hold for rapid browse"],
 	["Shift + ◀ ▶", "Seek 1 min, or turbo-speed photo browse"],
-	["Ctrl + ◀ ▶", "Pan a flat photo, or turn video 90°"],
 	["Ctrl + ◀ ▶", "Tilt 2D video (±1°, Shift ±5°), pan when zoomed, or turn 90°"],
 	["Ctrl + ▲", "Favourite"],
 	["Ctrl + ▼", "Level picture / reset 2D tilt and pan"],
@@ -273,6 +272,7 @@ var rating_popup_clear: Button
 var rating_popup_hover := 0
 var clear_recent_button: Button
 var clear_recent_armed := false
+var clear_recent_serial := 0
 var open_picker: Control
 var panorama_picker: Control
 var panorama_scene: Node3D
@@ -322,6 +322,7 @@ var now_row_host: HBoxContainer
 var control_spacer: Control
 var player_bar_split := false
 var format_badge_hovered := false
+var _last_card_format_key := ""
 var format_chevron: TextureRect
 var format_presets_popup: PopupPanel
 var format_popup_buttons: Array[Button] = []
@@ -522,12 +523,6 @@ func _ready() -> void:
 	_sync()
 	_update_clock()
 	Settings.changed.connect(_sync)
-	Settings.changed.connect(func() -> void:
-		if not Settings.seek_previews and _previews != null:
-			_previews.clear()
-		if Settings.scene_marks != scene_marks_enabled:
-			scene_marks_enabled = Settings.scene_marks
-			_refresh_marks())
 	Library.watch_changed.connect(_on_watch_changed)
 	player.load_changed.connect(func(state: Dictionary) -> void:
 		if _recovery == null:
@@ -1162,10 +1157,11 @@ func _build_photo_pan() -> void:
 	page.add_child(photo_pan_section)
 	page.move_child(photo_pan_section, page.get_node("AnglesFooter").get_index())
 	var rows := Rows.section(photo_pan_section, "Flat picture pan")
-	_add_vr_only(Rows.toggle(rows, "Pan flat videos with grip", &"flat_video_pan"))
+	var pan_row := _add_vr_only(Rows.toggle(rows, "Pan zoomed 2D videos with grip", &"flat_video_pan"))
+	Tooltips.set_text(pan_row, "Above 1× zoom, grip pans inside the 2D video. At 1× zoom, grip moves the screen.")
 	Rows.stepper(rows, "Horizontal", &"photo_pan_x", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.stepper(rows, "Vertical", &"photo_pan_y", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
-	Rows.hint(rows, "Drag with the mouse to pan flat photos or zoomed flat videos on desktop. In VR, grip pans flat photos; enable video pan above for flat videos.")
+	Rows.hint(rows, "Drag with the mouse to pan flat photos or zoomed flat videos on desktop. In VR, grip pans zoomed (>1×) videos inside the frame and moves the screen at 1× zoom.")
 
 
 func _build_appearance() -> void:
@@ -1363,6 +1359,7 @@ func _get_quick() -> Control:
 		_quick.recenter_requested.connect(recenter_requested.emit)
 		_quick.reset_position_requested.connect(reset_position_requested.emit)
 		_quick.level_requested.connect(level_requested.emit)
+		_quick.rename_requested.connect(func(_path: String) -> void: preload("res://scripts/quick_panel_helpers.gd").open_rename_section(self))
 		_quick.close_requested.connect(func() -> void:
 			show_main()
 			close_requested.emit())
@@ -1490,7 +1487,7 @@ func _build_library_bar() -> void:
 	search_button.pressed.connect(_open_search)
 	library_bar.add_child(search_button)
 	library_bar.move_child(search_button, sort_button.get_index())
-	sort_button.custom_minimum_size = Vector2(168, hit)
+	sort_button.clip_text = true
 	sort_button.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	for i in SORTS.size():
 		sort_button.add_icon_item(VpxTheme.icon("sort", 20), SORTS[i])
@@ -1521,11 +1518,7 @@ func _build_library_bar() -> void:
 
 
 func _refresh_source_labels() -> void:
-	var hit := VpxTheme.min_hit()
-	for i in source_buttons.size():
-		var named := not source_compact or i == Settings.library_source
-		source_buttons[i].text = SOURCES[i][0] if named else ""
-		source_buttons[i].custom_minimum_size = Vector2(0.0 if named else float(hit), hit)
+	load("res://scripts/ui_lazy.gd").refresh_source_labels(self)
 
 
 func _build_filter_row() -> void:
@@ -1591,8 +1584,7 @@ func _build_filter_row() -> void:
 	filter_option.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	filter_option.fit_to_longest_item = false
 	filter_option.size_flags_vertical = SIZE_SHRINK_CENTER
-	filter_option.custom_minimum_size = Vector2(116, hit)
-	Tooltips.set_text(filter_option, "Filter by media format")
+	filter_option.clip_text = true
 	for item: String in FILTERS:
 		filter_option.add_item(item)
 	filter_option.item_selected.connect(func(index: int) -> void:
@@ -1609,8 +1601,7 @@ func _build_filter_row() -> void:
 	rating_filter_option.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 	rating_filter_option.fit_to_longest_item = false
 	rating_filter_option.size_flags_vertical = SIZE_SHRINK_CENTER
-	rating_filter_option.custom_minimum_size = Vector2(96, hit)
-	Tooltips.set_text(rating_filter_option, "Filter by minimum star rating")
+	rating_filter_option.clip_text = true
 	for item: String in RATING_FILTERS:
 		rating_filter_option.add_item(item)
 	rating_filter_option.item_selected.connect(func(index: int) -> void:
@@ -1729,6 +1720,7 @@ func _get_settings_search() -> Control:
 			show_page(page)
 			await get_tree().process_frame
 			await get_tree().process_frame
+			if not is_instance_valid(target) or not is_instance_valid(heading): return
 			if target.focus_mode == FOCUS_ALL:
 				target.grab_focus()
 			else:
@@ -1796,7 +1788,9 @@ func _build_seek_extras() -> void:
 	var time_parent := end_time_label.get_parent()
 	if time_parent != null:
 		mark_status_button = Button.new()
-		mark_status_button.flat = true
+		var mark_style := VpxTheme.flat(VpxTheme.TRANSPARENT, VpxTheme.radius_sm(), 4, 0)
+		for state in ["normal", "hover", "pressed", "hover_pressed", "disabled"]:
+			mark_status_button.add_theme_stylebox_override(state, mark_style)
 		mark_status_button.focus_mode = Control.FOCUS_NONE
 		mark_status_button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		mark_status_button.clip_text = true
@@ -1928,8 +1922,7 @@ func _on_keyboard_submitted(text: String) -> void:
 		"time_jump":
 			_jump_to_time(text)
 		"rename_media":
-			rename_name.text = text
-			_validate_rename_name(text)
+			load("res://scripts/ui_lazy.gd").submit_rename_keyboard(self, text)
 		"spatial_preset":
 			spatial_controls.save_named(text)
 		"profile_save":
@@ -2054,7 +2047,6 @@ func _decorate() -> void:
 		"QuitButton": "Quit VPX",
 		"GridButton": "Show library as cover grid",
 		"ListButton": "Show library as detailed list",
-		"SortButton": "Choose library sort order",
 		"UpButton": "Go to parent folder (Backspace in Library)",
 		"PrevButton": "Previous file (P)",
 		"NextButton": "Next file (N)",
@@ -2093,6 +2085,11 @@ func _decorate() -> void:
 
 
 func _sync() -> void:
+	if not Settings.seek_previews and _previews != null:
+		_previews.clear()
+	if Settings.scene_marks != scene_marks_enabled:
+		scene_marks_enabled = Settings.scene_marks
+		_refresh_marks()
 	if not was_active and PerfHelpers.viewport_disabled(self):
 		return
 	_apply_accessibility()
@@ -2158,7 +2155,6 @@ func _sync() -> void:
 	Tooltips.set_text(end_button, "At end: " + str(END_ACTIONS[end_index][1]) + " · Click for " + str(END_ACTIONS[(end_index + 1) % END_ACTIONS.size()][1]))
 	for i in source_buttons.size():
 		source_buttons[i].set_pressed_no_signal(i == Settings.library_source)
-	_refresh_source_labels()
 	if filter_option != null:
 		filter_option.select(clampi(Settings.library_filter, 0, FILTERS.size() - 1))
 	if rating_filter_option != null:
@@ -2188,6 +2184,7 @@ func _sync() -> void:
 	unplayed_filter_button.visible = not discovering
 	unplayed_filter_button.set_pressed_no_signal(Settings.library_unplayed_only)
 	sort_button.select(clampi(Settings.library_sort, 0, SORTS.size() - 1))
+	_refresh_source_labels()
 	_refresh_format_badge()
 	_refresh_favorite_button()
 	_refresh_rate_button()
@@ -3004,10 +3001,12 @@ func _build_format_presets_popup() -> void:
 	grid.add_theme_constant_override("v_separation", 8)
 	vbox.add_child(grid)
 	format_popup_buttons.clear()
+	var popup_group := ButtonGroup.new()
 	for i in Settings.FORMAT_PRESETS.size():
 		var button := Button.new()
 		button.text = str(Settings.FORMAT_PRESETS[i][0])
 		button.toggle_mode = true
+		button.button_group = popup_group
 		button.focus_mode = Control.FOCUS_NONE
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -3082,7 +3081,7 @@ func _toggle_format_presets_popup() -> void:
 func _refresh_format_badge() -> void:
 	if format_badge == null:
 		return
-	if player.current_path.is_empty() or player._audio_only_playing():
+	if player.current_path.is_empty() or player.is_music_mode():
 		format_badge.visible = false
 		if format_presets_popup != null and format_presets_popup.visible:
 			format_presets_popup.hide()
@@ -3092,6 +3091,12 @@ func _refresh_format_badge() -> void:
 		label += "  α"
 	format_label.text = label
 	format_badge.visible = true
+	var card_key := player.current_path + "\n" + label
+	if card_key != _last_card_format_key:
+		_last_card_format_key = card_key
+		var active_card := _card_for(player.current_path)
+		if active_card != null:
+			active_card.refresh()
 	_sync_format_popup()
 	_style_format_badge()
 
@@ -3370,7 +3375,9 @@ func _on_scan_finished(result: Dictionary) -> void:
 		var files: PackedStringArray = result["files"]
 		var index: Dictionary = result["index"]
 		if result.get("audio_only", false):
-			var song := player.music_path if not player.music_path.is_empty() else path
+			var song := player.music_path if not player.music_path.is_empty() else ("" if player.is_image() else player.current_path)
+			if not song.is_empty() and song != path and not index.has(song): return
+			if song.is_empty(): song = path
 			if not index.has(song):
 				files.insert(0, song)
 				index = LibraryScanner.index_of(files)
@@ -3407,7 +3414,7 @@ func _on_scan_finished(result: Dictionary) -> void:
 
 
 func _on_cover_found(path: String, cover: Dictionary) -> void:
-	folder_covers[path] = cover
+	if not cover.is_empty() or not folder_covers.has(path): folder_covers[path] = cover
 	if pending_entry == path + "/":
 		if cover.is_empty():
 			_skip_entry(pending_entry)
@@ -3452,7 +3459,7 @@ func _remember_folder_scroll() -> void:
 		return
 	var scroll := maxi(file_scroll.scroll_vertical, 0)
 	if scroll <= 0:
-		scrolls.erase(key)
+		if scrolls.erase(key): Settings.save_config()
 		return
 	scrolls.erase(key)
 	scrolls[key] = scroll
@@ -3627,8 +3634,6 @@ func _on_card_menu_selected(id: int) -> void:
 			_on_item_activated(target, card_popup_is_dir)
 		CARD_MENU_FAVORITE:
 			set_favorite(target, not Library.is_favorite(target))
-			if Settings.library_source == Settings.LibrarySource.FAVORITES:
-				refresh_directory(false)
 		CARD_MENU_RATE:
 			open_rating_picker.call_deferred(target, card_popup_anchor)
 		CARD_MENU_REVEAL:
@@ -3648,9 +3653,12 @@ func _on_card_menu_selected(id: int) -> void:
 func _clear_recent_pressed() -> void:
 	if not clear_recent_armed:
 		clear_recent_armed = true
+		clear_recent_serial += 1
+		var serial := clear_recent_serial
 		clear_recent_button.text = "Press again to clear"
 		clear_recent_button.custom_minimum_size.x = 0.0
-		get_tree().create_timer(4.0).timeout.connect(_disarm_clear_recent)
+		get_tree().create_timer(4.0).timeout.connect(func() -> void:
+			if is_instance_valid(self) and clear_recent_serial == serial: _disarm_clear_recent())
 		return
 	_disarm_clear_recent()
 	var cleared := Library.clear_recent()
@@ -4185,7 +4193,7 @@ func _list_network() -> void:
 		network.set_meta("scanned", true)
 		network.discover()
 		get_tree().create_timer(float(PerfHelpers.network_script().SEARCH_SECONDS) + 0.2).timeout.connect(func() -> void:
-			if Settings.library_source == Settings.LibrarySource.NETWORK and dlna_stack.is_empty():
+			if is_instance_valid(self) and is_inside_tree() and Settings.library_source == Settings.LibrarySource.NETWORK and dlna_stack.is_empty():
 				refresh_directory())
 
 
@@ -4361,6 +4369,7 @@ func _build_card(key: String, parent: VirtualGrid) -> Control:
 	card.online_quality = meta.get("station", {})
 	card.setup(key, is_dir, parent.layout, _click_allowed, meta.get("title", ""), context, meta.get("icon", ""), folder_covers.get(key, {}) if is_dir else {})
 	if meta.has("station"):
+		card.set_meta("station", true)
 		card.tooltip_text = meta["title"] + "\n" + meta["context"]
 		card.star.toggled.connect(func(on: bool) -> void:
 			if on and Library.is_favorite(key):
@@ -4496,9 +4505,7 @@ func cancel_disc_open() -> void:
 	if is_instance_valid(disc_job):
 		disc_job.cancel()
 		disc_job = null
-		if recovery != null and recovery.request_mode == "disc" and recovery.status == "opening":
-			recovery.status = "cancelled"
-			recovery.hide()
+		if _recovery != null: _recovery.cancel_disc()
 
 
 func _disc_current(job: Node, serial: int) -> bool:
@@ -5253,6 +5260,7 @@ func _build_spirit_level() -> void:
 	reset.pressed.connect(level_requested.emit)
 	section.add_child(reset)
 	_add_vr_only(Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Laser only on menus", &"laser_menu_only"))
+	_add_vr_only(Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Reverse wrist twist rotation", &"invert_twist_rotation"))
 	Rows.toggle(pages.get_node("Controls/HandsGroup/Rows"), "Keep quick wheel open (B/Y goes back)", &"radial_sticky")
 
 
@@ -5262,7 +5270,7 @@ func _build_format_help() -> void:
 
 
 func _build_settings_backup() -> void:
-	Rows.lazy_page(Rows.collapsible_section(pages.get_node("System"), "Settings backup", false), Rows.lazy_ui(&"build_settings_backup", self))
+	Rows.lazy_collapsible(pages.get_node("System"), "Settings backup", Rows.lazy_ui(&"build_settings_backup", self))
 
 
 func close_pickers() -> void:
@@ -5301,6 +5309,7 @@ func refresh_profile() -> void:
 		var sp := VpxTheme.sheet_padding()
 		for side in ["left", "top", "right", "bottom"]:
 			sheet_margin.add_theme_constant_override("margin_" + side, sp)
+		sheet_margin.get_child(0).add_theme_constant_override("separation", VpxTheme.gap_group())
 	if rail_container != null:
 		_refresh_rail_style(true)
 		_refresh_rail_pin_button()
@@ -5368,10 +5377,6 @@ func refresh_profile() -> void:
 		search_button.custom_minimum_size = Vector2(hit, hit)
 	if new_tab_button != null:
 		new_tab_button.custom_minimum_size = Vector2(hit, hit)
-	if sort_button != null:
-		sort_button.custom_minimum_size = Vector2(180 if vr else 156, hit)
-	if filter_option != null:
-		filter_option.custom_minimum_size = Vector2(124 if vr else 108, hit)
 	for button: Button in [%GridButton, %ListButton, up_button, flat_view_button, favorites_filter_button, unplayed_filter_button]:
 		if button != null:
 			button.custom_minimum_size = Vector2(hit, hit)
@@ -5402,8 +5407,6 @@ func refresh_profile() -> void:
 	volume_slider.custom_minimum_size.y = hit
 	if speed_button != null:
 		speed_button.custom_minimum_size = Vector2(108 if vr else 92, hit)
-	if rating_filter_option != null:
-		rating_filter_option.custom_minimum_size = Vector2(112 if vr else 96, hit)
 	_refresh_format_popup_profile()
 	_refresh_rating_picker_profile()
 	if library_tabs != null:
@@ -5412,6 +5415,7 @@ func refresh_profile() -> void:
 		_quick.refresh_profile()
 	if _settings_search != null:
 		_settings_search.refresh_profile()
+	if _recovery != null: _recovery.refresh_profile()
 	accessibility_size = Vector2.ZERO
 	refresh_adaptive_layout()
 	_sync_player_bar_padding.call_deferred()

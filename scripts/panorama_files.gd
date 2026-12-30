@@ -8,6 +8,22 @@ const FACE_NAMES := {
 	"front": "front", "back": "back", "left": "left", "right": "right", "up": "up", "down": "down",
 	"top": "up", "bottom": "down", "f": "front", "b": "back", "l": "left", "r": "right", "u": "up", "d": "down",
 }
+const _WORD_FACES := {
+	"front": "front", "back": "back", "left": "left", "right": "right",
+	"up": "up", "down": "down", "top": "up", "bottom": "down",
+}
+const _LETTER_FACES := {
+	102: "front", 98: "back", 108: "left", 114: "right", 117: "up", 100: "down",
+}
+const _ALNUM := {
+	48: true, 49: true, 50: true, 51: true, 52: true, 53: true, 54: true, 55: true, 56: true, 57: true,
+	65: true, 66: true, 67: true, 68: true, 69: true, 70: true, 71: true, 72: true, 73: true, 74: true,
+	75: true, 76: true, 77: true, 78: true, 79: true, 80: true, 81: true, 82: true, 83: true, 84: true,
+	85: true, 86: true, 87: true, 88: true, 89: true, 90: true,
+	97: true, 98: true, 99: true, 100: true, 101: true, 102: true, 103: true, 104: true, 105: true, 106: true,
+	107: true, 108: true, 109: true, 110: true, 111: true, 112: true, 113: true, 114: true, 115: true, 116: true,
+	117: true, 118: true, 119: true, 120: true, 121: true, 122: true,
+}
 const FACE_PATTERN := "(?i)^(?<prefix>.+?)[_\\-. ](?<face>front|back|left|right|up|down|top|bottom)(?<suffix>[_\\-. ][a-z0-9]{1,4})?$"
 const LETTER_PATTERN := "(?i)^(?<prefix>.+)[_\\-](?<face>[fblrud])$"
 const SEPARATORS := "_-. "
@@ -23,18 +39,62 @@ static func is_image(path: String) -> bool:
 
 
 static func face_of(path: String) -> Dictionary:
-	var base := path.get_file().get_basename()
-	var found := face_regex.search(base)
-	var letter := found == null
-	if letter:
-		found = letter_regex.search(base)
-	if found != null:
-		return {
-			"prefix": found.get_string(1),
-			"face": FACE_NAMES[found.get_string(2).to_lower()],
-			"suffix": "" if letter else found.get_string(3),
-			"extension": path.get_extension().to_lower(),
-		}
+	var slash := maxi(path.rfind("/"), path.rfind("\\"))
+	var fname := path.substr(slash + 1) if slash >= 0 else path
+	var dot := fname.rfind(".")
+	var base := fname.substr(0, dot) if dot >= 0 else fname
+	var n := base.length()
+	if n < 3:
+		return {}
+	var last_sep := maxi(maxi(base.rfind("_"), base.rfind("-")), maxi(base.rfind("."), base.rfind(" ")))
+	if last_sep < 1:
+		return {}
+	var tail_len := n - last_sep - 1
+	if tail_len >= 1 and tail_len <= 4:
+		var ok := _ALNUM.has(base.unicode_at(last_sep + 1))
+		if ok and tail_len > 1:
+			ok = _ALNUM.has(base.unicode_at(last_sep + 2))
+		if ok and tail_len > 2:
+			ok = _ALNUM.has(base.unicode_at(last_sep + 3))
+		if ok and tail_len > 3:
+			ok = _ALNUM.has(base.unicode_at(last_sep + 4))
+		if ok:
+			var from := last_sep - 1
+			var prev_sep := maxi(maxi(base.rfind("_", from), base.rfind("-", from)), maxi(base.rfind(".", from), base.rfind(" ", from)))
+			if prev_sep >= 1:
+				var word_len := last_sep - prev_sep - 1
+				if word_len >= 2 and word_len <= 6:
+					var mapped: Variant = _WORD_FACES.get(base.substr(prev_sep + 1, word_len).to_lower())
+					if mapped != null:
+						return {
+							"prefix": base.substr(0, prev_sep),
+							"face": mapped,
+							"suffix": base.substr(last_sep),
+							"extension": fname.substr(dot + 1).to_lower() if dot >= 0 else "",
+						}
+	if tail_len >= 2 and tail_len <= 6:
+		var mapped: Variant = _WORD_FACES.get(base.substr(last_sep + 1, tail_len).to_lower())
+		if mapped != null:
+			return {
+				"prefix": base.substr(0, last_sep),
+				"face": mapped,
+				"suffix": "",
+				"extension": fname.substr(dot + 1).to_lower() if dot >= 0 else "",
+			}
+	if tail_len == 1:
+		var sep_code := base.unicode_at(last_sep)
+		if sep_code == 95 or sep_code == 45:
+			var ch := base.unicode_at(last_sep + 1)
+			if ch >= 65 and ch <= 90:
+				ch += 32
+			var mapped: Variant = _LETTER_FACES.get(ch)
+			if mapped != null:
+				return {
+					"prefix": base.substr(0, last_sep),
+					"face": mapped,
+					"suffix": "",
+					"extension": fname.substr(dot + 1).to_lower() if dot >= 0 else "",
+				}
 	return {}
 
 

@@ -21,17 +21,20 @@ var curves := {}
 
 
 static func from_dictionary(source: Dictionary) -> MusicMap:
-	if source.is_empty() or float(source.get("rate", 0.0)) <= 0.0:
+	var rate := float(source.get("rate", 0.0))
+	if source.is_empty() or not is_finite(rate) or rate <= 0.0:
 		return null
 	var map := MusicMap.new()
 	map.data = source
-	map.rate = float(source.rate)
+	map.rate = rate
 	map.duration = float(source.get("duration", 0.0))
 	map.analysed = float(source.get("analysed", map.duration))
 	map.tempo = float(source.get("tempo", 0.0))
 	map.beats = source.get("beats", PackedFloat32Array())
 	map.downbeats = source.get("downbeats", PackedFloat32Array())
 	map.sections = source.get("sections", PackedFloat32Array([0.0]))
+	if map.sections.is_empty():
+		map.sections = PackedFloat32Array([0.0])
 	map.section_energy = source.get("section_energy", PackedFloat32Array())
 	map.section_group = source.get("section_group", PackedFloat32Array())
 	map.drops = source.get("drops", PackedFloat32Array())

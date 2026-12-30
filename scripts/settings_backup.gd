@@ -19,7 +19,11 @@ const LIMITS := {
 	"brightness": [0.2, 2], "hdr_exposure": [-8, 8], "gamma": [0.4, 2.2], "saturation": [0, 2], "volume": [0, 100],
 	"look_gain": [1, 2.5], "drag_speed": [0.1, 5], "subtitle_size": [0.5, 2.5], "subtitle_offset": [-0.4, 0.5],
 	"subtitle_distance": [1, 8], "subtitle_depth": [0, 1], "cut_similarity": [0, 1], "cut_feather": [0, 1], "edge_fade": [0, 0.4],
-	"mask_threshold": [0, 1], "mask_trim": [0, 1], "mask_darken": [0, 10], "playback_speed": [0.5, 2]
+	"mask_threshold": [0, 1], "mask_trim": [0, 1], "mask_darken": [0, 10], "playback_speed": [0.5, 2],
+	"stereo_mode": [0, 3], "stereo_angle": [20, 60], "stereo_amount": [0, 1], "crossfeed_db": [-12, -1],
+	"crossfeed_hz": [300, 2000], "air_db": [0, 9], "head_width_cm": [13, 22], "room_amount": [0, 1],
+	"stereo_distance": [0, 1], "bass_translate": [0, 1], "upmix_centre": [0, 1], "upmix_ambience": [0, 1],
+	"visualizer_overlay_opacity": [0.0, 1.0], "visualizer_background_dim": [0.0, 1.0], "visualizer_atmosphere": [0.0, 1.0]
 }
 
 
@@ -40,9 +44,10 @@ static func export_settings(path: String, include_library := false, redact_crede
 	var error := config.save(temporary)
 	if error != OK:
 		return {"ok": false, "error": "Could not save backup: " + error_string(error)}
-	error = DirAccess.rename_absolute(temporary, path)
+	var global_tmp := ProjectSettings.globalize_path(temporary)
+	error = DirAccess.rename_absolute(global_tmp, ProjectSettings.globalize_path(path))
 	if error != OK:
-		DirAccess.remove_absolute(temporary)
+		DirAccess.remove_absolute(global_tmp)
 		return {"ok": false, "error": "Could not finish backup: " + error_string(error)}
 	return {"ok": true, "path": path}
 
@@ -55,8 +60,10 @@ static func import_settings(path: String, include_library := false) -> Dictionar
 	if error != OK:
 		return {"ok": false, "error": "Invalid settings file: " + error_string(error)}
 	var legacy := not config.has_section("backup") and config.has_section("player")
-	if not legacy and int(config.get_value("backup", "version", -1)) not in [1, VERSION]:
-		return {"ok": false, "error": "Unsupported backup version"}
+	if not legacy:
+		var raw_ver: Variant = config.get_value("backup", "version", -1)
+		if not raw_ver is int or raw_ver not in [1, VERSION]:
+			return {"ok": false, "error": "Unsupported backup version"}
 	var section := "player" if legacy else "settings"
 	if not config.has_section(section):
 		return {"ok": false, "error": "Backup has no settings"}
@@ -74,7 +81,10 @@ static func import_settings(path: String, include_library := false) -> Dictionar
 		values["immersive_music_visualizer"] = bool(values.get("music_visualizer", true)) and int(values.get("music_visualizer_mode", 1)) == 1
 	if values.get("music_visualizer_mode", 0) == 1:
 		values["music_visualizer_mode"] = 0
-	var placement: int = config.get_value(section if legacy else "backup", "screen_placement_version", 0)
+	var raw_placement: Variant = config.get_value(section if legacy else "backup", "screen_placement_version", 0)
+	if not raw_placement is int:
+		return {"ok": false, "error": "Invalid screen placement version"}
+	var placement: int = raw_placement
 	if placement < Settings.SCREEN_PLACEMENT_VERSION:
 		values["face_on_open"] = false
 	if legacy and not values.has("screen_size") and config.has_section_key(section, "screen_width"):
@@ -109,6 +119,7 @@ static func import_settings(path: String, include_library := false) -> Dictionar
 	for property: String in values:
 		Settings.set(property, values[property])
 	Settings._validate_spatial()
+	Settings._validate_stereo()
 	Settings.save_config()
 	error = Settings.flush()
 	if error == OK and include_library and has_library:
@@ -160,6 +171,17 @@ static func _valid_setting(property: String, value: Variant) -> bool:
 		for server: Variant in value:
 			if not server is Dictionary or not server.get("name") is String or not server.get("url") is String:
 				return false
+	if property == "quick_custom_slots":
+		var custom_script: GDScript = preload("res://scripts/quick_panel_custom.gd")
+		var allowed: Dictionary = custom_script.valid_ids()
+		if value.size() > allowed.size():
+			return false
+		var seen := {}
+		for slot_id: Variant in value:
+			if not slot_id is String or not allowed.has(slot_id) or seen.has(slot_id):
+				return false
+			seen[slot_id] = true
+		return true
 	if property == "subtitle_size_by_format":
 		for key: Variant in value:
 			if not key is String or not _finite_number(value[key]) or float(value[key]) < 0.5 or float(value[key]) > 2.5:
@@ -173,13 +195,23 @@ static func _valid_library(files: Variant) -> bool:
 	for path: Variant in files:
 		if not path is String or not files[path] is Dictionary:
 			return false
-		var format: Variant = files[path].get("format")
+		var entry: Dictionary = files[path]
+		if entry.has("favorite") and not entry["favorite"] is bool:
+			return false
+		if entry.has("rating") and not _finite_number(entry["rating"]):
+			return false
+		if entry.has("bookmarks") and not entry["bookmarks"] is Array:
+			return false
+		if entry.has("auto_crop") and not entry["auto_crop"] is Dictionary:
+			return false
+		var format: Variant = entry.get("format")
 		if format != null:
 			if not format is Dictionary:
 				return false
 			for property: Variant in format:
 				if not property is String or property not in Settings.FORMAT_PROPERTIES + ["flat_image_repeat"] or not _valid_setting(property, format[property]):
 					return false
+				format[property] = type_convert(format[property], typeof(Settings.defaults[property]))
 	return true
 
 
@@ -217,11 +249,15 @@ static func _strip_password(text: String) -> String:
 	if start < 0:
 		return text
 	start += 3
-	var end := text.find("/", start)
-	if end < 0:
-		end = text.length()
-	var at := text.find("@", start)
-	if at < 0 or at > end:
+	var end := text.length()
+	for sep in ["/", "?", "#"]:
+		var idx := text.find(sep, start)
+		if idx >= 0 and idx < end:
+			end = idx
+	if end <= start:
+		return text
+	var at := text.rfind("@", end - 1)
+	if at < start:
 		return text
 	var colon := text.find(":", start)
 	if colon < 0 or colon > at:
@@ -265,6 +301,7 @@ static func _legacy_library(config: ConfigFile) -> Variant:
 		for key: String in saved:
 			if not _valid_setting(key, saved[key]):
 				return null
+			saved[key] = type_convert(saved[key], typeof(Settings.defaults[key]))
 		var entry: Dictionary = files.get(path, {})
 		entry["format"] = saved
 		files[path] = entry

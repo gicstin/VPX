@@ -47,7 +47,7 @@ float hash(float n) {
 }
 
 float shaped(float value) {
-	return 1.0 - exp(-pow(max(0.0, value), 1.35) * sensitivity * 1.5);
+	return value > 0.0001 ? 1.0 - exp(-pow(value, 1.35) * sensitivity * 1.5) : 0.0;
 }
 
 float level(float band, float channel) {
@@ -134,7 +134,7 @@ vec3 tunnel_point_fast(float around, float progress, out float out_response, out
 	float sa = sin(angle);
 	float ca = cos(angle);
 	out_outward = vec3(sa, -ca, 0.0);
-	float bend = smoothstep(-2.0, -26.0, z);
+	float bend = 1.0 - smoothstep(-26.0, -2.0, z);
 	vec2 centre = vec2(sin(z * 0.07 + mt * 0.11), cos(z * 0.05 + mt * 0.09) * 0.7) * 2.4 * bend;
 	return vec3(centre.x + sa * radius, centre.y - ca * radius, z);
 }
@@ -180,7 +180,10 @@ Pulse warp(vec3 vertex, float id, float count, vec4 custom) {
 		vec3 point = tunnel_point_fast(around, progress, response, outward);
 		vec3 tangent = vec3(-outward.y, outward.x, 0.0);
 		point += tangent * vertex.y * (0.016 + response * 0.03);
-		float dash = pow(max(0.0, sin((point.z - travel * 2.4) * 1.1)), 10.0);
+		float d0 = max(0.0, sin((point.z - travel * 2.4) * 1.1));
+		float d2 = d0 * d0;
+		float d4 = d2 * d2;
+		float dash = d4 * d4 * d2;
 		float fade = smoothstep(0.02, 0.15, progress) * (1.0 - smoothstep(0.8, 0.9, progress));
 		p.colour = mix(vec3(0.1, 0.5, 1.0), vec3(0.9, 0.3, 1.0), sweep(around + palette));
 		p.glow = (0.03 + response * 0.45 + dash * (0.25 + treble * 0.8 + transients.y * 0.5)) * intensity * fade;
@@ -188,7 +191,7 @@ Pulse warp(vec3 vertex, float id, float count, vec4 custom) {
 		p.point = point;
 	} else if (shape == 1) {
 		float angle = custom.w * TAU;
-		float radius = 1.6 + pow(custom.x, 0.6) * 11.0;
+		float radius = 1.6 + (custom.x > 1e-6 ? pow(custom.x, 0.6) : 0.0) * 11.0;
 		float progress = fract(custom.z + travel * 0.12);
 		float z = mix(-60.0, 6.0, progress);
 		float response = shaped(band_level(mix(0.5, 1.0, custom.y)));
@@ -273,7 +276,10 @@ Pulse laser(vec3 vertex, float id, float count, vec4 custom) {
 		float mt = clock * motion;
 		vec3 drift = vec3(sin(mt * 0.05 + custom.w * 9.0), sin(mt * 0.03 + custom.x * 7.0) * 0.3, cos(mt * 0.04 + custom.z * 8.0)) * 0.8;
 		vec3 point = vec3((custom.x - 0.5) * 34.0, custom.z * 9.0 - 1.6, (custom.w - 0.5) * 40.0 - 6.0) + drift;
-		float twinkle = pow(max(0.0, sin(custom.y * 60.0 + mt * 3.0)), 8.0);
+		float tw0 = max(0.0, sin(custom.y * 60.0 + mt * 3.0));
+		float tw2 = tw0 * tw0;
+		float tw4 = tw2 * tw2;
+		float twinkle = tw4 * tw4;
 		p.point = point + vertex * 0.012;
 		p.colour = vec3(0.7, 0.8, 1.0);
 		p.glow = (0.05 + twinkle * treble * 0.6 + transients.z * 0.25) * intensity * smoothstep(1.0, 2.5, length(point));
@@ -365,7 +371,7 @@ Pulse nebula(vec3 vertex, float id, float count, vec4 custom) {
 	float u = (id + 0.5) / count;
 	float mt = clock * motion;
 	if (shape == 1) {
-		float base = 0.8 + pow(custom.x, 0.7) * 33.0;
+		float base = 0.8 + (custom.x > 1e-6 ? pow(custom.x, 0.7) : 0.0) * 33.0;
 		float wave = bass_wave(base / 16.0, 0.5);
 		float radius = base * (1.0 + (kick() * 0.12 + drop_pulse * 0.18) * intensity) + (wave * 0.9 + sub * 0.7) * intensity;
 		float arm = floor(custom.z * 3.0) / 3.0 * TAU;
@@ -375,7 +381,9 @@ Pulse nebula(vec3 vertex, float id, float count, vec4 custom) {
 		float height = bulge + sin(angle * 2.0 + mt * 0.2) * 0.25 + wave * 0.6 * intensity * exp(-base * 0.05);
 		float frequency = clamp(base / 34.0, 0.0, 1.0);
 		float response = shaped(band_level(frequency));
-		float twinkle = pow(max(0.0, sin(custom.y * 80.0 + mt * 2.4)), 6.0) * treble;
+		float tw0 = max(0.0, sin(custom.y * 80.0 + mt * 2.4));
+		float tw2 = tw0 * tw0;
+		float twinkle = tw2 * tw2 * tw2 * treble;
 		p.point = galaxy_point(radius, angle, height) + vertex * (0.025 + response * 0.06 * intensity + twinkle * 0.03);
 		p.colour = ramp(sweep(frequency * 0.6 + palette), vec3(1.0, 0.72, 0.35), vec3(0.95, 0.2, 0.75), vec3(0.2, 0.6, 1.0));
 		p.glow = (0.06 + response * 1.5 + twinkle * 0.8 + kick() * 0.3) * intensity * smoothstep(1.2, 3.0, length(p.point));
@@ -404,7 +412,8 @@ Pulse nebula(vec3 vertex, float id, float count, vec4 custom) {
 		vec3 local = vec3(cos(angle) * radius, h * direction, sin(angle) * radius);
 		p.point = GALAXY + local + vec3(cos(angle), 0.0, sin(angle)) * vertex.y * (0.03 + energy * 0.05);
 		p.colour = mix(vec3(0.6, 0.85, 1.0), vec3(1.0, 1.0, 1.0), energy);
-		p.glow = (0.02 + energy * 0.6) * intensity * pow(1.0 - vertex.x, 2.0) * smoothstep(0.0, 0.05, vertex.x);
+		float inv_x = 1.0 - vertex.x;
+		p.glow = (0.02 + energy * 0.6) * intensity * (inv_x * inv_x) * smoothstep(0.0, 0.05, vertex.x);
 		p.edge = vertex.y;
 	} else {
 		if (id > 1.0) {

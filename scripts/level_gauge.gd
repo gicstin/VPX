@@ -8,6 +8,7 @@ func _init() -> void:
 	texture_density = 1100.0
 	tilt = 0.0
 	always_update = true
+	accepts_input = false
 
 
 func _build() -> Control:

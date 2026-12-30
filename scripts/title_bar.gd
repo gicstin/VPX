@@ -150,6 +150,8 @@ func _ready() -> void:
 		_refresh_colors())
 	win.focus_exited.connect(func() -> void:
 		window_focused = false
+		pointer_inside = false
+		pointer_position = Vector2(-1.0, -1.0)
 		drag_pending = false
 		fallback_dragging = false
 		_refresh_colors())
@@ -362,6 +364,7 @@ func _refresh_colors() -> void:
 		button.add_theme_color_override("icon_pressed_color", Color.WHITE if destructive else VpxTheme.TEXT)
 		button.add_theme_color_override("icon_hover_pressed_color", Color.WHITE if destructive else VpxTheme.TEXT)
 		button.add_theme_color_override("icon_focus_color", idle_icon)
+	_refresh_bar_style(last_docked, true)
 
 
 func _refresh_maximize_button(force := false) -> void:

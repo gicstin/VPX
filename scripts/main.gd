@@ -4,9 +4,10 @@ const MENU_DISTANCE := 1.85
 const IMAGE_LOADING_STATUS := "Loading image…"
 const MediaCard := preload("res://scripts/media_card.gd")
 const DisplayMode := preload("res://scripts/display_mode.gd")
+const GrabRotation := preload("res://scripts/grab_rotation.gd")
+const VRFlatGrab := preload("res://scripts/vr_flat_grab.gd")
 const DESKTOP_REFRESH_RATE := 90.0
 const REFRESH_MATCH_TOLERANCE := 0.02
-const ROLL_DEADZONE := 4.0
 const DRAG_DEADZONE := 1.0
 const SPHERE_GRAB_RADIUS := 50.0
 const LEVEL_RATE := 6.0
@@ -94,7 +95,9 @@ const KEY_NUMERIC_ACTIONS := {
 var _help_card: FloatPanel
 var help_card: FloatPanel:
 	get:
-		return PerfHelpers.ensure_help_card(self)
+		var hc := PerfHelpers.ensure_help_card(self)
+		VRFlatGrab.register_overlay(self, hc, true)
+		return hc
 
 var _music_visualizer: FloatPanel
 var music_visualizer: FloatPanel:
@@ -127,11 +130,13 @@ var picking := false
 var pick_busy := false
 var grab_controller: XRController3D
 var grab_point := Vector3.FORWARD
-var grab_basis := Basis.IDENTITY
 var grab_angles := Vector3.ZERO
 var grab_pan := Vector2.ZERO
+var grab_pan_mode := false
+var grab_local := Vector2.ZERO
+var grab_last_delta := Vector2.ZERO
+var grab_plane_ok := false
 var grab_flat_rotation := 0.0
-var roll_active := false
 var drag_active := false
 var grab_picture := Basis.IDENTITY
 var grab_free := false
@@ -141,7 +146,7 @@ var level_yaw := 0.0
 var level_roll := 0.0
 var level_heading := 0.0
 var reclined := false
-var roll_filter := OneEuroFilter.new(1.5, 0.05)
+var grab_rotation := GrabRotation.new()
 var panel_grab_offset := Transform3D.IDENTITY
 var panel_grabbed := false
 var panel_resize_controller: XRController3D
@@ -174,14 +179,20 @@ var subtitle_view: Node3D:
 var _video_layer: Node
 var video_layer: Node:
 	get:
-		return PerfHelpers.ensure_video_layer(self)
+		var had := _video_layer != null
+		var vl := PerfHelpers.ensure_video_layer(self)
+		if not had:
+			VRFlatGrab.bind_video_layer_overlays(self)
+		return vl
 var desktop_view: CanvasLayer
 var seek_bar: FloatPanel
 var vr_seek_ctrl := VRSeekController.new()
 var _radial_menu: Node3D
 var radial_menu: Node3D:
 	get:
-		return PerfHelpers.ensure_radial_menu(self)
+		var rm := PerfHelpers.ensure_radial_menu(self)
+		VRFlatGrab.register_overlay(self, rm, true)
+		return rm
 var seek_bar_suppressed := false
 var panorama_stepper := PanoramaStepper.new()
 var held_step_key: Key:
@@ -288,6 +299,7 @@ func _ready() -> void:
 		seek_bar.previews = ui.previews
 		add_child(seek_bar)
 		vr_seek_ctrl.bind(self)
+	VRFlatGrab.bind_video_layer_overlays(self)
 	Settings.changed.connect(_refresh_radial_menu)
 	player.tracks.changed.connect(_refresh_radial_menu)
 	panel.visibility_changed.connect(func() -> void:
@@ -316,8 +328,8 @@ func _ready() -> void:
 				seek_bar.close_bar()
 			if grab_controller != null:
 				_cancel_picture_motion()
-				_clear_panel_grab()
 				_refresh_help()
+			elif music_panel != null and music_panel.grab_controller != null: music_panel.end_grab()
 			if panel.is_open():
 				panel.close()
 			radial_menu.open_wheel(camera, Settings.radial_sticky, controller))
@@ -356,28 +368,16 @@ func _ready() -> void:
 		_create_desktop_view()
 	_create_mode_controls()
 	player.ended.connect(_on_ended)
-	player.opened.connect(func(_path: String) -> void:
-		if _music_visualizer == null:
-			_music_visualizer = PerfHelpers.make_music_visualizer(self)
-		_update_title()
-		if not player.is_rapid_browse():
-			_refresh_media_accent(true))
-	player.music_changed.connect(func() -> void:
-		if _music_visualizer == null:
-			_music_visualizer = PerfHelpers.make_music_visualizer(self)
-		_update_title()
-		_refresh_media_accent(true))
+	player.opened.connect(func(_path: String) -> void: _on_media_source(not player.is_rapid_browse()))
+	player.music_changed.connect(_on_media_source.bind(true))
 	player.music_metadata_changed.connect(func() -> void: _refresh_media_accent(true))
-	MediaInfo.updated.connect(func(path: String) -> void:
-		if path == _active_accent_media_path():
-			_refresh_media_accent(false))
+	MediaInfo.updated.connect(_on_media_info_updated)
 	player.sleep_finished.connect(func() -> void: _show_status("Sleep timer — paused"))
-	if not OS.has_environment(DisplayMode.SESSION_ENV):
-		_parse_arguments()
+	var cli_opened := not OS.has_environment(DisplayMode.SESSION_ENV) and _parse_arguments()
 	await get_tree().process_frame
 	recenter(false)
 	var restored := await _restore_mode_session()
-	if not restored and player.current_path.is_empty() and not Settings.last_file.is_empty():
+	if not restored and not cli_opened and not ui.opening_media() and player.current_path.is_empty() and not Settings.last_file.is_empty():
 		ui.open_media(Settings.last_file, {"paused": true})
 	if desktop_mode and window_session.active and bool(window_session.state.get("mini_active", false)):
 		await desktop_view.mini_player.enter()
@@ -399,7 +399,25 @@ func _create_desktop_view() -> void:
 	add_child(desktop_view)
 
 
+func _on_media_source(refresh_accent: bool) -> void:
+	if _music_visualizer == null and (Settings.immersive_music_visualizer or Settings.music_visualizer or player.is_music_mode()):
+		_music_visualizer = PerfHelpers.make_music_visualizer(self)
+	_update_title()
+	if refresh_accent:
+		_refresh_media_accent(true)
+
+
+func _on_media_info_updated(path: String) -> void:
+	if path == _active_accent_media_path():
+		_refresh_media_accent(false)
+
+
 func _exit_tree() -> void:
+	for pair in [[Settings.changed, _apply_settings], [Settings.changed, _refresh_radial_menu], [Settings.vr_panel_size_changed, _apply_vr_panel_scale], [MediaInfo.updated, _on_media_info_updated]]:
+		if pair[0].is_connected(pair[1]): pair[0].disconnect(pair[1])
+	if xr_interface != null:
+		for pair in _session_signals() + [["user_presence_changed", _on_presence_changed]]:
+			if xr_interface.has_signal(pair[0]) and xr_interface.is_connected(pair[0], pair[1]): xr_interface.disconnect(pair[0], pair[1])
 	if hmd_probe_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(hmd_probe_task)
 
@@ -469,6 +487,7 @@ func _switch_mode() -> void:
 			OS.set_environment(key, previous_environment[key])
 	Settings.prefer_desktop = previous_preference
 	Settings.save_config()
+	Settings.flush()
 	mode_switching = false
 	ui.set_display_mode(desktop_mode)
 	if mirror_mode_button != null:
@@ -516,7 +535,7 @@ func _init_xr() -> bool:
 	var active_runtime := "" if desktop_requested else _active_openxr_runtime()
 	if not desktop_requested and active_runtime.containsn("wivrn"):
 		hmd_state = _wivrn_headset_connected()
-	if not desktop_requested and not want_xr and (xr_interface == null or not xr_interface.is_initialized()) and _headset_present():
+	if not desktop_requested and not want_xr and xr_interface != null and not xr_interface.is_initialized() and _headset_present():
 		OS.set_environment(WANT_XR_ENV, "1")
 		if _relaunch(PackedStringArray(["--xr-mode", "on"]), "headset connected, relaunching in VR"):
 			return false
@@ -603,12 +622,13 @@ func _active_openxr_runtime() -> String:
 
 
 func _watch_headset() -> void:
+	if desktop_mode: return
 	var timer := Timer.new()
 	timer.wait_time = HMD_POLL_SECONDS
 	add_child(timer)
 	timer.timeout.connect(_probe_presence)
 	timer.start()
-	if not desktop_mode and xr_interface != null and xr_interface.has_signal("user_presence_changed"):
+	if xr_interface != null and xr_interface.has_signal("user_presence_changed"):
 		xr_interface.user_presence_changed.connect(_on_presence_changed)
 
 
@@ -704,10 +724,12 @@ func _relaunch(engine_args: PackedStringArray, reason: String) -> bool:
 	return true
 
 
+func _session_signals() -> Array:
+	return [["session_visible", _on_session_hidden], ["session_stopping", _on_session_hidden], ["session_focussed", _on_session_focussed], ["pose_recentered", recenter]]
+
 func _connect_session_signals() -> void:
-	for pair in [["session_visible", _on_session_hidden], ["session_stopping", _on_session_hidden], ["session_focussed", _on_session_focussed], ["pose_recentered", recenter]]:
-		if xr_interface.has_signal(pair[0]):
-			xr_interface.connect(pair[0], pair[1])
+	for pair in _session_signals():
+		if xr_interface.has_signal(pair[0]): xr_interface.connect(pair[0], pair[1])
 
 
 func _on_session_hidden() -> void:
@@ -786,9 +808,7 @@ func _update_menu_follow(delta: float) -> void:
 
 
 func _update_video_glide(delta: float) -> void:
-	if not _tracking_usable():
-		return
-	if desktop_mode or not Settings.video_follow or Settings.projection != Settings.ProjectionMode.FLAT or not player.has_picture() or panel_grabbed or panel_resize_controller != null or grab_controller != null:
+	if not _tracking_usable() or desktop_mode or not Settings.video_follow or Settings.projection != Settings.ProjectionMode.FLAT or not player.has_picture() or panel_grabbed or panel_resize_controller != null or grab_controller != null:
 		video_glide_away_time = 0.0
 		video_gliding = false
 		video_glide_initializing = false
@@ -858,7 +878,7 @@ func _log_blend_modes() -> void:
 		Log.warn("runtime has no alpha-blend passthrough; use chroma key if WiVRn server key is enabled")
 
 
-func _parse_arguments() -> void:
+func _parse_arguments() -> bool:
 	var args := OS.get_cmdline_user_args()
 	var open_path := ""
 	for i in args.size():
@@ -889,6 +909,7 @@ func _parse_arguments() -> void:
 					open_path = args[i + 1]
 	if not open_path.is_empty():
 		ui.open_media(open_path)
+	return not open_path.is_empty()
 
 
 func _process(delta: float) -> void:
@@ -1137,7 +1158,7 @@ func adjust_visualizer_zoom(amount: float) -> void:
 func _step_action(action: Settings.StickAction, direction: int) -> void:
 	if action == Settings.StickAction.PLAYBACK_SPEED and player.is_live():
 		return
-	if player._audio_only_playing() and action in FORMAT_ACTION_NAMES:
+	if player.is_music_mode() and action in FORMAT_ACTION_NAMES:
 		Settings.cycle_visualizer_preset(direction)
 		return
 	if player._audio_only_playing() and action in [Settings.StickAction.VOLUME, Settings.StickAction.PLAYBACK_SPEED, Settings.StickAction.AUDIO_TRACK, Settings.StickAction.SUBTITLE_TRACK, Settings.StickAction.CHAPTER]:
@@ -1178,7 +1199,7 @@ func action_name(action: Settings.StickAction) -> String:
 	if action == Settings.StickAction.PICTURE_ZOOM and _resonance_field != null and _resonance_field.active:
 		return "Visualizer zoom"
 	if action in FORMAT_ACTION_NAMES:
-		return "Music scene" if player._audio_only_playing() else FORMAT_ACTION_NAMES[action]
+		return "Music scene" if player.is_music_mode() else FORMAT_ACTION_NAMES[action]
 	if action in TRACK_ACTION_NAMES:
 		return TRACK_ACTION_NAMES[action]
 	if action == Settings.StickAction.CHAPTER:
@@ -1194,11 +1215,10 @@ func action_value(action: Settings.StickAction) -> String:
 	if action == Settings.StickAction.PICTURE_ZOOM and _resonance_field != null and _resonance_field.active:
 		return "%.0f%%" % (Settings.visualizer_zoom * 100.0)
 	if action in FORMAT_ACTION_NAMES:
-		if player._audio_only_playing():
+		if player.is_music_mode():
 			return "%d / %d · %s" % [Settings.visualizer_preset + 1, Settings.VISUALIZER_PRESETS.size(), Settings.VISUALIZER_PRESETS[Settings.visualizer_preset]]
-		var preset := Settings.matching_preset()
-		var name: String = Settings.FORMAT_PRESETS[preset][0] if preset >= 0 else "Custom"
-		return name + " + alpha" if Settings.alpha_mask != Settings.AlphaMask.NONE else name
+		var name := VPXPlayer.format_label(Settings.projection, Settings.stereo)
+		return name + " + alpha" if Settings.alpha_mask != Settings.AlphaMask.NONE and not player.is_image() else name
 	if action == Settings.StickAction.SUBTITLE_TRACK:
 		return player.tracks.subtitle_label(player.tracks.subtitle_choice)
 	if action == Settings.StickAction.AUDIO_TRACK:
@@ -1242,7 +1262,7 @@ func _refresh_help() -> void:
 		else:
 			help_card.show_help("Grip", [
 				["Move", "Turn, stays level" if Settings.projection != Settings.ProjectionMode.FLAT else "Move screen, level", ""],
-				["A / X", "Favourite", "★ on" if Library.is_favorite(player.current_path) else "off"],
+				["A / X", "Favourite", "★ on" if Library.is_favorite(_radial_media_path()) else "off"],
 				["◀ ▶", "±5 min", ""],
 				["▲ ▼", action_name(Settings.grip_action), action_value(Settings.grip_action)],
 			] + format_entries + [
@@ -1260,11 +1280,11 @@ func _refresh_help() -> void:
 
 
 func _toggle_favorite() -> void:
-	if player.current_path.is_empty():
-		return
-	var on := not Library.is_favorite(player.current_path)
-	ui.set_favorite(player.current_path, on)
-	Log.info("favourite %s: %s" % ["on" if on else "off", player.current_path])
+	var path := _radial_media_path()
+	if path.is_empty(): return
+	var on := not Library.is_favorite(path)
+	ui.set_favorite(path, on)
+	Log.info("favourite %s: %s" % ["on" if on else "off", path])
 	_refresh_help()
 	_show_status("Added to favourites" if on else "Removed from favourites")
 
@@ -1341,7 +1361,7 @@ func _apply_vr_panel_scale(commit_backing := false) -> void:
 
 
 func _apply_settings() -> void:
-	if _music_visualizer == null and Settings.immersive_music_visualizer and player != null and player.playback != null:
+	if _music_visualizer == null and (Settings.immersive_music_visualizer or Settings.music_visualizer) and player != null and player.playback != null:
 		_music_visualizer = PerfHelpers.make_music_visualizer(self)
 	_sync_ui_profile()
 	_apply_vr_panel_scale(true)
@@ -1479,14 +1499,7 @@ func _tracking_usable() -> bool:
 
 
 func _cancel_picture_motion() -> void:
-	_clear_panel_grab()
-	grab_controller = null
-	drag_active = false
-	roll_active = false
-	grab_free = false
-	video_gliding = false
-	video_glide_initializing = false
-	video_glide_away_time = 0.0
+	VRFlatGrab.cancel_picture_motion(self)
 
 
 func _bake_screen_pose() -> void:
@@ -1606,7 +1619,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 		"root":
 			var preset := Settings.matching_preset()
 			var fmt_icon: String = FORMAT_ICONS[preset] if preset >= 0 and preset < FORMAT_ICONS.size() else "projection"
-			var fmt_badge: String = str(Settings.FORMAT_PRESETS[preset][0]) if preset >= 0 else "Custom"
+			var fmt_badge := VPXPlayer.format_label(Settings.projection, Settings.stereo) + (" α" if Settings.alpha_mask != Settings.AlphaMask.NONE and not player.is_image() else "")
 			var bg_icons := ["pick", "passthrough", "stop_end", "theater", "photo"]
 			var bg_names := ["Key", "Pass", "Void", "Cinema", "Pano"]
 			var bg_idx := clampi(Settings.background, 0, bg_names.size() - 1)
@@ -1638,8 +1651,6 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 			var items: Array = []
 			for i in Settings.FORMAT_PRESETS.size():
 				var label := str(Settings.FORMAT_PRESETS[i][0])
-				if label == "Fisheye SBS":
-					label = "Fisheye"
 				items.append({
 					"id": "fmt:%d" % i,
 					"label": label,
@@ -1650,9 +1661,9 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 				"id": "swap_eyes",
 				"label": "Swap Eyes",
 				"icon": "repeat",
-				"active": Settings.swap_eyes,
+				"active": Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO,
 			})
-			var fmt_sub := str(Settings.FORMAT_PRESETS[current][0]) if current >= 0 else "Custom"
+			var fmt_sub := VPXPlayer.format_label(Settings.projection, Settings.stereo)
 			return {"id": "format", "title": "Format", "subtitle": fmt_sub, "items": items}
 		"scene":
 			return {
@@ -1878,6 +1889,14 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 	return {"id": "root", "title": "Quick Wheel", "items": radial_menu.ITEMS}
 
 
+func _toggle_radial_swap_eyes() -> void:
+	if Settings.stereo == Settings.Stereo.MONO:
+		_show_status("Swap eyes (3D only)")
+		return
+	Settings.apply("swap_eyes", not Settings.swap_eyes)
+	_show_status("Swap eyes " + ("on" if Settings.swap_eyes else "off"))
+
+
 func _run_radial_action(action_id: String) -> void:
 	if action_id.begins_with("fmt:"):
 		var idx := int(action_id.trim_prefix("fmt:"))
@@ -1983,8 +2002,7 @@ func _run_radial_action(action_id: String) -> void:
 					player.set_loop_point()
 					_show_status("Loop A–B set" if player.loop_b >= 0.0 else "Loop start set")
 		"swap_eyes":
-			Settings.apply("swap_eyes", not Settings.swap_eyes)
-			_show_status("Swap eyes " + ("on" if Settings.swap_eyes else "off"))
+			_toggle_radial_swap_eyes()
 		"size_or_zoom_up":
 			if Settings.projection == Settings.ProjectionMode.FLAT and not (_resonance_field != null and _resonance_field.active):
 				Settings.apply("screen_size", clampf(Settings.screen_size + 5.0, 20.0, 140.0))
@@ -2288,29 +2306,7 @@ func _apply_panel_resize_dimensions(raw_w: float, raw_h: float, controller: XRCo
 
 
 func _on_panel_resize_started(corner: int, point: Vector3, controller: XRController3D) -> void:
-	if not panel.is_open() or (_radial_menu != null and _radial_menu.active):
-		return
-	if panel_resize_controller != null and panel_resize_controller != controller:
-		return
-	if panel_grabbed:
-		_clear_panel_grab()
-		grab_controller = null
-	panel_resize_controller = controller
-	panel_resize_corner = corner
-	var hit: Dictionary = panel.ray_surface_coords(controller.global_position, controller.aim_direction(), true)
-	var start_arc_x: float
-	var start_y: float
-	if hit.get("ok", false):
-		start_arc_x = float(hit.arc_x)
-		start_y = float(hit.y)
-	else:
-		var local_pt: Vector3 = panel.to_local(point)
-		start_arc_x = atan2(local_pt.x, panel.curve_radius - local_pt.z) * panel.curve_radius if panel.curve_radius > 0.0 else local_pt.x
-		start_y = local_pt.y
-	panel_resize_grab_offset = Vector2(start_arc_x - float(corner) * panel.panel_size.x * 0.5, start_y + panel.panel_size.y * 0.5)
-	panel_resize_snapped_x = is_equal_approx(Settings.vr_panel_width, 1.0)
-	panel_resize_snapped_y = is_equal_approx(Settings.vr_panel_height, 1.0)
-	panel.set_handle_active(corner)
+	VRFlatGrab.on_panel_resize_started(self, corner, point, controller)
 
 
 func _on_panel_resize_ended(controller: XRController3D) -> void:
@@ -2325,14 +2321,7 @@ func _on_panel_resize_ended(controller: XRController3D) -> void:
 
 
 func _cancel_panel_resize() -> void:
-	if panel_resize_controller == null:
-		return
-	panel_resize_controller.cancel_resize()
-	panel_resize_controller = null
-	panel_resize_corner = 0
-	panel.set_handle_active(0)
-	_apply_vr_panel_scale(true)
-	Settings.commit()
+	VRFlatGrab.cancel_panel_resize(self)
 
 
 func _unscaled_panel_offset(controller: XRController3D) -> Transform3D:
@@ -2341,15 +2330,7 @@ func _unscaled_panel_offset(controller: XRController3D) -> Transform3D:
 
 
 func _clear_panel_grab() -> void:
-	if grab_controller != null:
-		grab_controller.panel_grabbing = false
-	if panel_two_hand_controller != null:
-		panel_two_hand_controller.panel_grabbing = false
-		panel_two_hand_controller = null
-	panel_grabbed = false
-	if panel_stick_resizing:
-		panel_stick_resizing = false
-		Settings.commit()
+	VRFlatGrab.clear_panel_grab(self)
 
 
 func _on_grab_started(controller: XRController3D) -> void:
@@ -2366,7 +2347,7 @@ func _on_grab_started(controller: XRController3D) -> void:
 		return
 	if grab_controller != null:
 		return
-	if music_panel != null and controller.hit_panel == music_panel and music_panel.interactive():
+	if music_panel != null and music_panel.grab_controller == null and controller.hit_panel == music_panel and music_panel.interactive():
 		music_panel.begin_grab(controller)
 		controller.pulse(0.15)
 		return
@@ -2377,26 +2358,12 @@ func _on_grab_started(controller: XRController3D) -> void:
 		panel_grab_offset = _unscaled_panel_offset(controller)
 		return
 	_begin_drag(controller)
-	roll_active = false
 	drag_active = false
-	roll_filter.reset()
 	_refresh_help()
 
 
 func _begin_drag(controller: XRController3D) -> void:
-	grab_point = _grab_point(controller)
-	grab_basis = _controller_basis(controller)
-	grab_angles = Vector3(Settings.angle_yaw, Settings.angle_pitch, Settings.angle_roll)
-	grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
-	grab_flat_rotation = Settings.flat_rotation
-	grab_view = Basis(Vector3.UP, screen.view_yaw)
-	grab_picture = grab_view * Basis.from_euler(Vector3(deg_to_rad(grab_angles.y), deg_to_rad(grab_angles.x), deg_to_rad(grab_angles.z)))
-	grab_free = controller.trigger_held and not Settings.lock_horizon
-	grab_content = grab_picture.inverse() * grab_point
-	level_yaw = grab_angles.x
-	level_roll = grab_angles.z
-	level_heading = _heading(grab_view.inverse() * grab_point, 0.0)
-	roll_filter.reset()
+	VRFlatGrab.begin_drag(self, controller)
 
 
 func _on_grab_ended(controller: XRController3D) -> void:
@@ -2433,25 +2400,7 @@ func _on_grab_ended(controller: XRController3D) -> void:
 			_apply_vr_panel_scale(true)
 			Settings.commit()
 		return
-	if _flat_pan_active():
-		if absf(Settings.flat_rotation) < RELEASE_ROLL_SNAP and not is_zero_approx(Settings.flat_rotation):
-			Settings.flat_rotation = 0.0
-			Settings.changed.emit()
-		controller.pulse(0.15)
-		Settings.commit_photo_pan()
-		return
-	var flat_video: bool = Settings.projection == Settings.ProjectionMode.FLAT and not (_resonance_field != null and bool(_resonance_field.active))
-	if flat_video and absf(Settings.flat_rotation) < RELEASE_ROLL_SNAP and not is_zero_approx(Settings.flat_rotation):
-		Settings.flat_rotation = 0.0
-	if absf(Settings.angle_roll) < RELEASE_ROLL_SNAP:
-		Settings.angle_roll = 0.0
-	if absf(Settings.angle_pitch) < RELEASE_PITCH_SNAP:
-		Settings.angle_pitch = 0.0
-	_apply_grab_angles()
-	if flat_video and not Settings.format_path.is_empty():
-		Settings.remember_format()
-	controller.pulse(0.15)
-	Settings.commit()
+	VRFlatGrab.end_picture_grab(self, controller)
 
 
 func _aim_direction(controller: XRController3D) -> Vector3:
@@ -2468,65 +2417,8 @@ func _grab_point(controller: XRController3D) -> Vector3:
 	return (origin + direction * t).normalized()
 
 
-func _dragged_picture(point: Vector3, speed: float) -> Basis:
-	var axis := grab_point.cross(point)
-	if axis.length_squared() < 1e-10:
-		return grab_picture
-	return Basis(axis.normalized(), grab_point.angle_to(point) * speed) * grab_picture
-
-
-func _turn_angles(point: Vector3, speed: float) -> Vector3:
-	var heading := _heading(grab_view.inverse() * point, level_heading)
-	level_yaw += rad_to_deg(wrapf(heading - level_heading, -PI, PI)) * speed
-	level_heading = heading
-	return Vector3(level_yaw, grab_angles.y, level_roll)
-
-
-func _heading(direction: Vector3, fallback: float) -> float:
-	if Vector2(direction.x, direction.z).length() < TURN_MIN_HORIZONTAL:
-		return fallback
-	return atan2(-direction.x, -direction.z)
-
-
-func _level_angles(point: Vector3, speed: float) -> Vector3:
-	var target := point
-	var axis := grab_point.cross(point)
-	if axis.length_squared() > 1e-10:
-		target = Basis(axis.normalized(), grab_point.angle_to(point) * speed) * grab_point
-	var view_target := grab_view.inverse() * target
-	var content := Basis(Vector3.BACK, deg_to_rad(level_roll)) * grab_content
-	var horizontal := Vector2(view_target.x, view_target.z).length()
-	var phi := atan2(view_target.z, view_target.x)
-	var spread := acos(clampf(content.x / maxf(horizontal, 1e-6), -1.0, 1.0))
-	var previous := deg_to_rad(level_yaw)
-	var yaw := previous
-	var best := INF
-	for candidate in [-phi + spread, -phi - spread]:
-		var unwrapped := previous + wrapf(candidate - previous, -PI, PI)
-		if absf(unwrapped - previous) < best:
-			best = absf(unwrapped - previous)
-			yaw = unwrapped
-	var aligned := Basis(Vector3.UP, -yaw) * view_target
-	var pitch := atan2(content.y * aligned.z - content.z * aligned.y, content.y * aligned.y + content.z * aligned.z)
-	pitch = clampf(pitch, -deg_to_rad(LEVEL_PAN_PITCH_LIMIT), deg_to_rad(LEVEL_PAN_PITCH_LIMIT))
-	level_yaw = rad_to_deg(yaw)
-	return Vector3(level_yaw, rad_to_deg(pitch), level_roll)
-
-
-func _picture_angles(picture: Basis) -> Vector3:
-	var euler := (grab_view.inverse() * picture).orthonormalized().get_euler()
-	return Vector3(rad_to_deg(euler.y), rad_to_deg(euler.x), rad_to_deg(euler.z))
-
-
 func _controller_basis(controller: XRController3D) -> Basis:
 	return (screen_anchor.global_basis.inverse() * controller.global_basis).orthonormalized()
-
-
-func _controller_twist(controller: XRController3D) -> float:
-	var current := _controller_basis(controller)
-	var aim := -current.z
-	var start_up := Quaternion(-grab_basis.z, aim) * grab_basis.y
-	return -rad_to_deg(start_up.signed_angle_to(current.y, aim))
 
 
 func _update_grab(delta: float) -> void:
@@ -2566,62 +2458,7 @@ func _update_grab(delta: float) -> void:
 		return
 	if not player.has_picture():
 		return
-	var speed: float = Settings.drag_speed
-	var free_rotate: bool = grab_controller.trigger_held and not Settings.lock_horizon
-	var point := _grab_point(grab_controller)
-	var flat_video: bool = Settings.projection == Settings.ProjectionMode.FLAT and not (_resonance_field != null and bool(_resonance_field.active))
-	if _flat_pan_active():
-		if grab_controller.trigger_held:
-			var pan_twist := wrapf(_controller_twist(grab_controller), -180.0, 180.0)
-			if not roll_active and absf(pan_twist) > ROLL_DEADZONE:
-				roll_active = true
-			if roll_active:
-				var next_rot := wrapf(grab_flat_rotation + roll_filter.filter(pan_twist, delta) * speed, -180.0, 180.0)
-				Settings.flat_rotation = 0.0 if absf(next_rot) < 0.05 else snappedf(next_rot, 0.5)
-				Settings.changed.emit()
-				return
-		var scale := speed / maxf(deg_to_rad(Settings.screen_size), 0.1) / maxf(Settings.picture_zoom, 0.01)
-		var target := grab_pan + Vector2(-(point.x - grab_point.x), point.y - grab_point.y) * scale
-		Settings.pan_photo(target - Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
-		return
-	if not drag_active and rad_to_deg(grab_point.angle_to(point)) > DRAG_DEADZONE:
-		drag_active = true
-		_begin_drag(grab_controller)
-		point = grab_point
-	if free_rotate != grab_free:
-		_begin_drag(grab_controller)
-		point = grab_point
-		roll_active = false
-	var roll_delta := wrapf(_controller_twist(grab_controller), -180.0, 180.0)
-	if free_rotate and not roll_active and absf(roll_delta) > ROLL_DEADZONE:
-		roll_active = true
-	var filtered := point if drag_active else grab_point
-	var angles := grab_angles
-	if free_rotate:
-		var picture := _dragged_picture(filtered, speed) if drag_active else grab_picture
-		if roll_active:
-			if flat_video:
-				var next_rot := wrapf(grab_flat_rotation + roll_filter.filter(roll_delta, delta) * speed, -180.0, 180.0)
-				Settings.flat_rotation = 0.0 if absf(next_rot) < 0.05 else snappedf(next_rot, 0.5)
-				Settings.changed.emit()
-			else:
-				picture = Basis(-filtered, deg_to_rad(roll_filter.filter(roll_delta, delta) * speed)) * picture
-		angles = _picture_angles(picture)
-		if flat_video and roll_active:
-			angles.z = 0.0
-	else:
-		if Settings.lock_horizon or (absf(level_roll) < LEVEL_SNAP and absf(Settings.angle_pitch) < LEVEL_PITCH_MAX):
-			level_roll *= exp(-delta * LEVEL_RATE)
-		if not drag_active:
-			angles = Vector3(grab_angles.x, grab_angles.y, level_roll)
-		elif Settings.projection == Settings.ProjectionMode.FLAT:
-			angles = _level_angles(filtered, speed)
-		else:
-			angles = _turn_angles(filtered, speed)
-	Settings.angle_yaw = wrapf(angles.x, -180.0, 180.0)
-	Settings.angle_pitch = angles.y
-	Settings.angle_roll = wrapf(angles.z, -180.0, 180.0)
-	_apply_grab_angles()
+	VRFlatGrab.update_picture_grab(self, grab_controller, delta)
 
 
 func _apply_grab_angles() -> void:
@@ -2658,25 +2495,7 @@ func _update_spirit_level() -> void:
 
 
 func _level_picture(turn_degrees: float) -> void:
-	var anchor := screen_anchor.global_basis.orthonormalized()
-	var view := Basis(Vector3.UP, screen.view_yaw)
-	var world := anchor * view * Basis.from_euler(Vector3(deg_to_rad(Settings.angle_pitch), deg_to_rad(Settings.angle_yaw), deg_to_rad(Settings.angle_roll)))
-	var level := Basis(Vector3.UP, deg_to_rad(turn_degrees)) * Basis.looking_at(SpiritLevel.heading(world), Vector3.UP)
-	var euler := (view.inverse() * anchor.inverse() * level).orthonormalized().get_euler()
-	Settings.angle_yaw = wrapf(rad_to_deg(euler.y), -180.0, 180.0)
-	Settings.angle_pitch = rad_to_deg(euler.x)
-	Settings.angle_roll = rad_to_deg(euler.z)
-	if is_zero_approx(turn_degrees) and Settings.projection == Settings.ProjectionMode.FLAT and not is_zero_approx(Settings.flat_rotation):
-		Settings.flat_rotation = 0.0
-		if not Settings.format_path.is_empty():
-			Settings.remember_format()
-	screen.apply_angles()
-	if Settings.lock_horizon and not is_zero_approx(Settings.angle_roll):
-		_bake_screen_pose()
-	if grab_controller != null and not panel_grabbed:
-		_begin_drag(grab_controller)
-		roll_active = false
-	Settings.commit()
+	VRFlatGrab.level_picture(self, turn_degrees)
 
 
 func _update_look_gain() -> void:
@@ -2714,10 +2533,11 @@ func _handle_key(event: InputEventKey) -> bool:
 	if panel.is_open() and ui.handle_key(event):
 		return true
 	var ctrl := event.ctrl_pressed or event.meta_pressed
+	var bare := not ctrl and not event.alt_pressed
 	if _image_navigation_active() and panorama_stepper.handle_image_key(self, event, ctrl):
 		return true
 	match event.keycode:
-		KEY_Q when not ctrl and not event.alt_pressed and not event.shift_pressed:
+		KEY_Q when bare and not event.shift_pressed:
 			if not event.echo:
 				var rm := radial_menu
 				if rm.active:
@@ -2765,7 +2585,7 @@ func _handle_key(event: InputEventKey) -> bool:
 			if not event.echo:
 				_open_menu()
 				ui.open_file_picker()
-		KEY_SPACE, KEY_K:
+		KEY_SPACE, KEY_K when bare:
 			if not event.echo:
 				toggle_pause()
 		KEY_LEFT, KEY_RIGHT:
@@ -2805,10 +2625,10 @@ func _handle_key(event: InputEventKey) -> bool:
 				_key_action(Settings.StickAction.PICTURE_ZOOM, -1)
 			else:
 				step_volume(-1)
-		KEY_HOME:
+		KEY_HOME when bare:
 			if not player.is_image() and not player._audio_only_playing():
 				player.seek_to(0.0)
-		KEY_END:
+		KEY_END when bare:
 			if not player.is_image() and not player._audio_only_playing():
 				player.seek_to(maxf(player.get_stream_length() - DESKTOP_SEEK_STEP, 0.0))
 		KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9:
@@ -2819,17 +2639,17 @@ func _handle_key(event: InputEventKey) -> bool:
 					_show_status(("Rated %s (%d/5)" % [Library.rating_stars(stars), stars]) if stars > 0 else "Rating cleared")
 			elif not ctrl and not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
 				player.seek_to(player.get_stream_length() * (event.keycode - KEY_0) / 10.0)
-		KEY_N, KEY_PAGEDOWN:
+		KEY_N, KEY_PAGEDOWN when bare:
 			if not event.echo:
 				step_file(1)
-		KEY_P, KEY_PAGEUP:
+		KEY_P, KEY_PAGEUP when bare:
 			if not event.echo:
 				step_file(-1)
-		KEY_S:
+		KEY_S when bare:
 			if not player.is_music_mode():
 				Settings.apply("shuffle", not Settings.shuffle)
 				_show_status("Shuffle on" if Settings.shuffle else "Shuffle off")
-		KEY_M:
+		KEY_M when bare:
 			if not player._audio_only_playing():
 				Settings.apply("muted", not Settings.muted)
 				_show_status("Muted" if Settings.muted else "Unmuted")
@@ -2840,31 +2660,31 @@ func _handle_key(event: InputEventKey) -> bool:
 					_show_status("Rotate %d°" % int(round(Settings.flat_rotation)))
 				else:
 					recenter()
-		KEY_F:
+		KEY_F when bare:
 			if event.echo:
 				return true
 			_key_action(Settings.StickAction.FORMAT_ALL, -1 if event.shift_pressed else 1)
-		KEY_V:
+		KEY_V when bare:
 			_key_action(Settings.StickAction.SUBTITLE_TRACK, -1 if event.shift_pressed else 1)
-		KEY_A:
+		KEY_A when bare:
 			_key_action(Settings.StickAction.AUDIO_TRACK, -1 if event.shift_pressed else 1)
-		KEY_I:
+		KEY_I when bare:
 			if not event.echo and not player.current_path.is_empty() and not player._audio_only_playing():
 				_show_status(ui.stats_text())
-		KEY_Z, KEY_X:
+		KEY_Z, KEY_X when bare:
 			if not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
 				var amount := 0.5 if event.shift_pressed else 0.1
 				var delay := snappedf(clampf(Settings.subtitle_delay + (amount if event.keycode == KEY_X else -amount), -30.0, 30.0), 0.1)
 				Settings.apply("subtitle_delay", delay)
 				_show_status("Subtitle delay %+.1f s" % delay)
-		KEY_C:
+		KEY_C when bare:
 			if not player._audio_only_playing() and not player.step_mark(-1 if event.shift_pressed else 1):
 				_show_status("No chapters or bookmarks")
-		KEY_B:
+		KEY_B when bare:
 			if not event.echo and not player.is_image() and not player._audio_only_playing() and not player.current_path.is_empty():
 				player.add_bookmark()
 				_show_status("Bookmark added")
-		KEY_L:
+		KEY_L when bare:
 			if event.echo or player.is_image() or player._audio_only_playing():
 				return true
 			if event.shift_pressed:
@@ -2873,7 +2693,7 @@ func _handle_key(event: InputEventKey) -> bool:
 			else:
 				player.set_loop_point()
 				_show_status("Loop A–B set" if player.loop_b >= 0.0 else "Loop start set")
-		KEY_BACKSPACE:
+		KEY_BACKSPACE when bare:
 			if not event.echo:
 				if _radial_menu != null and _radial_menu.active:
 					_on_radial_back()
@@ -2888,7 +2708,7 @@ func _handle_key(event: InputEventKey) -> bool:
 						Settings.reset(PackedStringArray(["photo_pan_x", "photo_pan_y"]))
 				_show_status("Speed and zoom reset")
 		_:
-			if event.keycode not in KEY_NUMERIC_ACTIONS:
+			if not bare or event.keycode not in KEY_NUMERIC_ACTIONS:
 				return false
 			var entry: Array = KEY_NUMERIC_ACTIONS[event.keycode]
 			_key_action(entry[0], entry[1])

@@ -97,8 +97,8 @@ func _ready() -> void:
 	quad.extra_cull_margin = 2.0
 	add_child(quad)
 	visible = false
-	Settings.changed.connect(func() -> void: shown_key = "")
-	player.tracks.changed.connect(func() -> void: shown_key = "")
+	Settings.changed.connect(_invalidate_subtitles)
+	player.tracks.changed.connect(_invalidate_subtitles)
 
 
 func _make_label(grow: Control.GrowDirection) -> RichTextLabel:
@@ -169,7 +169,15 @@ func _process(delta: float) -> void:
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 
+func _invalidate_subtitles() -> void:
+	shown_key = ""
+
+
 func _exit_tree() -> void:
+	if Settings.changed.is_connected(_invalidate_subtitles):
+		Settings.changed.disconnect(_invalidate_subtitles)
+	if is_instance_valid(player) and is_instance_valid(player.tracks) and player.tracks.changed.is_connected(_invalidate_subtitles):
+		player.tracks.changed.disconnect(_invalidate_subtitles)
 	_teardown_xr_layer()
 
 
@@ -310,7 +318,7 @@ func _update_geometry() -> void:
 		var width := 2.0 * Settings.subtitle_distance * tan(deg_to_rad(IMMERSIVE_FOV) * 0.5)
 		picture = Vector2(width, width / IMMERSIVE_ASPECT)
 	var ratio := picture.y / maxf(picture.x, 0.001)
-	var width_px := mini(CANVAS_WIDTH, int(CANVAS_MAX_HEIGHT / maxf(ratio * (1.0 + EXTRA_BELOW), 0.001)))
+	var width_px := maxi(1, mini(CANVAS_WIDTH, int(CANVAS_MAX_HEIGHT / maxf(ratio * (1.0 + EXTRA_BELOW), 0.001))))
 	var size := Vector2i(width_px, int(round(width_px * ratio * (1.0 + EXTRA_BELOW))))
 	var world := Vector2(picture.x, picture.y * (1.0 + EXTRA_BELOW))
 	if mesh.size != world:
@@ -411,7 +419,7 @@ func _place(delta: float) -> void:
 		else:
 			lift = lerpf(lift, target, 1.0 - exp(-delta * (LIFT_APPROACH if target > lift else LIFT_RECEDE)))
 		var head := camera.global_position
-		var shrink := 1.0 - lift / maxf(head.distance_to(base.origin), 0.5)
+		var shrink := maxf(0.1, 1.0 - lift / maxf(head.distance_to(base.origin), 0.5))
 		global_transform = Transform3D(base.basis.scaled(Vector3.ONE * shrink), head + (base.origin - head) * shrink)
 		var curve: float = screen.curve_inverse_radius()
 		if not is_equal_approx(curve, _last_flat_curve):
@@ -533,12 +541,13 @@ static func _apply_tag(tag: String, open: Dictionary) -> Dictionary:
 		result["top"] = int(tag.substr(1)) >= 5
 	elif tag.begins_with("p") and tag.substr(1).is_valid_int():
 		result["drawing"] = int(tag.substr(1)) > 0
-	elif tag.begins_with("c&H") or tag.begins_with("1c&H"):
-		var hex := tag.substr(tag.find("&H") + 2).replace("&", "").lpad(6, "0")
+	elif tag.to_lower().begins_with("c&h") or tag.to_lower().begins_with("1c&h"):
+		var hex := tag.substr(tag.to_lower().find("&h") + 2).replace("&", "").lpad(6, "0")
 		hex = hex.substr(hex.length() - 6)
-		var bbcode := "[/color]" if open["color"] else ""
-		open["color"] = true
-		result["bbcode"] = bbcode + "[color=#%s%s%s]" % [hex.substr(4, 2), hex.substr(2, 2), hex.substr(0, 2)]
+		if hex.is_valid_hex_number(false):
+			var bbcode := "[/color]" if open["color"] else ""
+			open["color"] = true
+			result["bbcode"] = bbcode + "[color=#%s%s%s]" % [hex.substr(4, 2), hex.substr(2, 2), hex.substr(0, 2)]
 	elif tag == "r":
 		var closing := ""
 		for style in ["color", "s", "u", "b", "i"]:

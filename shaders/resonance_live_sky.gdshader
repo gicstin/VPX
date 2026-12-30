@@ -78,7 +78,7 @@ void fragment() {
 		float w = s2 * v_trig.x + c2 * v_trig.y;
 		veil *= exp2(-abs(d.y - w * 0.2) * 3.606738);
 	} else if (live_style == 2) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float height = asin(clamp(d.y, -1.0, 1.0));
 		float s = abs(sin(az * 6.0 + height * 3.0));
 		float s2 = s * s;
@@ -89,7 +89,7 @@ void fragment() {
 	} else if (live_style == 4) {
 		veil *= exp2(-abs(d.y) * 5.77078);
 	} else if (live_style == 5) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float twist = az + log(max(0.08, length(d.xy))) * 2.0;
 		float s = abs(sin(twist * 3.0 + v_const.x));
 		veil *= 0.4 + 0.6 * (s * s * s);

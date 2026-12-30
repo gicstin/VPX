@@ -108,7 +108,7 @@ func run() -> void:
 	check(is_equal_approx(desktop.root.scene_picker.gallery.size.x, desktop.root.rows.size.x), "scene dropdown fills mini player content width")
 	var mini_preview: TextureRect = desktop.root.scene_picker.tiles[0].get_child(0).get_child(0)
 	check(mini_preview.size.y > 100 and absf(mini_preview.size.x / mini_preview.size.y - 16.0 / 9.0) < 0.01, "mini player previews grow to full card width without cropping")
-	check(desktop.root.scene_picker.gallery.size.y >= 560 and not desktop.root.scene_picker.tuning.visible, "scene dropdown gives previews full height with controls collapsed")
+	check(desktop.root.scene_picker.gallery.size.y >= (560 if VpxTheme.is_vr() else 420) and not desktop.root.scene_picker.tuning.visible, "scene dropdown gives previews full height with controls collapsed")
 
 	check(is_equal_approx(desktop.root.scene_picker.disabled_button.get_parent().size.x, desktop.root.rows.size.x), "scene actions fill mini player content width")
 	desktop.root.hide()
@@ -134,7 +134,7 @@ func run() -> void:
 	var caption_background: StyleBoxFlat = caption.get_theme_stylebox("panel")
 	check(caption_background.bg_color.get_luminance() < 0.1 and caption.get_child(0).get_theme_color("font_color").get_luminance() > 0.7, "scene captions retain dark background and light text with white accent")
 
-	check(picker.selected.icon == null and picker.selected.custom_minimum_size.y == 60, "closed selector has no image preview")
+	check(picker.selected.icon == null and picker.selected.custom_minimum_size.y == VpxTheme.min_hit(), "closed selector has no image preview")
 	picker.selected.pressed.emit()
 	picker.disabled_button.pressed.emit()
 	check(not settings.immersive_music_visualizer and picker.selected.text == "Disabled ▾" and not picker.menu.visible, "Disabled turns immersive off and closes dropdown")
@@ -243,7 +243,7 @@ func run() -> void:
 	desktop.root.refresh()
 	vr.view.refresh()
 	check(settings.visualizer_shuffle and desktop.root.scene_picker.random_button.button_pressed and vr.view.scene_picker.random_button.button_pressed, "dice mode synchronizes across pickers")
-	check(desktop.root.next_style_button.icon == VpxTheme.icon("dice") and desktop.root.previous_style_button.icon == VpxTheme.icon("dice") and vr.view.previous_style_button.icon == VpxTheme.icon("dice"), "dice mode replaces next and previous icons on desktop and VR")
+	check(desktop.root.next_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()) and desktop.root.previous_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()) and vr.view.previous_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()), "dice mode replaces next and previous icons on desktop and VR")
 	picker.favorite_buttons[30].pressed.emit()
 	var random_seen: Array[int] = [4]
 	for step in 2:
@@ -262,7 +262,7 @@ func run() -> void:
 	picker.random_button.button_pressed = false
 	desktop.root.refresh()
 	vr.view.refresh()
-	check(not settings.visualizer_shuffle and desktop.root.next_style_button.icon == VpxTheme.icon("chevron_right") and vr.view.previous_style_button.icon == VpxTheme.icon("chevron_left"), "disabling dice restores directional controls")
+	check(not settings.visualizer_shuffle and desktop.root.next_style_button.icon == VpxTheme.icon("chevron_right", VpxTheme.icon_size()) and vr.view.previous_style_button.icon == VpxTheme.icon("chevron_left", VpxTheme.icon_size()), "disabling dice restores directional controls")
 	picker.favorite_buttons[30].pressed.emit()
 	settings.apply("visualizer_preset", 4)
 	if "--preview" in OS.get_cmdline_user_args():
@@ -321,7 +321,7 @@ func run() -> void:
 	picker.random_button.button_pressed = true
 	desktop.root.refresh()
 	vr.view.refresh()
-	check(desktop.root.next_style_button.icon == VpxTheme.icon("dice") and vr.view.previous_style_button.icon == VpxTheme.icon("dice"), "unfiltered shuffle uses dice icons on desktop and VR")
+	check(desktop.root.next_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()) and vr.view.previous_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()), "unfiltered shuffle uses dice icons on desktop and VR")
 	random_seen = [settings.visualizer_preset]
 	var full_round_ok := true
 	for step in settings.VISUALIZER_PRESETS.size() - 1:
@@ -345,7 +345,7 @@ func run() -> void:
 	check(settings.visualizer_shuffle and settings.visualizer_preset in [4, 18] and settings.visualizer_preset != filtered_start, "enabling favourites narrows active shuffle to the filtered list")
 	picker.starred_filter.button_pressed = false
 	desktop.root.refresh()
-	check(settings.visualizer_shuffle and not picker.random_button.disabled and desktop.root.next_style_button.icon == VpxTheme.icon("dice"), "disabling favourites keeps full-list shuffle enabled")
+	check(settings.visualizer_shuffle and not picker.random_button.disabled and desktop.root.next_style_button.icon == VpxTheme.icon("dice", VpxTheme.icon_size()), "disabling favourites keeps full-list shuffle enabled")
 	picker.random_button.button_pressed = false
 	if "--preview" in OS.get_cmdline_user_args():
 		RenderingServer.force_draw()

@@ -76,7 +76,7 @@ float hash(float n) {
 
 float gate(float value) {
 	float x = max(0.0, value - 0.12) / 0.88;
-	return 1.0 - exp(-pow(x, 1.35) * sensitivity * 1.5);
+	return x > 0.0001 ? 1.0 - exp(-pow(x, 1.35) * sensitivity * 1.5) : 0.0;
 }
 
 float kick() {
@@ -180,7 +180,7 @@ Pulse awe_horizon(vec3 v, float id, float count, vec4 c) {
 		vec3 p = horizon_point(band, v.x, layer, f);
 		vec3 next = horizon_point(band, v.x + 0.002, layer, f);
 		float level = side_level(f, sin((v.x - 0.5) * 3.4));
-		float fade = smoothstep(0.0, 0.1, v.x) * smoothstep(1.0, 0.9, v.x) / (1.0 + layer * 1.5);
+		float fade = smoothstep(0.0, 0.1, v.x) * (1.0 - smoothstep(0.9, 1.0, v.x)) / (1.0 + layer * 1.5);
 		return make(ribbon(p, next, v.y * (0.04 + level * 0.1)), tone(band), (0.015 + level * 0.5 * beat(0.9 * (1.0 - band))) * bloom() * fade * intensity, v.y);
 	} else if (shape == 1) {
 		float band = c.x;
@@ -209,7 +209,7 @@ Pulse awe_horizon(vec3 v, float id, float count, vec4 c) {
 			return hidden();
 		}
 		float row = id / 20.0;
-		float z = -4.0 - pow(row, 1.5) * 44.0;
+		float z = -4.0 - (row > 0.0001 ? pow(row, 1.5) : 0.0) * 44.0;
 		float x = (v.x - 0.5) * 110.0;
 		float r = length(vec2(x, z + 4.0));
 		float wave = sin(r * 0.35 - travel * 2.5) * exp(-r * 0.03) * (bass * 0.25 + kick() * 0.25);
@@ -362,9 +362,7 @@ Pulse phyllotaxis_bloom(vec3 v, float id, float count, vec4 c) {
 	}
 }
 
-float tide_height(vec2 xz, float band, float side) {
-	vec4 f = band_at(band, 0.0);
-	float level = side_level(f, side);
+float tide_height(vec2 xz, float band, float level) {
 	float r = length(xz - vec2(0.0, -14.0));
 	float ripple = sin(r * 1.1 - beat_age * 9.0) * exp(-abs(r - beat_age * 7.5) * 0.5) * kick() * 0.6;
 	float swell = sin(xz.x * 0.35 + clock * motion * 0.4 + band * 9.0) * (0.06 + breath * 0.12 * (1.0 - arousal));
@@ -374,25 +372,29 @@ float tide_height(vec2 xz, float band, float side) {
 Pulse heartbeat_tide(vec3 v, float id, float count, vec4 c) {
 	if (shape == 0) {
 		float row = id / max(1.0, count - 1.0);
-		float z = -3.0 - pow(row, 1.35) * 40.0;
+		float z = -3.0 - (row > 0.0001 ? pow(row, 1.35) : 0.0) * 40.0;
 		float x = (v.x - 0.5) * (12.0 + row * 70.0);
 		float band = row;
 		float side = clamp(x / (5.0 + row * 30.0), -1.0, 1.0);
-		vec3 p = vec3(x, tide_height(vec2(x, z), band, side), z);
-		vec3 next = vec3(x + 0.05, tide_height(vec2(x + 0.05, z), band, side), z);
 		float level = side_level(band_at(band, 0.0), side);
-		float fade = smoothstep(0.0, 0.1, v.x) * smoothstep(1.0, 0.9, v.x) * (1.0 - row * 0.5);
+		vec3 p = vec3(x, tide_height(vec2(x, z), band, level), z);
+		vec3 next = vec3(x + 0.05, tide_height(vec2(x + 0.05, z), band, level), z);
+		float fade = smoothstep(0.0, 0.1, v.x) * (1.0 - smoothstep(0.9, 1.0, v.x)) * (1.0 - row * 0.5);
 		float crest = smoothstep(FLOOR + 0.1, FLOOR + 0.6, p.y);
 		return make(ribbon(p, next, v.y * (0.02 + row * 0.05)), mix(tone(band), vec3(1.0), crest * 0.3), (0.012 + level * 0.4 * beat(0.8 * (1.0 - band))) * fade * bloom() * intensity, v.y);
 	} else if (shape == 1) {
 		float row = c.y;
-		float z = -3.0 - pow(row, 1.35) * 40.0;
+		float z = -3.0 - (row > 0.0001 ? pow(row, 1.35) : 0.0) * 40.0;
 		float x = (c.z - 0.5) * (12.0 + row * 70.0);
 		float side = clamp(x / (5.0 + row * 30.0), -1.0, 1.0);
 		float band = clamp(row + 0.2, 0.0, 1.0);
 		float level = side_level(band_at(band, 0.0), side);
-		float glint = pow(0.5 + 0.5 * sin(clock * motion * (2.0 + c.w * 4.0) + c.x * 50.0), 8.0);
-		vec3 p = vec3(x, tide_height(vec2(x, z), row, side) + 0.05 + release * c.w * 2.0, z);
+		float row_level = side_level(band_at(row, 0.0), side);
+		float g0 = 0.5 + 0.5 * sin(clock * motion * (2.0 + c.w * 4.0) + c.x * 50.0);
+		float g2 = g0 * g0;
+		float g4 = g2 * g2;
+		float glint = g4 * g4;
+		vec3 p = vec3(x, tide_height(vec2(x, z), row, row_level) + 0.05 + release * c.w * 2.0, z);
 		return make(p + v * (0.025 + row * 0.07), mix(tone(band), vec3(1.0), 0.4), (level * glint * 0.6 + treble * glint * 0.08) * bloom() * intensity, 0.0);
 	} else if (shape == 2) {
 		if (id >= 24.0) {
@@ -458,8 +460,7 @@ Pulse frisson_aurora(vec3 v, float id, float count, vec4 c) {
 	return hidden();
 }
 
-vec3 orb_centre(float band) {
-	vec4 f = band_at(band, 0.0);
+vec3 orb_centre(float band, vec4 f) {
 	float x = f.x * 5.5 + sin(band * 31.0) * 0.35;
 	float y = -1.3 + band * 5.4;
 	float z = -9.0 + cos(band * 23.0) * 0.8;
@@ -475,7 +476,7 @@ Pulse synesthesia(vec3 v, float id, float count, vec4 c) {
 		float band = floor(c.x * 48.0) / 47.0;
 		vec4 f = band_at(band, 0.0);
 		float level = gate(f.y);
-		vec3 centre = orb_centre(band);
+		vec3 centre = orb_centre(band, f);
 		float size = orb_size(band, level) * beat(0.25 * (1.0 - band));
 		vec3 d = sphere_dir(c.z, c.w + spin * 0.01);
 		vec3 p = centre + d * size * (0.85 + 0.15 * sin(clock * motion * 2.0 + c.y * 30.0)) + d * release * 2.0 * c.y;
@@ -486,10 +487,12 @@ Pulse synesthesia(vec3 v, float id, float count, vec4 c) {
 		}
 		float band = id / 47.0;
 		float next_band = (id + 1.0) / 47.0;
-		vec3 a = orb_centre(band);
-		vec3 b = orb_centre(next_band);
-		float la = gate(band_at(band, 0.0).y);
-		float lb = gate(band_at(next_band, 0.0).y);
+		vec4 fa = band_at(band, 0.0);
+		vec4 fb = band_at(next_band, 0.0);
+		vec3 a = orb_centre(band, fa);
+		vec3 b = orb_centre(next_band, fb);
+		float la = gate(fa.y);
+		float lb = gate(fb.y);
 		vec3 bow = vec3(0.0, 0.0, 0.3 * sin(v.x * PI));
 		vec3 p = mix(a, b, v.x) + bow;
 		vec3 n = mix(a, b, v.x + 0.01) + bow;
@@ -499,7 +502,7 @@ Pulse synesthesia(vec3 v, float id, float count, vec4 c) {
 		float band = floor(id / max(1.0, count - 1.0) * 47.0 + 0.5) / 47.0;
 		vec4 f = band_at(band, 0.0);
 		float level = gate(f.y);
-		vec3 centre = orb_centre(band);
+		vec3 centre = orb_centre(band, f);
 		float angle = v.x * TAU;
 		vec3 radial = vec3(cos(angle), sin(angle), 0.0);
 		float radius = orb_size(band, level) * (1.2 + kick() * 0.15);
@@ -509,7 +512,7 @@ Pulse synesthesia(vec3 v, float id, float count, vec4 c) {
 		float band = floor(id / max(1.0, count - 1.0) * 47.0 + 0.5) / 47.0;
 		vec4 f = band_at(band, 0.0);
 		float level = gate(f.y);
-		vec3 centre = orb_centre(band);
+		vec3 centre = orb_centre(band, f);
 		float angle = v.x * TAU;
 		float r = orb_size(band, level) * 1.4;
 		vec3 p = vec3(centre.x + cos(angle) * r, FLOOR, centre.z + sin(angle) * r);
@@ -517,14 +520,12 @@ Pulse synesthesia(vec3 v, float id, float count, vec4 c) {
 	}
 }
 
-vec3 lattice_point(float column, float row, float layer, float columns, float rows) {
-	float band = row / (rows - 1.0);
+vec3 lattice_point(float column, float row, float layer, float columns, float rows, float level) {
 	float side = column / (columns - 1.0) * 2.0 - 1.0;
 	vec3 base = vec3(side * 7.0, -1.2 + row * 0.5, -6.0 - layer * 2.5);
 	float r = length(base.xz - vec2(0.0, -6.0));
 	float wave_age = max(0.0, beat_age - r * 0.03);
 	float bounce = max(exp(-wave_age * 7.0), beat_pulse * exp(-r * 0.08)) * (0.1 + (bar_phase < 0.25 ? 0.2 : 0.0) + bar_pulse * 0.22) * (1.0 + max(release, drop_pulse));
-	float level = side_level(band_at(band, layer * 0.06), side);
 	return vec3(base.x * (1.0 - anticipation() * 0.04), base.y + bounce + level * 0.2, base.z);
 }
 
@@ -540,8 +541,8 @@ Pulse groove_lattice(vec3 v, float id, float count, vec4 c) {
 		float layer = floor(id / (columns * rows));
 		float band = row / (rows - 1.0);
 		float side = column / (columns - 1.0) * 2.0 - 1.0;
-		vec3 p = lattice_point(column, row, layer, columns, rows);
 		float level = side_level(band_at(band, layer * 0.06), side);
+		vec3 p = lattice_point(column, row, layer, columns, rows, level);
 		float r = length(vec2(side * 7.0, layer * 2.5));
 		float bounce = exp(-max(0.0, beat_age - r * 0.03) * 7.0);
 		float phrase = mod(floor(beat_count / 16.0), 4.0) * 0.06;
@@ -554,8 +555,8 @@ Pulse groove_lattice(vec3 v, float id, float count, vec4 c) {
 		float layer = floor(id / rows);
 		float band = row / (rows - 1.0);
 		float column = v.x * (columns - 1.0);
-		vec3 p = lattice_point(column, row, layer, columns, rows);
 		float level = side_level(band_at(band, layer * 0.06), v.x * 2.0 - 1.0);
+		vec3 p = lattice_point(column, row, layer, columns, rows, level);
 		return make(p + vec3(0.0, v.y * (0.01 + level * 0.02), 0.0), tone(band), (0.004 + level * 0.18 * beat(0.6)) * bloom() / (1.0 + layer * 0.4) * intensity, v.y);
 	} else if (shape == 2) {
 		if (id >= 6.0) {

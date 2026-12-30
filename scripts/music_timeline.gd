@@ -46,6 +46,9 @@ var map_confidence := 0.7
 
 func set_map(value: MusicMap) -> void:
 	map = value
+	beat_count = 0
+	beat_age = 4.0
+	section = 0
 	_beats_before = -1
 	_bars_before = -1
 	_drops_before = -1
@@ -55,6 +58,9 @@ func set_map(value: MusicMap) -> void:
 
 
 func reset() -> void:
+	beat_count = 0
+	beat_age = 4.0
+	section = 0
 	beat_pulse = 0.0
 	bar_pulse = 0.0
 	drop_pulse = 0.0
@@ -106,6 +112,8 @@ func update(now: float, delta: float, playing: bool, live: Dictionary) -> void:
 
 func _update_mapped(now: float, delta: float, live: Dictionary) -> void:
 	var jumped := time < 0.0 or absf(now - time) > SEEK_JUMP or now < time
+	if jumped:
+		_last_live_kick_at = -10.0
 	var beats := map.beats_until(now)
 	var bars := map.downbeats.bsearch(now, false)
 	var drops := map.drops.bsearch(now, false)
@@ -132,7 +140,7 @@ func _update_mapped(now: float, delta: float, live: Dictionary) -> void:
 	else:
 		if beats > _beats_before:
 			beat_count += beats - _beats_before
-			var agreed := (now - _last_live_kick_at) <= 0.12
+			var agreed := now >= _last_live_kick_at and (now - _last_live_kick_at) <= 0.12
 			var strength := 1.0 if (agreed or not live_audio) else lerpf(0.35, 0.85, map_confidence)
 			beat_pulse = maxf(beat_pulse, strength)
 			if agreed:

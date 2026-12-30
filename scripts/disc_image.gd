@@ -7,6 +7,7 @@ const MOUNT_TIMEOUT := 30.0
 var task: Node
 var cancelled := false
 var deadline := 0
+var _windows_script_path := ""
 
 
 func inspect(path: String) -> Dictionary:
@@ -31,6 +32,9 @@ func cancel() -> void:
 
 func _exit_tree() -> void:
 	cancel()
+	if not _windows_script_path.is_empty():
+		DirAccess.remove_absolute(_windows_script_path)
+		_windows_script_path = ""
 
 
 static func is_sacd(path: String, token: RefCounted = null) -> bool:
@@ -55,7 +59,7 @@ static func sacd_info(path: String) -> Dictionary:
 
 
 static func sacd_track_uri(iso_path: String, vfs_path: String, title: String) -> String:
-	return "sacd://%s/%s/%s" % [iso_path.to_utf8_buffer().hex_encode(), vfs_path.to_utf8_buffer().hex_encode(), title]
+	return "sacd://%s/%s/%s" % [iso_path.to_utf8_buffer().hex_encode(), vfs_path.to_utf8_buffer().hex_encode(), title.uri_encode()]
 
 
 func mount(path: String) -> Dictionary:
@@ -90,8 +94,11 @@ func _mount_windows(path: String) -> Dictionary:
 		return {"ok": false, "error": "Could not create the ISO mount helper"}
 	script.store_string("$ErrorActionPreference = 'Stop'\n$image = $args[0]\nMount-DiskImage -ImagePath $image | Out-Null\n$volume = Get-DiskImage -ImagePath $image | Get-Volume | Where-Object { $_.DriveLetter } | Select-Object -First 1 -ExpandProperty DriveLetter\nif ($volume) { Write-Output ($volume + ':/') }\n")
 	script.close()
+	_windows_script_path = script_path
 	var result := await _command("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script_path, path])
 	DirAccess.remove_absolute(script_path)
+	if _windows_script_path == script_path:
+		_windows_script_path = ""
 	if not result["ok"]:
 		return _mount_error(result, "Windows could not mount this ISO image")
 	var root := str(result.get("output", "")).strip_edges()
@@ -110,7 +117,7 @@ func _mount_linux(path: String) -> Dictionary:
 	var device := match_result.get_string(1)
 	result = await _command("udisksctl", ["mount", "-b", device])
 	if not result["ok"]:
-		_release_linux(device)
+		_release_linux(device, false)
 		return _mount_error(result, "Could not mount this ISO image")
 	match_result = RegEx.create_from_string(" at (/.+)\\.$").search(str(result.get("output", "")).strip_edges())
 	if match_result == null:
@@ -119,9 +126,13 @@ func _mount_linux(path: String) -> Dictionary:
 	return {"ok": true, "path": match_result.get_string(1)}
 
 
-static func _release_linux(device: String) -> void:
-	var cleanup := BackgroundTask.command("udisksctl", ["unmount", "-b", device], 5.0)
-	await cleanup.completed
+static func _release_linux(device: String, mounted := true) -> void:
+	if mounted:
+		var cleanup := BackgroundTask.command("udisksctl", ["unmount", "-b", device], 5.0)
+		var result: Dictionary = await cleanup.completed
+		if not bool(result.get("ok", false)):
+			push_warning("could not unmount ISO device %s: %s" % [device, str(result.get("error", "")).strip_edges()])
+			return
 	BackgroundTask.command("udisksctl", ["loop-delete", "-b", device], 5.0)
 
 

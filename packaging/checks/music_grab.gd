@@ -62,6 +62,7 @@ func run() -> void:
 		main.camera.basis = Basis.IDENTITY
 		field.place()
 		var before: Basis = main.camera.global_basis.inverse() * field.global_basis
+		view.video_pressed = true
 		view.dragged = true
 		view.press_position = Vector2.ZERO
 		var motion := InputEventMouseMotion.new()

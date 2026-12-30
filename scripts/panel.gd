@@ -36,7 +36,6 @@ var handle_hover := 0
 var handle_active := 0
 
 @onready var quad: MeshInstance3D = $Quad
-@onready var shape: CollisionShape3D = $Area/Shape
 
 
 func _ready() -> void:
@@ -172,7 +171,6 @@ var _glow_synced := false
 func close() -> void:
 	if visible:
 		closing = true
-		peeking = false
 		handle_hover = 0
 		handle_active = 0
 		_apply_handle_visuals()

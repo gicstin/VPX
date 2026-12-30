@@ -31,6 +31,7 @@ var reset_button: Button
 var field: PanelContainer
 var stack: Control
 var _dragging_peek := false
+var _held_button: Button = null
 
 static var peek_count := 0
 
@@ -40,7 +41,14 @@ static func is_peeking() -> bool:
 
 
 func _exit_tree() -> void:
+	_release()
 	_end_peek()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		_release()
+		_end_peek()
 
 
 func _begin_peek() -> void:
@@ -86,7 +94,7 @@ func _build_slider() -> HSlider:
 		if is_equal_approx(snapped, value):
 			return
 		value = snapped
-		value_label.text = ("%." + str(decimals) + "f") % (value * display_scale) + suffix
+		value_label.text = _format_value()
 		value_changed.emit(value)
 		write(value))
 	if setting in SLIDER_SETTINGS:
@@ -146,7 +154,7 @@ func _build() -> void:
 		reset_button.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		reset_button.vertical_icon_alignment = VERTICAL_ALIGNMENT_CENTER
 		reset_button.add_theme_constant_override("h_separation", 0)
-		reset_button.pressed.connect(func() -> void: Settings.reset(PackedStringArray([setting])))
+		reset_button.pressed.connect(_reset_value)
 		add_child(reset_button)
 	_bind_hold(minus_button, -1)
 	_bind_hold(plus_button, 1)
@@ -177,6 +185,7 @@ func _on_profile_changed() -> void:
 func _bind_hold(button: Button, dir: int) -> void:
 	button.button_down.connect(func() -> void:
 		direction = dir
+		_held_button = button
 		hold_time = 0.0
 		repeat_time = 0.0
 		set_process(true)
@@ -187,11 +196,13 @@ func _bind_hold(button: Button, dir: int) -> void:
 
 func _release() -> void:
 	direction = 0
+	_held_button = null
+	set_process(false)
 
 
 func _process(delta: float) -> void:
-	if direction == 0:
-		set_process(false)
+	if direction == 0 or not is_visible_in_tree() or PerfHelpers.viewport_disabled(self) or (_held_button != null and _held_button.disabled):
+		_release()
 		return
 	hold_time += delta
 	if hold_time < REPEAT_DELAY:
@@ -219,9 +230,16 @@ func _reset_value() -> void:
 	Settings.reset(PackedStringArray([setting]))
 
 
+func _format_value() -> String:
+	var shown := value * display_scale
+	if absf(shown) < 0.5 * pow(10.0, -decimals):
+		shown = 0.0
+	return ("%." + str(decimals) + "f") % shown + suffix
+
+
 func show_value(new_value: float) -> void:
 	value = clampf(new_value, min_value, max_value)
-	value_label.text = ("%." + str(decimals) + "f") % (value * display_scale) + suffix
+	value_label.text = _format_value()
 	_sync_slider()
 
 

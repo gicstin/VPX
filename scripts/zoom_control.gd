@@ -27,21 +27,34 @@ func _build_slider() -> HSlider:
 	bar.drag_ended.connect(func(_changed: bool) -> void:
 		dragging = false
 		_commit())
-	bar.focus_exited.connect(_commit)
+	bar.focus_exited.connect(func() -> void:
+		if pending:
+			_commit())
 	return bar
 
 
 func _build() -> void:
 	super._build()
-	Settings.zoom_changed.connect(func(_snap: bool) -> void: _pull())
-	Settings.screen_size_changed.connect(_pull)
+	if setting == &"picture_zoom":
+		Settings.zoom_changed.connect(func(_snap: bool) -> void:
+			if not _on_shown_page():
+				stale = true
+				return
+			_pull())
+	else:
+		Settings.screen_size_changed.connect(func() -> void:
+			if not _on_shown_page():
+				stale = true
+				return
+			_pull())
 	set_process(false)
 
 
 func _bind_hold(button: Button, dir: int) -> void:
 	button.button_down.connect(func() -> void:
 		direction = dir
-		set_process(true))
+		hold_time = 0.0
+		nudge(dir * step))
 	button.button_up.connect(_release)
 	button.mouse_exited.connect(_release)
 
@@ -64,6 +77,9 @@ func _process(delta: float) -> void:
 		else:
 			set_process(false)
 		return
+	hold_time += delta
+	if hold_time < REPEAT_DELAY:
+		return
 	if setting == &"picture_zoom":
 		_preview(Settings.picture_zoom * exp(direction * Settings.ZOOM_RATE * delta))
 	else:
@@ -71,12 +87,17 @@ func _process(delta: float) -> void:
 
 
 func nudge(amount: float) -> void:
+	pending = true
+	settle = 0.0
+	set_process(true)
 	_preview(Settings.picture_zoom * exp(amount) if setting == &"picture_zoom" else Settings.screen_size + amount)
 
 
 func _release() -> void:
+	var active := direction != 0 or pending
 	super._release()
-	_commit()
+	if active:
+		_commit()
 
 
 func _pull() -> void:

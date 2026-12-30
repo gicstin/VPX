@@ -222,6 +222,7 @@ func _populate_list_popup() -> void:
 	if tabs_list == null:
 		return
 	for child in tabs_list.get_children():
+		tabs_list.remove_child(child)
 		child.queue_free()
 	tabs_heading.text = "OPEN TABS (%d)" % views.size()
 	if tabs_filter != null:
@@ -321,6 +322,11 @@ func restore() -> void:
 			for key in ["library_source", "library_view", "library_sort", "library_filter", "library_min_rating"]:
 				var limits := {"library_source": ui.SOURCES.size(), "library_view": Settings.LibraryView.size(), "library_sort": ui.SORTS.size(), "library_filter": ui.FILTERS.size(), "library_min_rating": Library.MAX_RATING + 1}
 				valid = valid and int(state[key]) >= 0 and int(state[key]) < int(limits[key])
+			if valid and state["dlna"] is Array:
+				for item in state["dlna"]:
+					if not item is Dictionary:
+						valid = false
+						break
 			if valid:
 				state["scroll"] = maxi(state["scroll"], 0)
 				restored.append(state)
@@ -476,7 +482,10 @@ func handle_key(event: InputEvent) -> bool:
 		KEY_W:
 			close(active)
 		KEY_TAB:
-			select(posmod(active + (-1 if event.shift_pressed else 1), views.size()))
+			if views.size() > 1:
+				select(posmod(active + (-1 if event.shift_pressed else 1), views.size()))
+			else:
+				return false
 		KEY_A:
 			if event.shift_pressed and views.size() > 1:
 				toggle_list_popup()

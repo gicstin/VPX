@@ -5,8 +5,12 @@ static func available() -> bool:
 	return ClassDB.class_exists(&"VPXMediaTools")
 
 
+static func _has(method: StringName) -> bool:
+	return ClassDB.class_exists(&"VPXMediaTools") and ClassDB.class_has_method(&"VPXMediaTools", method)
+
+
 static func probe(path: String) -> Dictionary:
-	if not available():
+	if not _has(&"probe"):
 		return {}
 	var data: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"probe", path)
 	return data if data is Dictionary else {}
@@ -21,7 +25,11 @@ static func parse_crop(filter: String) -> Rect2i:
 	var parts := body.split(":")
 	if parts.size() < 4:
 		return Rect2i()
-	return Rect2i(parts[2].to_int(), parts[3].to_int(), parts[0].to_int(), parts[1].to_int())
+	var w := parts[0].to_int()
+	var h := parts[1].to_int()
+	if w <= 0 or h <= 0:
+		return Rect2i()
+	return Rect2i(parts[2].to_int(), parts[3].to_int(), w, h)
 
 
 static func parse_scale(filter: String, fallback: Vector2i) -> Vector2i:
@@ -39,7 +47,7 @@ static func parse_scale(filter: String, fallback: Vector2i) -> Vector2i:
 
 
 static func extract_frame(path: String, output: String, seek_sec: float, filter: String, fallback_dst: Vector2i, preserve_aspect: bool, pad_black: bool, audio_cover: bool, exact: bool, quality := 0.85) -> Image:
-	if not available():
+	if not _has(&"extract_frame"):
 		return null
 	var crop := parse_crop(filter)
 	var dst := parse_scale(filter, fallback_dst)
@@ -48,35 +56,35 @@ static func extract_frame(path: String, output: String, seek_sec: float, filter:
 
 
 static func list_keyframes(path: String) -> PackedFloat64Array:
-	if not available():
+	if not _has(&"list_keyframes"):
 		return PackedFloat64Array()
 	var result: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"list_keyframes", path)
 	return result if result is PackedFloat64Array else PackedFloat64Array()
 
 
 static func scan_directory(path: String, recursive: bool, max_folders: int, max_depth: int, extensions: PackedStringArray) -> Dictionary:
-	if not available():
+	if not _has(&"scan_directory"):
 		return {}
 	var result: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"scan_directory", path, recursive, max_folders, max_depth, extensions)
 	return result if result is Dictionary else {}
 
 
 static func list_folder_flat(path: String, extensions: PackedStringArray, image_extensions: PackedStringArray) -> Dictionary:
-	if not available() or not ClassDB.class_has_method(&"VPXMediaTools", &"list_folder_flat"):
+	if not _has(&"list_folder_flat"):
 		return {}
 	var result: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"list_folder_flat", path, extensions, image_extensions)
 	return result if result is Dictionary else {}
 
 
 static func natural_sort(paths: PackedStringArray, keys: PackedFloat64Array, by_key: bool, by_file: bool) -> PackedStringArray:
-	if not available():
+	if not _has(&"natural_sort"):
 		return PackedStringArray()
 	var result: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"natural_sort", paths, keys, by_key, by_file)
 	return result if result is PackedStringArray else PackedStringArray()
 
 
 static func folder_cover_fast(path: String, extensions: PackedStringArray, image_extensions: PackedStringArray) -> Dictionary:
-	if not available():
+	if not _has(&"folder_cover_fast"):
 		return {}
 	var result: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"folder_cover_fast", path, extensions, image_extensions)
 	return result if result is Dictionary else {}

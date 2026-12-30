@@ -22,7 +22,7 @@ static func parse(text: String, position: float, length: float) -> float:
 		seconds = _clock(body)
 	else:
 		seconds = _units(body)
-	if seconds < 0.0:
+	if not is_finite(seconds) or seconds < 0.0:
 		return INVALID
 	if sign != 0.0:
 		seconds = position + sign * seconds

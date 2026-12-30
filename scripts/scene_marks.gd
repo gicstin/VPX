@@ -59,15 +59,20 @@ func prepare(player: VPXPlayer) -> void:
 	path = video_path
 	var cache := _cache_path(video_path)
 	if FileAccess.file_exists(cache):
-		times = _read_cache(FileAccess.get_file_as_string(cache))
-		changed.emit()
-		return
+		var text := FileAccess.get_file_as_string(cache)
+		var parsed: Variant = JSON.parse_string(text)
+		if parsed is Array:
+			times = _times_from_array(parsed)
+			changed.emit()
+			return
+		DirAccess.remove_absolute(cache)
 	log_path = cache + ".log"
 	started = Time.get_ticks_msec()
 	pid = Shell.spawn(SCAN_SCRIPT, [video_path, FILTER, log_path])
 	if pid <= 0:
 		pid = -1
 		path = ""
+		log_path = ""
 		Log.warn("scene scan could not start: %s" % video_path)
 		return
 	Log.info("scene scan started: %s" % video_path.get_file())
@@ -85,12 +90,17 @@ func _process(_delta: float) -> void:
 		return
 	pid = -1
 	var found: Array[float] = []
+	var has_log := false
 	if FileAccess.file_exists(log_path):
-		found = _thin(_parse_log(FileAccess.get_file_as_string(log_path)))
+		var log_text := FileAccess.get_file_as_string(log_path)
+		has_log = not log_text.is_empty()
+		if has_log:
+			found = _thin(_parse_log(log_text))
 		DirAccess.remove_absolute(log_path)
 	log_path = ""
 	times = found
-	_write_cache(_cache_path(path), found)
+	if has_log:
+		_write_cache(_cache_path(path), found)
 	if found.is_empty():
 		Log.info("scene scan found no cuts: %s" % path.get_file())
 	else:
@@ -114,10 +124,14 @@ func _cache_path(video_path: String) -> String:
 
 
 func _read_cache(text: String) -> Array[float]:
-	var result: Array[float] = []
 	var parsed: Variant = JSON.parse_string(text)
 	if not parsed is Array:
-		return result
+		return []
+	return _times_from_array(parsed)
+
+
+func _times_from_array(parsed: Array) -> Array[float]:
+	var result: Array[float] = []
 	for value: Variant in parsed:
 		if value is float or value is int:
 			result.append(float(value))
@@ -125,11 +139,18 @@ func _read_cache(text: String) -> Array[float]:
 
 
 func _write_cache(cache: String, values: Array[float]) -> void:
-	var file := FileAccess.open(cache, FileAccess.WRITE)
+	var tmp := cache + ".tmp"
+	var file := FileAccess.open(tmp, FileAccess.WRITE)
 	if file == null:
 		return
 	file.store_string(JSON.stringify(values))
+	var err := file.get_error()
 	file.close()
+	if err != OK:
+		DirAccess.remove_absolute(tmp)
+		return
+	if DirAccess.rename_absolute(tmp, cache) != OK:
+		DirAccess.remove_absolute(tmp)
 
 
 func _parse_log(text: String) -> Array:
@@ -137,12 +158,19 @@ func _parse_log(text: String) -> Array:
 	var pending := -1.0
 	for line in text.split("\n"):
 		if line.contains("pts_time:"):
-			pending = float(line.substr(line.find("pts_time:") + 9).strip_edges().split(" ")[0])
+			var token := line.substr(line.find("pts_time:") + 9).strip_edges().split(" ")[0]
+			if token.is_valid_float():
+				var val := token.to_float()
+				pending = val if is_finite(val) else -1.0
+			else:
+				pending = -1.0
 		elif line.contains("scene_score="):
 			if pending >= 0.0:
-				var score := float(line.substr(line.find("scene_score=") + 12).strip_edges())
-				if score >= MIN_SCORE:
-					found.append({"time": pending, "score": score})
+				var token := line.substr(line.find("scene_score=") + 12).strip_edges()
+				if token.is_valid_float():
+					var score := token.to_float()
+					if is_finite(score) and score >= MIN_SCORE:
+						found.append({"time": pending, "score": score})
 			pending = -1.0
 	return found
 

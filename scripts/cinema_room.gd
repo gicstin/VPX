@@ -32,6 +32,8 @@ var house_lights := HOUSE_LIGHT_PAUSE
 var _last_glow_serial := -1
 var _last_glow_stereo := -1
 var _last_glow_lod := -1.0
+var _last_glow_mips := false
+var _was_visible := false
 var _last_geom_center := Vector3(INF, INF, INF)
 var _last_geom_right := Vector3.ZERO
 var _last_geom_up := Vector3.ZERO
@@ -106,7 +108,11 @@ func _process(delta: float) -> void:
 	var screen_active: bool = screen != null and (screen.visible or bool(screen.get("hidden_by_layer")))
 	visible = (resonance == null or not resonance.active) and Settings.background == Settings.Background.CINEMA and (Settings.projection == Settings.ProjectionMode.FLAT or not screen_active)
 	if not visible:
+		_was_visible = false
 		return
+	if not _was_visible:
+		_was_visible = true
+		_last_glow_serial = -1
 	if room_material.shader == null:
 		room_material.shader = load("res://shaders/cinema_room.gdshader")
 		glow_material.shader = load("res://shaders/cinema_glow.gdshader")
@@ -174,9 +180,10 @@ func _process(delta: float) -> void:
 			room_material.set_shader_parameter("glow_lod", lod)
 			glow_material.set_shader_parameter("glow_lod", lod)
 			_last_glow_serial = -1
-		if serial != _last_glow_serial:
+		var mips := bool(screen.material.get_shader_parameter("has_mipmaps")) if screen.material != null else false
+		if serial != _last_glow_serial or mips != _last_glow_mips:
 			_last_glow_serial = serial
-			var mips := bool(screen.material.get_shader_parameter("has_mipmaps")) if screen.material != null else false
+			_last_glow_mips = mips
 			glow_material.set_shader_parameter("has_mipmaps", mips)
 			screen.bind_material_now(glow_material)
 			glow_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE

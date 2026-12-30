@@ -48,7 +48,7 @@ void fragment() {
 	vec3 tint = vec3(0.02, 0.18, 0.13);
 	float veil = 0.0;
 	if (projectm_style == 0) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float s0 = 0.5 + 0.5 * sin(az * 9.0 + sin(h * 10.0 + t * 0.459) + sin(h * 14.0 + t * 0.325));
 		float s2 = s0 * s0; float s4 = s2 * s2;
@@ -58,7 +58,7 @@ void fragment() {
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float ah = abs(h);
 		if (ah < 1.5) {
-			float az = atan(d.x, -d.z);
+			float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 			float s = abs(sin(az * 2.0 + v_c0.z + h * 10.0));
 			float s2 = s * s;
 			veil = exp2(-ah * 7.213475) * (0.2 + 0.8 * (s2 * s2 * s2));
@@ -73,18 +73,18 @@ void fragment() {
 	} else if (projectm_style == 3) {
 		float horizon = exp2(-abs(d.y) * 25.96851);
 		if (horizon > 0.0005) {
-			float az = atan(d.x, -d.z);
+			float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 			float swell = 0.5 + 0.5 * sin(az * 3.0 + v_c0.w + sin(az * 6.0 + t * 0.376));
 			veil = horizon * (0.3 + swell * 0.7);
 		}
 		tint = vec3(0.005, 0.2, 0.24);
 	} else if (projectm_style == 4) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float seed = 0.5 + 0.5 * sin(dot(d, vec3(11.0, 9.0, 7.0)));
 		veil = stars(d) * 8.0 + exp2(-abs(d.y + sin(az) * 0.2) * 21.640425) * 0.04;
 		tint = mix(vec3(0.1, 0.16, 0.3), vec3(0.4, 0.18, 0.015), seed);
 	} else {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float shear = asin(clamp(d.x * max(0.0, abs(d.y) - 0.2), -0.9, 0.9)) * sign(d.y);
 		float storm = sin(az * 7.0 + shear * 8.0 + t * 0.12) * sin(h * 10.0 - t * 0.2);

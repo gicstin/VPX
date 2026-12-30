@@ -58,6 +58,12 @@ static func index_of(code: String) -> int:
 		var entry: Array = LIST[i]
 		if lower == entry[0].to_lower() or entry.slice(1).has(lower):
 			return i
+	var primary := lower.get_slice("-", 0).get_slice("_", 0)
+	if primary != lower and not primary.is_empty():
+		for i in LIST.size():
+			var entry: Array = LIST[i]
+			if primary == entry[0].to_lower() or entry.slice(1).has(primary):
+				return i
 	return -1
 
 
@@ -66,10 +72,11 @@ static func matches(code: String, language: int) -> bool:
 
 
 static func display_name(code: String) -> String:
-	var index := index_of(code)
+	var lower := code.strip_edges().to_lower()
+	var index := index_of(lower)
 	if index >= 0:
 		return LIST[index][0]
-	return "" if code in ["", "und"] else code.capitalize()
+	return "" if lower in ["", "und"] else lower.capitalize()
 
 
 static func system_language() -> int:

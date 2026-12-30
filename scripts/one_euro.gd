@@ -21,6 +21,8 @@ func reset(start := 0.0) -> void:
 
 
 func filter(sample: float, delta: float) -> float:
+	if not is_finite(sample) or not is_finite(delta):
+		return value
 	if not primed or delta <= 0.0:
 		reset(sample)
 		return value
@@ -32,5 +34,7 @@ func filter(sample: float, delta: float) -> float:
 
 
 static func _alpha(cutoff: float, delta: float) -> float:
+	if cutoff <= 0.0 or delta <= 0.0:
+		return 0.0
 	var tau := 1.0 / (TAU * cutoff)
 	return 1.0 / (1.0 + tau / delta)

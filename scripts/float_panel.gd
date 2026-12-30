@@ -57,7 +57,16 @@ func _ready() -> void:
 	add_child(quad)
 	visible = false
 	scale = Vector3.ONE * Settings.ui_size
-	Settings.changed.connect(func() -> void: scale = Vector3.ONE * Settings.ui_size)
+	Settings.changed.connect(_sync_panel_scale)
+
+
+func _sync_panel_scale() -> void:
+	scale = Vector3.ONE * Settings.ui_size
+
+
+func _exit_tree() -> void:
+	if Settings.changed.is_connected(_sync_panel_scale):
+		Settings.changed.disconnect(_sync_panel_scale)
 
 
 func resize(size: Vector2) -> void:
@@ -67,8 +76,10 @@ func resize(size: Vector2) -> void:
 
 
 func _size_viewport() -> void:
-	viewport.size_2d_override = Vector2i((panel_size * texture_density).round())
-	viewport.size = Vector2i((panel_size * texture_density * SUPERSAMPLE).round())
+	var override_size := (panel_size * texture_density).round()
+	var target_size := (panel_size * texture_density * SUPERSAMPLE).round()
+	viewport.size_2d_override = Vector2i(maxi(1, int(override_size.x)), maxi(1, int(override_size.y)))
+	viewport.size = Vector2i(maxi(1, int(target_size.x)), maxi(1, int(target_size.y)))
 
 
 func _build() -> Control:

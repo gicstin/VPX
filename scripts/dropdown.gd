@@ -25,7 +25,12 @@ func _build() -> void:
 	button.fit_to_longest_item = false
 	button.clip_text = true
 	button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	button.item_selected.connect(func(index: int) -> void: write(values[index] if not values.is_empty() else index))
+	button.item_selected.connect(func(index: int) -> void:
+		if not values.is_empty():
+			if index >= 0 and index < values.size():
+				write(values[index])
+		else:
+			write(index))
 	add_child(button)
 
 
@@ -35,5 +40,8 @@ func _on_profile_changed() -> void:
 
 
 func _pull() -> void:
+	if button.item_count == 0:
+		button.select(-1)
+		return
 	var index := values.find(int(read())) if not values.is_empty() else int(read())
 	button.select(clampi(index, 0, button.item_count - 1))

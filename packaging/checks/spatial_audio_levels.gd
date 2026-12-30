@@ -20,7 +20,7 @@ func check(ok: bool, label: String) -> void:
 
 func _measure(capture: AudioEffectCapture, seconds: float) -> float:
 	capture.clear_buffer()
-	OS.delay_msec(int(seconds * 1000.0))
+	await create_timer(seconds).timeout
 	var frames := capture.get_buffer(capture.get_frames_available())
 	var sum := 0.0
 	for frame in frames:
@@ -38,7 +38,7 @@ func _run() -> void:
 	settings.hide_menu_on_play = false
 	settings.volume = 100
 	settings.muted = false
-	settings.spatial_audio = true
+	settings.apply("spatial_audio", true)
 	settings.audio_filter = 0
 	var directory := ProjectSettings.globalize_path("user://spatial_levels_%d" % Time.get_ticks_usec())
 	DirAccess.make_dir_recursive_absolute(directory)
@@ -64,17 +64,17 @@ func _run() -> void:
 		for preset in ["Current", "Classic", "Bass boost", "Heavy bass"]:
 			settings.select_spatial_preset(preset)
 			await create_timer(1.6).timeout
-			levels["%s/%s" % [name, preset]] = _measure(capture, 0.6)
+			levels["%s/%s" % [name, preset]] = await _measure(capture, 0.6)
 		for preset in ["Current", "Classic"]:
 			settings.select_spatial_preset(preset)
 			settings.apply("spatial_audio", false)
 			await create_timer(1.6).timeout
-			levels["%s/%s/stereo" % [name, preset]] = _measure(capture, 0.6)
+			levels["%s/%s/stereo" % [name, preset]] = await _measure(capture, 0.6)
 			settings.apply("spatial_audio", true)
 		settings.select_spatial_preset("Current")
 		settings.set_spatial_value("lfe_gain", 0.0)
 		await create_timer(1.6).timeout
-		levels[name + "/no-lfe"] = _measure(capture, 0.6)
+		levels[name + "/no-lfe"] = await _measure(capture, 0.6)
 		settings.select_spatial_preset("Current")
 		main.player.stop()
 	for key in levels:

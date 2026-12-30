@@ -83,7 +83,7 @@ func _run() -> void:
 	if not is_instance_valid(self) or not is_instance_valid(viewport):
 		busy = false
 		return
-	AlphaProbe.read_pixels(viewport, func(bytes: PackedByteArray, swapped: bool) -> void: _on_bytes(bytes, swapped, gen))
+	AlphaProbe.read_pixels(viewport, func(bytes: PackedByteArray, swapped: bool) -> void: if is_instance_valid(self): _on_bytes(bytes, swapped, gen))
 
 
 func _on_bytes(bytes: PackedByteArray, swapped: bool, gen := -1) -> void:

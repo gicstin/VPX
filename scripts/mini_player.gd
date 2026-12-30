@@ -4,6 +4,7 @@ const MusicVisualizer := preload("res://scripts/music_visualizer.gd")
 const MediaCard := preload("res://scripts/media_card.gd")
 const SubtitleView := preload("res://scripts/subtitle_view.gd")
 const MiniStyle := preload("res://scripts/mini_player_style.gd")
+const MiniUI := preload("res://scripts/mini_player_ui.gd")
 const FOOTER := 158.0
 const UI_SCALE := 1.0
 const IDLE_OPACITY := 0.4
@@ -112,6 +113,14 @@ var fitted_size := Vector2.ZERO
 
 var _ui_built := false
 var _styled_accent := Color(0, 0, 0, 0)
+var _seek_canceled := false
+var _subtitle_track_sig: Array = []
+var _subtitle_choice_sig := -1
+var _appearance_cache: Array = []
+var _window: Window
+var _on_window_focus_exited := Callable()
+var _on_window_mouse_entered := Callable()
+var _on_window_mouse_exited := Callable()
 
 
 func _ready() -> void:
@@ -120,11 +129,15 @@ func _ready() -> void:
 	set_process(false)
 
 
+func _exit_tree() -> void:
+	MiniUI.disconnect_window(self)
+
+
 func _ensure_ui() -> void:
 	if _ui_built:
 		return
 	_ui_built = true
-	load("res://scripts/mini_player_ui.gd").build(self)
+	MiniUI.build(self)
 
 
 func _label(font_size: int, color: Color) -> Label:
@@ -311,12 +324,29 @@ func _apply_scale(screen := -1, force := false) -> bool:
 func enter() -> void:
 	if busy or active or not desktop.main.desktop_mode or not desktop.main.window_session.active:
 		return
+	if DisplayServer.get_screen_count() <= 0 or desktop.main.window_session.mini_transition:
+		return
 	_ensure_ui()
 	busy = true
+	var next_picture := _has_picture()
+	var next_cover := bool(desktop.main.window_session.state.get("mini_cover", false))
+	var fallback_vis := 2 if Settings.music_visualizer_mode == 2 else 1
+	var raw_vis: Variant = desktop.main.window_session.state.get("mini_visualizer", fallback_vis)
+	var next_visualizer := clampi(int(raw_vis) if raw_vis is int or raw_vis is float else fallback_vis, 0, 2)
+	var next_idle_fade := bool(desktop.main.window_session.state.get("mini_idle_fade", false))
+	var target_screen: int = desktop.main.window_session.mini_target_screen()
+	var target_factor := _compute_ui_factor(target_screen)
+	if not await desktop.main.window_session.enter_mini(target_factor, MiniUI.desired_size(self, next_picture, next_cover)):
+		busy = false
+		return
+	if not is_inside_tree():
+		busy = false
+		return
 	menu_was_open = desktop.panel.is_open()
 	desktop.panel.close()
-	if desktop.main.radial_menu != null and desktop.main.radial_menu.active:
-		desktop.main.radial_menu.cancel_wheel()
+	var rm: Node3D = desktop.main.get("_radial_menu")
+	if rm != null and rm.active:
+		rm.cancel_wheel()
 	desktop.osd.dismiss()
 	desktop._hide_seek_preview()
 	desktop.menu_pressed = false
@@ -325,27 +355,22 @@ func enter() -> void:
 	desktop.main.held_step_key = KEY_NONE
 	seeking = false
 	adjusting_volume = false
-	picture = _has_picture()
-	cover_mode = bool(desktop.main.window_session.state.get("mini_cover", false))
+	_seek_canceled = false
+	picture = next_picture
+	cover_mode = next_cover
 	toolbar_idle = 0.0
 	toolbar_alpha = 1.0
 	content_expansion = 0.0
-	visualizer_mode = clampi(int(desktop.main.window_session.state.get("mini_visualizer", 2 if Settings.music_visualizer_mode == 2 else 1)), 0, 2)
-	if visualizer_mode != 0:
-		Settings.apply("music_visualizer_mode", 2 if visualizer_mode == 2 else 0)
-	idle_fade = bool(desktop.main.window_session.state.get("mini_idle_fade", false))
+	visualizer_mode = next_visualizer
+	idle_fade = next_idle_fade
 	current_opacity = 1.0
+	_appearance_cache.clear()
 	title_scroll_time = 0.0
 	quality_timer = 0.0
 	pointer_inside = false
 	keyboard_mode = false
 	_close_menus()
 	_begin_hint()
-	var target_screen: int = desktop.main.window_session.mini_target_screen()
-	_apply_scale(target_screen, true)
-	if not await desktop.main.window_session.enter_mini(ui_factor, _desired_size()):
-		busy = false
-		return
 	active = true
 	visible = true
 	set_process(true)
@@ -353,7 +378,7 @@ func enter() -> void:
 	get_window().transparent = true
 	get_window().transparent_bg = true
 	saved_disable_3d = get_viewport().disable_3d
-	_apply_scale()
+	_apply_scale(-1, true)
 	_fit_window()
 	size = get_viewport().get_visible_rect().size / ui_factor
 	_refresh_sig.clear()
@@ -369,12 +394,14 @@ func leave() -> void:
 	_release_focus()
 	keyboard_mode = false
 	appearance_layer.visible = false
-	seeking = false
-	adjusting_volume = false
+	MiniUI.cancel_drag(self)
 	_suspend_visuals(false)
 	_clear_captions()
 	get_viewport().disable_3d = saved_disable_3d
 	await desktop.main.window_session.leave_mini()
+	if not is_inside_tree():
+		busy = false
+		return
 	active = false
 	visible = false
 	set_process(false)
@@ -404,6 +431,8 @@ func _picture_aspect() -> float:
 
 func _fit_window(centered := false) -> void:
 	var usable := _usable_rect()
+	if usable.size.x <= 0 or usable.size.y <= 0:
+		return
 	var target := Vector2i((_desired_size() * ui_factor).round()).min(usable.size)
 	fitted_size = _desired_size()
 	var position := get_window().position
@@ -421,6 +450,7 @@ func _fit_window(centered := false) -> void:
 func _process(delta: float) -> void:
 	if not active or busy:
 		return
+	MiniUI.clear_stuck_drag(self)
 	var scale_changed := _apply_scale()
 	var wanted := _has_picture()
 	if scale_changed or wanted != picture or _desired_size() != fitted_size:
@@ -442,28 +472,7 @@ func _process(delta: float) -> void:
 
 
 func _suspend_visuals(value: bool) -> void:
-	if suspended == value:
-		return
-	suspended = value
-	var field: Node = desktop.main.resonance_field
-	var visualizer: Node = desktop.main.music_visualizer
-	if value:
-		field_was_active = field.active
-		field_transform = field.transform
-		field.set_active(false)
-		field_processing = field.is_processing()
-		visualizer_processing = visualizer.is_processing()
-		field.set_process(false)
-		visualizer.mini_active = true
-		visualizer.mini_enabled = visualizer_mode != 0 and not cover_mode
-		visualizer.set_process(true)
-	else:
-		field.set_active(desktop.player.is_immersive_visualizer_active())
-		if field_was_active and field.active:
-			field.transform = field_transform
-		field.set_process(field_processing)
-		visualizer.set_process(visualizer_processing)
-		visualizer.mini_active = false
+	MiniUI.suspend_visuals(self, value)
 
 
 var _refresh_sig: Array = []
@@ -477,6 +486,13 @@ func _refresh() -> void:
 	var radio_active: bool = r != null and not path.is_empty() and r.path == path
 	if path != next_path:
 		path = next_path
+		if seeking:
+			_seek_canceled = true
+		seeking = false
+		adjusting_volume = false
+		caption_textures.clear()
+		caption_key = ""
+		MiniUI.close_menus_releasing_focus(self)
 		radio_active = r != null and not path.is_empty() and r.path == path
 		if not path.is_empty() and not radio_active and not player.is_live() and not (VPXPlayer._network_path(path) and player._audio_only_playing()):
 			MediaInfo.request(path)
@@ -538,13 +554,10 @@ func _refresh() -> void:
 	next_button.disabled = path.is_empty()
 	_refresh_favorite()
 	_suspend_visuals(true)
-	var visualizer: Node = desktop.main.music_visualizer
-	visualizer.mini_enabled = visualizer_mode != 0 and not cover_mode
+	MiniUI.sync_visualizer(self)
 	spectrum.visible = not picture and not cover_mode and visualizer_mode != 0
 	spectrum_button.visible = not picture
-	spectrum.oscilloscope = Settings.music_visualizer_mode == 2
-	spectrum.levels = visualizer.spectrum.levels
-	spectrum.wave = visualizer.spectrum.wave
+	spectrum.oscilloscope = visualizer_mode == 2
 	spectrum_button.icon = VpxTheme.icon("audio_off" if visualizer_mode == 0 else "audio", ceili(18 * ui_factor))
 	_set_button_icon_tint(spectrum_button, visualizer_mode != 0, VpxTheme.MUTED)
 	Tooltips.set_text(spectrum_button, "Visualizer: %s · choose mode" % VISUALIZER_NAMES[visualizer_mode])
@@ -558,6 +571,7 @@ func _refresh() -> void:
 	subtitle_button.disabled = tracks.subtitle_tracks.is_empty()
 	_set_button_icon_tint(subtitle_button, tracks.subtitle_choice >= 0, VpxTheme.MUTED)
 	Tooltips.set_text(subtitle_button, "Subtitles: %s · V" % tracks.subtitle_label(tracks.subtitle_choice) if not tracks.subtitle_tracks.is_empty() else "No subtitles")
+	MiniUI.sync_subtitle_menu(self, tracks)
 	get_window().transparent_bg = true
 	_layout()
 	_update_captions()
@@ -769,7 +783,7 @@ func _select_visualizer(mode: int) -> void:
 	_close_menus(spectrum_button)
 	if visualizer_mode != 0:
 		Settings.apply("music_visualizer_mode", 2 if visualizer_mode == 2 else 0)
-	desktop.main.music_visualizer.mini_enabled = visualizer_mode != 0 and not cover_mode
+	MiniUI.sync_visualizer(self)
 	desktop.main.window_session.state["mini_visualizer"] = visualizer_mode
 	desktop.main.window_session._save_state()
 
@@ -864,6 +878,8 @@ func _update_toolbar(delta: float) -> void:
 		toolbar_idle += delta
 		if toolbar_idle >= TOOLBAR_DELAY:
 			toolbar_alpha = lerpf(toolbar_alpha, 0.0, 1.0 - exp(-delta * 14.0))
+			if toolbar_alpha < 0.001:
+				toolbar_alpha = 0.0
 	var show := toolbar_alpha > 0.01
 	var target_expansion := 0.0 if show or cover_mode or picture else 1.0
 	var expansion_before := content_expansion
@@ -902,9 +918,15 @@ func _update_appearance(delta: float) -> void:
 	current_opacity = lerpf(current_opacity, target, 1.0 - exp(-delta * (16.0 if target == 1.0 else 8.0)))
 	if absf(current_opacity - target) < 0.001:
 		current_opacity = target
-	appearance_rect.size = get_viewport().get_visible_rect().size
-	appearance_material.set_shader_parameter("bounds", appearance_rect.size)
-	appearance_material.set_shader_parameter("corner_radius", WINDOW_RADIUS * ui_factor)
+	var bounds := get_viewport().get_visible_rect().size
+	var corner_radius := WINDOW_RADIUS * ui_factor
+	var next_cache := [bounds, corner_radius, current_opacity, idle_fade]
+	if next_cache == _appearance_cache:
+		return
+	_appearance_cache = next_cache
+	appearance_rect.size = bounds
+	appearance_material.set_shader_parameter("bounds", bounds)
+	appearance_material.set_shader_parameter("corner_radius", corner_radius)
 	appearance_material.set_shader_parameter("opacity", current_opacity)
 	fade_button.set_pressed_no_signal(idle_fade)
 	Tooltips.set_text(fade_button, "Idle fade on · 40% opacity away, full opacity on hover" if idle_fade else "Enable 40% idle opacity")
@@ -1067,10 +1089,14 @@ func _input(event: InputEvent) -> void:
 			_track(-1)
 		KEY_F11:
 			await leave()
+			if not is_inside_tree():
+				return
 			desktop.toggle_fullscreen()
 		KEY_ENTER:
 			if event.alt_pressed:
 				await leave()
+				if not is_inside_tree():
+					return
 				desktop.toggle_fullscreen()
 
 
@@ -1101,30 +1127,10 @@ func _toggle_subtitle_menu() -> void:
 	_close_menus()
 	if not opening:
 		return
-	for option in subtitle_options:
-		if option.get_parent() != null:
-			option.get_parent().remove_child(option)
-		option.queue_free()
-	subtitle_options.clear()
-	var tracks: Node = desktop.player.tracks
-	var labels := PackedStringArray()
-	for choice in range(-1, tracks.subtitle_tracks.size()):
-		labels.append(tracks.subtitle_label(choice))
-	for choice in range(-1, tracks.subtitle_tracks.size()):
-		var label := labels[choice + 1]
-		if choice >= 0 and labels.count(label) > 1:
-			var track: Dictionary = tracks.subtitle_tracks[choice]
-			label += " · " + (str(track["path"]).get_file() if track["kind"] == "external" else "Stream %d" % track["index"])
-		var option := _button("check" if choice == tracks.subtitle_choice else "radio_unchecked", label, _select_subtitle.bind(choice))
-		option.icon = VpxTheme.icon(str(option.get_meta("mini_icon")), ceili(16 * ui_factor))
-		_style_menu_button(option, label, minf(size.x - 72, 280))
-		_set_menu_option_selected(option, choice == tracks.subtitle_choice)
-		option.reparent(subtitle_choices)
-		subtitle_options.append(option)
+	MiniUI.rebuild_subtitle_menu(self)
 	subtitle_menu.visible = true
 	_layout()
-	subtitle_reveal = subtitle_options[tracks.subtitle_choice + 1]
-	if keyboard_mode:
+	if keyboard_mode and subtitle_reveal != null:
 		subtitle_reveal.grab_focus()
 
 
@@ -1210,7 +1216,7 @@ func _keyboard_input(event: InputEventKey) -> bool:
 		if not choices.is_empty():
 			choices[posmod(choices.find(focused) + (-1 if event.keycode == KEY_UP else 1), choices.size())].grab_focus()
 		return true
-	if event.keycode in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE] and focused is Button:
+	if event.keycode in [KEY_ENTER, KEY_KP_ENTER, KEY_SPACE] and focused is Button and not focused.disabled:
 		if focused.toggle_mode:
 			focused.button_pressed = not focused.button_pressed
 		focused.pressed.emit()

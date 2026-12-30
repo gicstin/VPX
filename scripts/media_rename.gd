@@ -29,7 +29,7 @@ func _ready() -> void:
 static func suggested_name(path: String) -> String:
 	var base := path.get_file().get_basename()
 	if _suffix_regex == null:
-		_suffix_regex = RegEx.create_from_string("(?i)(?:[_ .-](?:FLAT|180|360|EAC|CUBEMAP|FISHEYE[0-9]{0,3}))?[_ .-](?:MONO|2D|SBS|LR|RL|OU|TB|BT)(?:[_ .-]ALPHA)?$")
+		_suffix_regex = RegEx.create_from_string("(?i)(?:[_ .-](?:FLAT|180|360|EAC|CUBEMAP|FISHEYE[0-9]{0,3}))?[_ .-](?:MONO|2D|HSBS|FSBS|SBS|LR|RL|HOU|FOU|OU|HTB|FTB|TB|BT|3DH|3DV)(?:[_ .-]ALPHA)?$")
 	base = _suffix_regex.sub(base, "").trim_suffix("_").strip_edges()
 	var projection: String = ["FLAT", "360", "180", "FISHEYE%d" % int(round(Settings.fisheye_fov)), "EAC", "CUBEMAP"][Settings.projection]
 	var stereo := "MONO"
@@ -149,12 +149,18 @@ func rename_current(name: String) -> Dictionary:
 func undo() -> Dictionary:
 	if busy:
 		return {"ok": false, "error": "A rename is already running"}
+	if not recovery_error.is_empty():
+		return {"ok": false, "error": recovery_error}
+	if not ClassDB.class_exists("VPXFileOps"):
+		return {"ok": false, "error": "Update the VPX native extension to enable safe renaming"}
+	if player.is_loading():
+		return {"ok": false, "error": "Wait for this file to finish loading"}
 	var data := _read(UNDO)
 	if not _valid_journal(data):
 		return {"ok": false, "error": "No valid rename to undo"}
 	var moves: Array = []
 	for move: Dictionary in data.get("moves", []):
-		if not FileAccess.file_exists(move["to"]) or FileAccess.get_size(move["to"]) != move["size"] or FileAccess.get_modified_time(move["to"]) != move["mtime"]:
+		if not _exists_exact(move["to"]) or FileAccess.get_size(move["to"]) != move["size"] or FileAccess.get_modified_time(move["to"]) != move["mtime"]:
 			return {"ok": false, "error": "Renamed file changed or disappeared; undo stopped"}
 		moves.append({"from": move["to"], "to": move["from"], "size": move["size"], "mtime": move["mtime"]})
 	var result := await _execute(moves, false)
@@ -254,8 +260,9 @@ func _execute(moves: Array, save_undo := true, subtitles := PackedStringArray())
 		Settings.format_path = target
 		if not was_image:
 			await player.open(target, {"paused": was_paused})
-			player.seek_to(position)
-			player.paused = was_paused
+			if player.current_path == target:
+				player.seek_to(position)
+				player.paused = was_paused
 		else:
 			player.opened.emit(target)
 	journal["phase"] = "committed"
@@ -397,6 +404,8 @@ func _restore_before(data: Dictionary) -> bool:
 				Library.entries[move["from"]] = entry.duplicate(true)
 		Library.favorites.clear()
 		Library._index_favorites()
+		Library.ratings.clear()
+		Library._index_ratings()
 		Library._mark_dirty()
 		Settings.last_file = data["before"]["last"]
 		Settings.format_path = data["before"]["format_path"]

@@ -52,7 +52,7 @@ Part motes(float id, vec2 uv, mat3 view_to_model) {
 	float h2 = hash(id + 2.0);
 	float h3 = hash(id + 3.0);
 	float h4 = hash(id + 4.0);
-	float radius = mix(2.2, 34.0, pow(h1, 1.4));
+	float radius = mix(2.2, 34.0, h1 > 0.0001 ? pow(h1, 1.4) : 0.0);
 	float a = h2 * TAU;
 	float y;
 	if (world_style == 1) {
@@ -61,7 +61,7 @@ Part motes(float id, vec2 uv, mat3 view_to_model) {
 	} else if (world_style == 2) {
 		y = mix(ground_level + 0.5, 9.0, h3);
 	} else {
-		y = mix(ground_level + 0.15, 12.0, pow(h3, 1.6));
+		y = mix(ground_level + 0.15, 12.0, h3 > 0.0001 ? pow(h3, 1.6) : 0.0);
 	}
 	vec3 home = vec3(sin(a) * radius, y, -cos(a) * radius);
 	vec3 drift = vec3(sin(t * 0.13 + h4 * TAU), sin(t * 0.11 + h1 * TAU) * 0.6, cos(t * 0.17 + h3 * TAU)) * (0.25 + radius * 0.025);

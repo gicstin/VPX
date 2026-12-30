@@ -67,11 +67,13 @@ vec2 measurement_at(float band, float delay, float channel, float valid_sec) {
 	float value = sample_history_row(x, base_y, row, f) * valid;
 	if (spectrogram_style == 3) {
 		float d_prev = delay + (3.0 / 45.0);
+		if (d_prev > valid_sec) {
+			return vec2(0.0);
+		}
 		float valid_prev = 1.0 - smoothstep(valid_sec, valid_sec + 0.025, d_prev);
 		float idx_prev = float(spectral_history_head) + min(0.0, spectral_history_fraction - d_prev * 45.0);
 		float before = sample_history_row(x, base_y, mod(floor(idx_prev), 192.0), fract(idx_prev)) * valid_prev;
-		float valid_s = step(d_prev, valid_sec);
-		value = clamp((value - before) * (60.0 / 18.0), 0.0, 1.0) * valid_s;
+		value = clamp((value - before) * (60.0 / 18.0), 0.0, 1.0);
 		return vec2(value);
 	}
 	if (spectrogram_style == 5) {

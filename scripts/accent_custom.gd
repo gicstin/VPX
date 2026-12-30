@@ -14,6 +14,23 @@ func _build() -> void:
 	hue_slider = _slider("Hue", 0.0, 1.0, _hue_track())
 	saturation_slider = _slider("Saturation", 0.0, 1.0)
 	brightness_slider = _slider("Brightness", MIN_BRIGHTNESS, 1.0)
+	visibility_changed.connect(func() -> void:
+		if not is_visible_in_tree() and dragging:
+			dragging = false
+			shown = Color(0, 0, 0, 0)
+			_pull()
+			_restore_active_accent())
+
+
+func _exit_tree() -> void:
+	if dragging:
+		dragging = false
+		_restore_active_accent()
+
+
+func _restore_active_accent() -> void:
+	var active: Color = Settings.media_accent_color if Settings.dynamic_accent and Settings.media_accent_color.a > 0.5 else read()
+	VpxTheme.set_accent(active)
 
 
 func _slider(tip: String, min_value: float, max_value: float, track: StyleBox = null) -> HSlider:
@@ -36,6 +53,8 @@ func _slider(tip: String, min_value: float, max_value: float, track: StyleBox = 
 			_commit())
 	slider.drag_started.connect(func() -> void: dragging = true)
 	slider.drag_ended.connect(func(_changed: bool) -> void:
+		if not dragging:
+			return
 		dragging = false
 		_commit())
 	add_child(slider)
@@ -68,6 +87,8 @@ func _picked() -> Color:
 func _commit() -> void:
 	shown = _picked()
 	write(shown)
+	if Settings.dynamic_accent:
+		Settings.apply("dynamic_accent", false)
 
 
 func _label_expands() -> bool:

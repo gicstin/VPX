@@ -12,7 +12,7 @@ func begin(next_path: String) -> void:
 
 
 func sample(position: float, length: float, active: bool, audio := false) -> void:
-	if counted or path.is_empty() or not active or length <= 0.0 or position < length * COMPLETION:
+	if counted or path.is_empty() or not active or not is_finite(position) or not is_finite(length) or length <= 0.0 or position < length * COMPLETION:
 		return
 	counted = true
 	var key := "listen_count" if audio else "view_count"

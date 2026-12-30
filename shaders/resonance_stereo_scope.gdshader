@@ -123,7 +123,10 @@ Pulse scope_halo(vec3 v, float id, float count, vec4 c) {
 		}
 		float frame = floor(id / 256.0);
 		vec3 point = halo_point(frame, mod(id, 256.0) / 255.0);
-		float twinkle = pow(max(0.0, sin(id * 1.7 + mt * 6.0)), 8.0);
+		float tw0 = max(0.0, sin(id * 1.7 + mt * 6.0));
+		float tw2 = tw0 * tw0;
+		float tw4 = tw2 * tw2;
+		float twinkle = tw4 * tw4;
 		return make(point + v * 0.03, vec3(1.0), (0.05 + twinkle * (0.2 + treble)) / (1.0 + frame) * intensity, 0.0);
 	} else if (shape == 2) {
 		if (id > 1.5) {
@@ -215,7 +218,8 @@ vec3 canyon_point(float x01, float delay, float h) {
 	float x = (x01 * 2.0 - 1.0) * 11.0;
 	float slope = 12.0 * x / 121.0;
 	vec3 normal = normalize(vec3(-slope, 1.0, 0.0));
-	vec3 base = vec3(x, FLOOR + pow(abs(x) / 11.0, 2.0) * 6.0, -2.5 - delay * 9.0);
+	float xn = abs(x) / 11.0;
+	vec3 base = vec3(x, FLOOR + (xn * xn) * 6.0, -2.5 - delay * 9.0);
 	return base + normal * h * 2.4 * intensity;
 }
 

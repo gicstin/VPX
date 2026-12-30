@@ -106,11 +106,14 @@ const SHAPES := {
 	"fmt_fisheye_sbs": "<circle cx=\"7.5\" cy=\"12\" r=\"4.5\"/><circle cx=\"16.5\" cy=\"12\" r=\"4.5\"/>",
 	"sparkle": "<path d=\"M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z\"/>",
 	"wheel": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 3.5V9M12 15v5.5M3.5 12H9M15 12h5.5\"/>",
+	"copy": "<rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>",
 }
 
 const COLORED := {
 	"switch_on": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"44\" height=\"24\" viewBox=\"0 0 44 24\"><rect x=\"1\" y=\"1\" width=\"42\" height=\"22\" rx=\"11\" fill=\"#{track}\" stroke=\"#{border}\"/><circle cx=\"31\" cy=\"12\" r=\"8.2\" fill=\"#{thumb}\"/></svg>",
 	"switch_off": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"44\" height=\"24\" viewBox=\"0 0 44 24\"><rect x=\"1.5\" y=\"1.5\" width=\"41\" height=\"21\" rx=\"10.5\" fill=\"#{track}\" stroke=\"#{border}\" stroke-width=\"1.5\"/><circle cx=\"13\" cy=\"12\" r=\"8.2\" fill=\"#{thumb}\"/></svg>",
+	"checkbox_on": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><rect x=\"2.5\" y=\"2.5\" width=\"19\" height=\"19\" rx=\"5\" fill=\"#{box}\" stroke=\"#{border}\" stroke-width=\"1.6\"/><path d=\"M7 12.4l3.3 3.3L17 8.8\" fill=\"none\" stroke=\"#{check}\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+	"checkbox_off": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><rect x=\"2.5\" y=\"2.5\" width=\"19\" height=\"19\" rx=\"5\" fill=\"#{box}\" stroke=\"#{border}\" stroke-width=\"1.8\"/></svg>",
 }
 
 static var cache := {}

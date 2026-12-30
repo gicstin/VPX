@@ -5,6 +5,7 @@ const MusicWaveform := preload("res://scripts/music_waveform.gd")
 const BANDS := 48
 const ANALYSIS_INTERVAL := 1.0 / 90.0
 const NATIVE_GAP_TIMEOUT := 0.05
+const NATIVE_RECOVERY_HOLD := 0.25
 const SPATIAL_STALE_TIMEOUT := 0.5
 const WAVE_SAMPLES := 256
 const WAVE_RATE := 4000.0
@@ -29,6 +30,7 @@ var elapsed := 0.0
 var enabled := false
 var mini_active := false
 var mini_enabled := true
+var mini_oscilloscope := false
 var analysing := false
 var levels := PackedFloat32Array()
 var targets := PackedFloat32Array()
@@ -44,6 +46,7 @@ var last_feature_time := -1.0
 var last_window_msec := -1.0
 var was_silent := false
 var sample_age := 0.0
+var fallback_hold := 0.0
 var capture_effect: AudioEffectCapture
 var analyzer_enabled := false
 var capturing := false
@@ -97,18 +100,22 @@ func _ready() -> void:
 		AudioServer.add_bus()
 		bus_index = AudioServer.bus_count - 1
 		AudioServer.set_bus_name(bus_index, BUS)
-	output_bus = player.bus
+	output_bus = StringName(AudioServer.get_bus_send(bus_index)) if player.bus == BUS else player.bus
+	if output_bus == BUS:
+		output_bus = &"Master"
 	AudioServer.set_bus_send(bus_index, output_bus)
 	effect = AudioEffectSpectrumAnalyzer.new()
 	effect.buffer_length = 0.1
 	effect.fft_size = AudioEffectSpectrumAnalyzer.FFT_SIZE_2048
 	AudioServer.add_bus_effect(bus_index, effect)
-	AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), false)
+	_set_effect_enabled(effect, false)
 	capture_effect = AudioEffectCapture.new()
 	capture_effect.buffer_length = 0.15
 	AudioServer.add_bus_effect(bus_index, capture_effect)
-	analyzer = AudioServer.get_bus_effect_instance(bus_index, _effect_index())
-	AudioServer.set_bus_effect_enabled(bus_index, _effect_index(capture_effect), false)
+	var b_idx := _bus_index()
+	var fx_idx := _effect_index()
+	analyzer = AudioServer.get_bus_effect_instance(b_idx, fx_idx) if b_idx >= 0 and fx_idx >= 0 else null
+	_set_effect_enabled(capture_effect, false)
 	wave_left.resize(WAVE_HISTORY)
 	wave_right.resize(WAVE_HISTORY)
 	scope_left.resize(WAVE_HISTORY)
@@ -138,13 +145,25 @@ func _sync_embedded_viewport() -> void:
 		spectrum.queue_redraw()
 
 
+func _bus_index() -> int:
+	if bus_index < 0 or bus_index >= AudioServer.bus_count or AudioServer.get_bus_name(bus_index) != BUS:
+		bus_index = AudioServer.get_bus_index(BUS)
+	return bus_index
+
+
 func _effect_index(target_effect: AudioEffect = null) -> int:
-	if target_effect == null:
-		target_effect = effect
-	for i in AudioServer.get_bus_effect_count(bus_index):
-		if AudioServer.get_bus_effect(bus_index, i) == target_effect:
+	var idx := _bus_index()
+	var want := effect if target_effect == null else target_effect
+	for i in (AudioServer.get_bus_effect_count(idx) if idx >= 0 else 0):
+		if AudioServer.get_bus_effect(idx, i) == want:
 			return i
 	return -1
+
+
+func _set_effect_enabled(target_effect: AudioEffect, active: bool) -> void:
+	var fx := _effect_index(target_effect)
+	if fx >= 0:
+		AudioServer.set_bus_effect_enabled(bus_index, fx, active)
 
 
 func _build() -> Control:
@@ -153,7 +172,7 @@ func _build() -> Control:
 
 
 func _bind() -> void:
-	if bound_playback != null and native_analysis:
+	if is_instance_valid(bound_playback) and native_analysis:
 		bound_playback.set_visualizer_enabled(false)
 	bound_playback = player.playback
 	source_channels = int(bound_playback.get_audio_info().get("channels", 2)) if bound_playback != null else 2
@@ -161,7 +180,7 @@ func _bind() -> void:
 	if native_analysis:
 		bound_playback.set_visualizer_enabled(analysing)
 	analyzer_enabled = analysing and not native_analysis
-	AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
+	_set_effect_enabled(effect, analyzer_enabled)
 	_reset()
 	_request_map()
 
@@ -199,6 +218,7 @@ func _reset() -> void:
 	last_window_msec = -1.0
 	last_position = -1.0
 	sample_age = 0.0
+	fallback_hold = 0.0
 	native_features.clear()
 	analysis_history.clear()
 	_reset_waveform()
@@ -212,10 +232,10 @@ func _process(delta: float) -> void:
 	var wanted: bool = ((mini_enabled if mini_active else Settings.music_visualizer) and musical) or immersive
 	if wanted != analysing:
 		analysing = wanted
-		if bound_playback != null and native_analysis:
+		if is_instance_valid(bound_playback) and native_analysis:
 			bound_playback.set_visualizer_enabled(analysing)
 		analyzer_enabled = analysing and not native_analysis
-		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
+		_set_effect_enabled(effect, analyzer_enabled)
 		_reset()
 	if bound_playback != player.playback:
 		_bind()
@@ -234,16 +254,18 @@ func _process(delta: float) -> void:
 	if field != null:
 		field.set_active(immersive)
 	var gap_timeout := maxf(NATIVE_GAP_TIMEOUT, 0.03 / maxf(Settings.playback_speed, 0.25))
-	var use_fallback := analysing and (not native_analysis or sample_age > gap_timeout)
+	var gap_exceeded := analysing and native_analysis and not (player.paused or not player.is_playing()) and sample_age > gap_timeout
+	fallback_hold = maxf(0.0, fallback_hold - delta) if analysing and native_analysis and not (player.paused or not player.is_playing()) else 0.0
+	var use_fallback := analysing and (not native_analysis or gap_exceeded or fallback_hold > 0.0)
 	if analyzer_enabled != use_fallback:
 		analyzer_enabled = use_fallback
-		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), analyzer_enabled)
+		_set_effect_enabled(effect, analyzer_enabled)
 	var need_wave_capture: bool = immersive and field != null and (field.needs_wave() or field.needs_scope())
-	var need_scope_capture := (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE
+	var need_scope_capture := ((Settings.music_visualizer and enabled) or mini_active) and (mini_oscilloscope if mini_active else Settings.music_visualizer_mode == OSCILLOSCOPE)
 	var want_capture := analysing and (need_wave_capture or need_scope_capture or (immersive and use_fallback))
 	if capturing != want_capture:
 		capturing = want_capture
-		AudioServer.set_bus_effect_enabled(bus_index, _effect_index(capture_effect), capturing)
+		_set_effect_enabled(capture_effect, capturing)
 		_reset_waveform()
 	super._process(delta)
 	if desktop_rect != null:
@@ -276,9 +298,10 @@ func _process(delta: float) -> void:
 		sample_age += delta
 		if native_analysis:
 			if not _sample_native() and sample_age > gap_timeout:
+				fallback_hold = NATIVE_RECOVERY_HOLD
 				if not analyzer_enabled:
 					analyzer_enabled = true
-					AudioServer.set_bus_effect_enabled(bus_index, _effect_index(), true)
+					_set_effect_enabled(effect, true)
 				if elapsed >= ANALYSIS_INTERVAL:
 					elapsed = fmod(elapsed, ANALYSIS_INTERVAL)
 					_sample_fallback(false)
@@ -286,7 +309,7 @@ func _process(delta: float) -> void:
 			elapsed = fmod(elapsed, ANALYSIS_INTERVAL)
 			_sample_fallback(true)
 	_smooth_levels(delta)
-	PerfHelpers.update_visualizer_spectrum(self, silent, visual_changed, Settings.music_visualizer_mode == OSCILLOSCOPE)
+	PerfHelpers.update_visualizer_spectrum(self, silent, visual_changed, mini_oscilloscope if mini_active else Settings.music_visualizer_mode == OSCILLOSCOPE)
 
 
 func _smooth_levels(delta: float) -> void:
@@ -337,7 +360,7 @@ func _sample_waveform() -> void:
 	waveform_clean = false
 	var frames := capture_effect.get_buffer(available)
 	var rate := AudioServer.get_mix_rate()
-	var need_scope := (Settings.music_visualizer or mini_active) and Settings.music_visualizer_mode == OSCILLOSCOPE and (enabled or mini_active)
+	var need_scope := (Settings.music_visualizer or mini_active) and (mini_oscilloscope if mini_active else Settings.music_visualizer_mode == OSCILLOSCOPE) and (enabled or mini_active)
 	var need_wave: bool = field != null and bool(field.active) and (field.needs_wave() or field.needs_scope())
 	_capture_frames(frames, rate, need_scope, need_wave)
 	if need_scope:
@@ -354,6 +377,7 @@ var _wave_out := PackedFloat32Array()
 var _scope_out := PackedFloat32Array()
 var _fallback_data := PackedFloat32Array()
 var _fallback_mags := PackedVector2Array()
+var _feed_clock := 0
 
 
 func _update_waveform() -> void:
@@ -428,6 +452,7 @@ func _sample_native() -> bool:
 	for i in BANDS:
 		targets[i] = _mix(data[i], data[BANDS + i])
 	if field != null and field.active:
+		if _feed_clock != 1: _feed_clock = 1; field._last_feed_time = -1.0
 		var feed_features := features.duplicate()
 		feed_features["spatial"] = bound_playback.get_audio_info().get("spatial", false)
 		field.feed(data, feed_features)
@@ -435,7 +460,7 @@ func _sample_native() -> bool:
 
 
 func _sample_fallback(reset_age := true) -> void:
-	if not reset_age and native_analysis and sample_age <= NATIVE_GAP_TIMEOUT:
+	if analyzer == null or (not reset_age and native_analysis and sample_age <= NATIVE_GAP_TIMEOUT):
 		return
 	if _fallback_data.size() != BANDS * 50:
 		_fallback_data.resize(BANDS * 50)
@@ -466,7 +491,7 @@ func _sample_fallback(reset_age := true) -> void:
 	var width := sqrt(clampf((power.x + power.y - 2.0 * power.z) / maxf(0.000000000001, 2.0 * (power.x + power.y)), 0.0, 1.0))
 	audio_onset = maxf(maxf(0.0, rms - audio_envelope * 1.15), audio_onset * exp(-delta * 22.0))
 	audio_envelope = lerpf(audio_envelope, rms, 1.0 - exp(-delta * (40.0 if rms > audio_envelope else 4.0)))
-	var features := {"rms": rms, "onset": audio_onset, "width": width, "correlation": correlation, "channels": 1 if source_channels == 1 else 2}
+	var features := {"time": now, "rms": rms, "onset": audio_onset, "width": width, "correlation": correlation, "channels": 1 if source_channels == 1 else 2}
 	var native_data: PackedFloat32Array = native_features.get("spectrum", PackedFloat32Array())
 	var spatial := native_analysis and sample_age <= SPATIAL_STALE_TIMEOUT and int(native_features.get("channels", 2)) > 2 and native_data.size() == BANDS * 50
 	if spatial:
@@ -482,6 +507,7 @@ func _sample_fallback(reset_age := true) -> void:
 	if reset_age:
 		sample_age = 0.0
 	if field != null and field.active:
+		if _feed_clock != 2: _feed_clock = 2; field._last_feed_time = -1.0
 		if field.needs_directions():
 			_fill_directions(data, magnitudes, correlation, native_data if spatial else PackedFloat32Array())
 		field.feed(data, features)
@@ -493,18 +519,18 @@ func _fill_directions(data: PackedFloat32Array, magnitudes: PackedVector2Array, 
 
 func _exit_tree() -> void:
 	map_store.cancel()
-	if bound_playback != null and native_analysis:
+	if is_instance_valid(desktop_rect) and desktop_rect.resized.is_connected(_sync_embedded_viewport):
+		desktop_rect.resized.disconnect(_sync_embedded_viewport)
+	if is_instance_valid(bound_playback) and native_analysis:
 		bound_playback.set_visualizer_enabled(false)
 	if is_instance_valid(player) and player.bus == BUS:
-		player.bus = output_bus
-	var index := AudioServer.get_bus_index(BUS)
-	if index >= 0:
-		var capture_index := _effect_index(capture_effect)
-		if capture_index >= 0:
-			AudioServer.remove_bus_effect(index, capture_index)
-		var owned := _effect_index()
-		if owned >= 0:
-			AudioServer.remove_bus_effect(index, owned)
+		player.bus = output_bus if output_bus != BUS and AudioServer.get_bus_index(output_bus) >= 0 else &"Master"
+	if _bus_index() >= 0:
+		for fx in [capture_effect, effect]:
+			var fx_index := _effect_index(fx) if fx != null else -1
+			if fx_index >= 0:
+				AudioServer.remove_bus_effect(bus_index, fx_index)
+	super._exit_tree()
 
 
 class SpectrumCanvas extends Control:

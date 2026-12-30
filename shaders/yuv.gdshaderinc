@@ -136,6 +136,15 @@ vec3 srgb_to_linear(vec3 c)
 	return mix(lo, hi, step(0.04045, c));
 }
 
+vec3 linear_to_srgb(vec3 c)
+{
+	vec3 clamped = max(c, vec3(0.0));
+	vec3 lo = clamped * 12.92;
+	vec3 q = sqrt(sqrt(clamped));
+	vec3 hi = (((0.0655327 * q - 0.2934978) * q + 1.0828355) * q + 0.2119473) * q - 0.0667981;
+	return clamp(mix(lo, hi, step(0.0031308, clamped)), 0.0, 1.0);
+}
+
 vec3 pq_to_linear(vec3 e)
 {
 	const float inv_m1 = 1.0 / 0.1593017578125;
@@ -184,7 +193,7 @@ vec3 bt2020_to_bt709(vec3 c)
 vec3 tonemap_hdr(vec3 c)
 {
 	const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
-	vec3 pos = max(c, vec3(0.0));
+	vec3 pos = min(max(c, vec3(0.0)), vec3(65504.0));
 	float luma = dot(pos, weights);
 	float inv_denom = 1.0 / (1.0 + luma * 0.85);
 	vec3 mapped = pos * inv_denom;

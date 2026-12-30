@@ -226,6 +226,8 @@ func begin(path: String, extra := {}, mode := "media") -> void:
 	icon_rect.size_flags_vertical = SIZE_SHRINK_CENTER
 	Tooltips.set_text(cancel_button, "Cancel opening media")
 	_focus_actions()
+	if is_instance_valid(picker):
+		picker.cancel()
 	if visible:
 		hide()
 	set_process(true)
@@ -265,6 +267,8 @@ func show_notice(heading: String, text: String, duration := NOTICE_DURATION) -> 
 	cancel_button.text = ""
 	cancel_button.icon = VpxTheme.icon("close", 18)
 	cancel_button.theme_type_variation = &"FlatIcon"
+	cancel_button.size_flags_vertical = SIZE_SHRINK_CENTER
+	icon_rect.size_flags_vertical = SIZE_SHRINK_CENTER
 	Tooltips.set_text(cancel_button, "Dismiss")
 	_focus_actions()
 	_show_toast(false)
@@ -302,7 +306,7 @@ func fail(text: String, technical := "", failure_kind := "decode") -> void:
 			fix_button.text = "Locate file"
 			fix_button.show()
 		"decode":
-			var extension := source.get_extension().to_lower()
+			var extension := safe_source(source).get_extension().to_lower()
 			if extension in ui.VIDEO_EXTENSIONS and not bool(options.get("software", false)):
 				fix_button.text = "Try software decoding"
 				fix_button.show()
@@ -356,11 +360,9 @@ func _on_load_changed(state: Dictionary) -> void:
 		"ready":
 			complete()
 		"cancelled":
-			status = "cancelled"
-			_end_quiet()
-			_restore_focus()
-			hide()
-			set_process(false)
+			if request_mode in ["disc", "share"] or str(state.get("path", "")) != source:
+				return
+			_finish_cancel()
 
 
 func _process(delta: float) -> void:
@@ -520,6 +522,28 @@ func dismiss() -> void:
 	set_process(false)
 	if had_focus:
 		_restore_focus()
+	else:
+		previous_focus = null
+
+
+func cancel_disc() -> void:
+	if request_mode == "disc" and status == "opening":
+		_finish_cancel()
+
+
+func _finish_cancel() -> void:
+	status = "cancelled"
+	_opened_menu = false
+	_end_quiet()
+	if is_instance_valid(picker):
+		picker.cancel()
+	var had_focus := has_focus_inside()
+	hide()
+	set_process(false)
+	if had_focus:
+		_restore_focus()
+	else:
+		previous_focus = null
 
 
 func cancel() -> void:
@@ -531,16 +555,7 @@ func cancel() -> void:
 		ui._web.cancel()
 	ui.network.cancel_mount()
 	player.cancel_open()
-	status = "cancelled"
-	_opened_menu = false
-	_end_quiet()
-	if is_instance_valid(picker):
-		picker.cancel()
-	var had_focus := has_focus_inside()
-	hide()
-	set_process(false)
-	if had_focus:
-		_restore_focus()
+	_finish_cancel()
 
 
 func retry() -> void:
@@ -592,9 +607,11 @@ func _locate() -> void:
 		ui.open_directory(path.get_base_dir())
 		ui.open_media(path, options))
 	picker.canceled.connect(func() -> void:
-		picker.queue_free()
+		var old_picker := picker
 		picker = null
-		fix_button.grab_focus())
+		old_picker.queue_free()
+		if visible and status == "failed":
+			fix_button.grab_focus())
 
 
 static func safe_source(path: String) -> String:

@@ -172,6 +172,8 @@ func _remote() -> void:
 	expected._stop()
 	actual.free()
 	expected.free()
+	if is_instance_valid(player.tracks) and player.tracks.get_parent() == null:
+		player.tracks.free()
 	player.free()
 
 

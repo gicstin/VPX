@@ -22,7 +22,7 @@ void vertex() {
 	float ch = smoothstep(-0.2, 0.2, d.x);
 	v_channel = ch;
 	float sample = textureLod(spectrum_texture, vec2(mix(0.5 / 48.0, 47.5 / 48.0, pitch), (ch + 0.5) / 50.0), 0.0).r;
-	v_energy = 1.0 - exp(-pow(max(sample, 0.0), 1.6) * sensitivity * 1.8);
+	v_energy = sample > 0.0001 ? 1.0 - exp(-pow(sample, 1.6) * sensitivity * 1.8) : 0.0;
 }
 
 void fragment() {
@@ -33,7 +33,7 @@ void fragment() {
 	float field = 0.0;
 	vec3 tint = vec3(0.15, 0.05, 0.015);
 	if (immersive_style == 0) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float c0 = 0.5 + 0.5 * cos(az * 24.0 + t * 0.08);
 		float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4;
@@ -45,31 +45,31 @@ void fragment() {
 		field = (c4 * c2 * c0) * (0.3 + 0.7 * abs(d.y));
 		tint = vec3(0.008, 0.1, 0.15);
 	} else if (immersive_style == 2) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float c0 = 0.5 + 0.5 * sin(az * 4.0 + sin(h * 8.0 + t * 0.2));
 		float c2 = c0 * c0; float c4 = c2 * c2;
 		field = c4 * c4 * c2;
 		tint = mix(vec3(0.015, 0.1, 0.04), vec3(0.065, 0.015, 0.15), d.y * 0.5 + 0.5);
 	} else if (immersive_style == 3) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		vec2 p = vec2(az * 9.0 / TAU, h * 3.0 * 1.7320508);
 		vec2 r = vec2(1.0, 1.7320508);
 		vec2 a = mod(p, r) - r * 0.5;
 		vec2 b = mod(p - r * 0.5, r) - r * 0.5;
 		vec2 q = abs(dot(a, a) < dot(b, b) ? a : b);
-		field = exp(-abs(max(q.x * 0.8660254 + q.y * 0.5, q.y) - 0.4330127) * 80.0);
+		field = exp(-abs(max(q.x * 0.5 + q.y * 0.8660254, q.x) - 0.5) * 80.0);
 		tint = vec3(0.16, 0.065, 0.006);
 	} else if (immersive_style == 4) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float eye = sin(az * 8.0 + sin(h * 6.0)) * cos(h * 12.0);
 		float c0 = 0.5 + 0.5 * eye; float c2 = c0 * c0; float c4 = c2 * c2;
 		field = c4 * c4 * c0;
 		tint = mix(vec3(0.005, 0.13, 0.07), vec3(0.02, 0.035, 0.14), channel);
 	} else if (immersive_style == 5) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float c0 = 0.5 + 0.5 * cos(az * 6.0 + sin(h * 4.0) * 3.0 + t * 0.1);
 		float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4;
@@ -91,7 +91,7 @@ void fragment() {
 		field = v8 * v4 * v2;
 		tint = mix(vec3(0.005, 0.09, 0.14), vec3(0.14, 0.015, 0.04), channel);
 	} else {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		float h = asin(clamp(d.y, -1.0, 1.0));
 		float c0 = 0.5 + 0.5 * cos(az * 8.0 + sin(h * 6.0 + t * 0.1));
 		float c2 = c0 * c0; float c4 = c2 * c2; float c8 = c4 * c4;

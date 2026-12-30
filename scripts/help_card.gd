@@ -22,6 +22,8 @@ var fit_serial := 0
 var _last_fps_text := ""
 var _last_time_text := ""
 var _last_progress := -1.0
+var _last_accent := Color(0, 0, 0, 0)
+var _value_labels: Array[Label] = []
 
 
 func _init() -> void:
@@ -71,9 +73,11 @@ func _build() -> Control:
 
 func show_help(title: String, entries: Array, camera: Camera3D, status := "") -> void:
 	title_label.text = title
-	title_label.add_theme_color_override("font_color", VpxTheme.ACCENT_HOVER)
+	_last_accent = VpxTheme.ACCENT_HOVER
+	title_label.add_theme_color_override("font_color", _last_accent)
 	status_label.text = status
 	version_label.text = Log.version_label()
+	_value_labels.clear()
 	for child in items.get_children():
 		items.remove_child(child)
 		child.queue_free()
@@ -89,10 +93,25 @@ func show_help(title: String, entries: Array, camera: Camera3D, status := "") ->
 	mark_dirty()
 
 
+func _sync_accent() -> void:
+	_last_accent = VpxTheme.ACCENT_HOVER
+	if title_label != null:
+		title_label.add_theme_color_override("font_color", _last_accent)
+	var live: Array[Label] = []
+	for lbl in _value_labels:
+		if is_instance_valid(lbl):
+			lbl.add_theme_color_override("font_color", _last_accent)
+			live.append(lbl)
+	_value_labels = live
+	mark_dirty()
+
+
 func _process(delta: float) -> void:
 	super(delta)
 	if not visible:
 		return
+	if not _last_accent.is_equal_approx(VpxTheme.ACCENT_HOVER):
+		_sync_accent()
 	_refresh_progress()
 	fps_timer += delta
 	if fps_timer >= FPS_INTERVAL:
@@ -130,10 +149,12 @@ func _refresh_progress() -> void:
 	if not is_equal_approx(progress.max_value, max_val):
 		progress.max_value = max_val
 		changed = true
-	if absf(player.stream_position - _last_progress) >= 0.08 or _last_progress < 0.0:
+	var next_val := clampf(player.stream_position, 0.0, max_val)
+	if changed or absf(player.stream_position - _last_progress) >= 0.08 or _last_progress < 0.0:
 		_last_progress = player.stream_position
-		progress.value = player.stream_position
-		changed = true
+		if not is_equal_approx(progress.value, next_val):
+			progress.value = next_val
+			changed = true
 	var text := "%s / %s" % [_format_time(player.stream_position), "LIVE" if player.is_live() else _format_time(length)]
 	if text != _last_time_text:
 		_last_time_text = text
@@ -172,6 +193,7 @@ func _item(key: String, text: String, value: String) -> Control:
 	if not value.is_empty():
 		var value_label := _label(FONT_SIZE, VpxTheme.ACCENT_HOVER)
 		value_label.text = value
+		_value_labels.append(value_label)
 		line.add_child(value_label)
 	return line
 
@@ -185,5 +207,5 @@ func _label(font_size: int, color: Color) -> Label:
 
 
 static func _format_time(seconds: float) -> String:
-	var total := int(seconds)
+	var total := int(maxf(seconds, 0.0)) if is_finite(seconds) else 0
 	return "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]

@@ -3,17 +3,41 @@ extends Dropdown
 signal scene_selected
 
 const TILE_SIZE := Vector2(160, 90)
+const _GALLERY_PATH := "res://scripts/visualizer_gallery.gd"
+const _THUMBS_PATH := "res://assets/visualizer_previews.png"
 static var _gallery_builder_script: GDScript
 static var _thumbnails_tex: Texture2D
+static var _prewarm_started := false
+static var _thumbs_req := false
+
+static func prewarm() -> void:
+	if _prewarm_started:
+		return
+	_prewarm_started = true
+	if _thumbnails_tex == null:
+		_thumbs_req = ResourceLoader.load_threaded_request(_THUMBS_PATH) == OK
+
+static func _drain_thumbs(block := true) -> Texture2D:
+	if _thumbs_req:
+		var status := ResourceLoader.load_threaded_get_status(_THUMBS_PATH)
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS and not block:
+			return null
+		_thumbs_req = false
+		if status == ResourceLoader.THREAD_LOAD_LOADED or status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			var res := ResourceLoader.load_threaded_get(_THUMBS_PATH)
+			if res is Texture2D:
+				return res
+	return null
 
 static func _gb() -> GDScript:
 	if _gallery_builder_script == null:
-		_gallery_builder_script = load("res://scripts/visualizer_gallery.gd")
+		_gallery_builder_script = load(_GALLERY_PATH) as GDScript
 	return _gallery_builder_script
 
 static func _thumbs() -> Texture2D:
 	if _thumbnails_tex == null:
-		_thumbnails_tex = load("res://assets/visualizer_previews.png")
+		var loaded := _drain_thumbs()
+		_thumbnails_tex = loaded if loaded != null else load(_THUMBS_PATH) as Texture2D
 	return _thumbnails_tex
 
 var external_button: Button
@@ -96,15 +120,31 @@ var _empty_favorites: Label
 var _mix_controls: VBoxContainer
 var _preview_material: ShaderMaterial
 var _caption_box: StyleBoxFlat
+var _styled_accent := Color(-1.0, -1.0, -1.0, -1.0)
+var _toggle_gen := 0
 static var _thumb_cache: Dictionary = {}
 
 
 func _ready() -> void:
 	set_process(false)
 	super._ready()
+	if not _prewarm_started:
+		call_deferred(&"_prewarm_if_inside")
 	if external_button != null:
 		custom_minimum_size.y = 0
 		hide()
+
+
+func _prewarm_if_inside() -> void:
+	if is_inside_tree():
+		prewarm()
+
+
+func _exit_tree() -> void:
+	if _thumbs_req:
+		var loaded := _drain_thumbs(false)
+		if _thumbnails_tex == null and loaded != null:
+			_thumbnails_tex = loaded
 
 
 func _process(_delta: float) -> void:
@@ -191,6 +231,7 @@ func _build() -> void:
 
 
 func _apply_clean_action_styles() -> void:
+	_styled_accent = VpxTheme.ACCENT
 	var r := VpxTheme.radius_sm()
 	var text_pad := 14 if VpxTheme.is_vr() else 12
 	for button: Button in [disabled_button, controls_button]:
@@ -459,7 +500,8 @@ func _pull() -> void:
 			_tiles[index].set_pressed_no_signal(enabled)
 		return
 	pulled_state = state
-	_apply_clean_action_styles()
+	if not _styled_accent.is_equal_approx(VpxTheme.ACCENT):
+		_apply_clean_action_styles()
 	pulled_favorites = Settings.visualizer_favorites.duplicate()
 	overlay_toggle.set_pressed_no_signal(Settings.visualizer_overlay)
 	disabled_button.set_pressed_no_signal(not enabled)
@@ -499,6 +541,7 @@ func _pull() -> void:
 
 
 func close() -> void:
+	_toggle_gen += 1
 	controls_button.set_pressed(false)
 	menu.hide()
 	if gallery_built:
@@ -512,6 +555,8 @@ func _toggle_gallery() -> void:
 	if menu.visible:
 		close()
 		return
+	var gen := _toggle_gen + 1
+	_toggle_gen = gen
 	show()
 	menu.show()
 	var was_built := gallery_built
@@ -519,19 +564,24 @@ func _toggle_gallery() -> void:
 	if was_built:
 		_pull()
 	await get_tree().process_frame
+	if gen != _toggle_gen or not is_inside_tree():
+		return
 	await get_tree().process_frame
-	if is_instance_valid(_gallery) and _gallery.visible:
+	if gen != _toggle_gen or not is_inside_tree():
+		return
+	if is_instance_valid(_gallery) and _gallery.visible and not options.is_empty():
 		var idx := clampi(int(read()), 0, options.size() - 1)
 		if Settings.immersive_music_visualizer and not Settings.visualizer_overlay:
 			if idx >= _tiles.size():
 				_gb().build_tile_chunk(self, SceneTile, idx - _tiles.size() + 2, 0)
 				if _tiles.size() < options.size():
 					set_process(true)
-			var tile := _tiles[idx]
-			if tile.visible:
-				_gallery.ensure_control_visible(tile)
-			else:
-				_gallery.scroll_vertical = 0
+			if idx < _tiles.size():
+				var tile := _tiles[idx]
+				if tile.visible:
+					_gallery.ensure_control_visible(tile)
+				else:
+					_gallery.scroll_vertical = 0
 		else:
 			_gallery.scroll_vertical = 0
 

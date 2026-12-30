@@ -417,6 +417,8 @@ git -C "$EXT" apply "$ROOT/addons/ffmpeg/pipeline-opt.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-fast-browse.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-opt.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-static-fix.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/audit-hardening.patch"
 mkdir -p "$BUILD/site_scons"
 cat >"$BUILD/site_scons/site_init.py" <<'PYEOF'
 import os

@@ -49,6 +49,8 @@ func _label_expands() -> bool:
 
 
 func _pull() -> void:
+	if buttons.is_empty():
+		return
 	_layout_options()
 	var index := clampi(int(read()), 0, buttons.size() - 1)
 	for i in buttons.size():
@@ -60,6 +62,8 @@ func _layout_options() -> void:
 		return
 	var columns := buttons.size()
 	if Settings.text_size > 1.0:
+		if row.size.x <= 0.0:
+			return
 		var width := 1.0
 		for button in buttons:
 			var font := button.get_theme_font("font")

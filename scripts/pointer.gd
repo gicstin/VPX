@@ -203,7 +203,7 @@ func _clear_pointer_hover() -> void:
 
 func _process(delta: float) -> void:
 	var panel_open: bool = panel != null and panel.is_open()
-	if (is_instance_valid(pressed_viewport) or resizing_panel) and (not active or not get_is_active() or (is_instance_valid(pressed_panel) and (not pressed_panel.visible or (pressed_panel == panel and not panel_open)))):
+	if (is_instance_valid(pressed_viewport) or resizing_panel) and (not active or not get_is_active() or (resizing_panel and not panel_open) or (is_instance_valid(pressed_panel) and (not pressed_panel.visible or (pressed_panel == panel and not panel_open) or (pressed_panel.has_method("interactive") and not pressed_panel.interactive())))):
 		_cancel_click()
 	if not get_is_active():
 		if grip_held:
@@ -549,6 +549,8 @@ func _cancel_click() -> void:
 	trigger_held = false
 	ax_clicking = false
 	resizing_panel = false
+	if was_resizing:
+		grip_held = false
 	if resize_handle_corner != 0:
 		resize_handle_corner = 0
 		if panel != null and panel.has_method("set_handle_hover"):
@@ -562,6 +564,8 @@ func _cancel_click() -> void:
 
 
 func _exit_tree() -> void:
+	if Settings.changed.is_connected(_apply_laser_color):
+		Settings.changed.disconnect(_apply_laser_color)
 	_cancel_click()
 
 
@@ -673,7 +677,7 @@ func _on_button_pressed(name: String) -> void:
 						owns = true
 					else:
 						return
-				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+				if get_vector2("primary").length() < _radial_menu.DEADZONE and _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
 					_radial_menu.aim_from_ray(global_position, aim_direction())
 				radial_triggered.emit()
 				pulse(PULSE_LIGHT)
@@ -703,7 +707,7 @@ func _on_button_pressed(name: String) -> void:
 			if wheel_open:
 				if not owns:
 					return
-				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+				if get_vector2("primary").length() < _radial_menu.DEADZONE and _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
 					_radial_menu.aim_from_ray(global_position, aim_direction())
 				radial_gripped.emit()
 				pulse(PULSE_LIGHT)
@@ -752,7 +756,7 @@ func _on_button_pressed(name: String) -> void:
 			if wheel_open:
 				if not owns:
 					return
-				if _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
+				if get_vector2("primary").length() < _radial_menu.DEADZONE and _radial_menu.hit_from_ray(global_position, aim_direction()).get("ok", false):
 					_radial_menu.aim_from_ray(global_position, aim_direction())
 				if _radial_menu.can_go_back() and (_radial_menu.hub_hovered or _radial_menu.selected < 0):
 					radial_back_requested.emit()

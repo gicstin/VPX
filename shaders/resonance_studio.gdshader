@@ -380,12 +380,14 @@ Pulse abyssal_garden(vec3 v, float id, float count, vec4 c) {
 		float channel = mod(id, 2.0);
 		float band = fract(id * 0.618034);
 		vec4 f = band_at(band, (1.0 - v.x) * 3.2);
-		vec4 fn = band_at(band, (1.0 - (v.x + 0.002)) * 3.2);
+		vec4 fn = band_at(band, max(0.0, (1.0 - (v.x + 0.002)) * 3.2));
 		float level = gate(channel < 0.5 ? f.z : f.w);
 		float next_level = gate(channel < 0.5 ? fn.z : fn.w);
 		vec3 p = garden_point(seed, v.x, level);
 		vec3 next = garden_point(seed, v.x + 0.002, next_level);
-		float nodes = pow(0.5 + 0.5 * cos(v.x * 90.0 - spin * 0.3 + seed * 12.0), 6.0);
+		float n0 = 0.5 + 0.5 * cos(v.x * 90.0 - spin * 0.3 + seed * 12.0);
+		float n2 = n0 * n0;
+		float nodes = n2 * n2 * n2;
 		vec3 tint = mix(channel < 0.5 ? vec3(0.02, 0.95, 0.65) : vec3(0.55, 0.16, 1.0), vec3(0.5, 1.0, 1.0), nodes * v.x);
 		return make(ribbon(p, next, v.y * (0.02 + sin(v.x * PI) * (0.07 + level * 0.12))), tint, (0.03 + level * (0.15 + nodes * 1.1)) * intensity, v.y);
 	} else if (shape == 1) {
@@ -440,7 +442,9 @@ Pulse prism_sanctuary(vec3 v, float id, float count, vec4 c) {
 		float angle = c.z * TAU + spin * 0.025;
 		float radius = 0.8 + c.w * 3.1;
 		vec3 p = vec3(cos(angle) * radius, sin(angle) * radius + 1.0, -5.0 - depth);
-		return make(p + v * (0.015 + level * 0.06), mix(vec3(0.2, 0.65, 1.0), vec3(1.0, 0.4, 0.7), c.x), level * (0.2 + pow(c.w, 6.0) * 1.4) * intensity, 0.0);
+		float cw2 = c.w * c.w;
+		float cw6 = cw2 * cw2 * cw2;
+		return make(p + v * (0.015 + level * 0.06), mix(vec3(0.2, 0.65, 1.0), vec3(1.0, 0.4, 0.7), c.x), level * (0.2 + cw6 * 1.4) * intensity, 0.0);
 	} else if (shape == 2) {
 		float groups = max(1.0, floor(count / 3.0));
 		if (id >= groups * 3.0) return hidden();

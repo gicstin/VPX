@@ -1,0 +1,893 @@
+diff --git a/ffmpeg_video_stream.cpp b/ffmpeg_video_stream.cpp
+index 202af86..4cb6779 100644
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -530,32 +530,29 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		return;
+ 	}
+ 
+-	if (!live_audio && available_audio_frames.size() < 4) {
+-		for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
+-			available_audio_frames.push_back(frame);
+-		}
+-	}
+-
+-	Ref<DecodedAudioFrame> peek_audio_frame;
+-	if (available_audio_frames.size() > 0) {
+-		peek_audio_frame = available_audio_frames.front()->get();
+-	}
+-
+-	bool audio_out_of_sync = false;
++	_mix_audio_frames(p_delta, live_audio);
+ 
+-	if (peek_audio_frame.is_valid()) {
+-		audio_out_of_sync = Math::abs(playback_position - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK;
++	buffering = !decoder->is_audio_only() && decoder->is_running() && available_frames.size() == 0;
+ 
+-		if (looping) {
+-			audio_out_of_sync &= Math::abs(playback_position - decoder->get_duration() - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK &&
+-					Math::abs(playback_position + decoder->get_duration() - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK;
+-		}
++	if (frame_time != get_current_frame_time()) {
++		frames_processed++;
+ 	}
++	_pump_upload(p_delta);
++}
+ 
+-	if (audio_out_of_sync) {
+-		// TODO: seek audio stream individually if it desyncs
++void FFmpegVideoStreamPlayback::_mix_audio_frames(double p_delta, bool p_live_audio) {
++	const auto pull_audio = [&]() {
++		if (!p_live_audio && available_audio_frames.is_empty()) {
++			for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
++				available_audio_frames.push_back(frame);
++			}
++		}
++	};
++	if (!p_live_audio && available_audio_frames.size() < 4) {
++		for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
++			available_audio_frames.push_back(frame);
++		}
+ 	}
+-
+ 	while (available_audio_frames.size() > 0 && available_audio_frames.front()->get()->get_time() + audio_delay_msec < playback_position - LENIENCE_BEFORE_SEEK) {
+ 		available_audio_frames.pop_front();
+ 		audio_frame_offset = 0;
+@@ -563,12 +560,10 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		spatial_frame_ready = false;
+ #endif
+ 	}
+-	const double mix_slack_msec = MAX(100.0, _half_tick_msec());
++	pull_audio();
++	const double mix_slack_msec = MAX(250.0, _half_tick_msec());
+ 	const int mix_rate = decoder->get_audio_mix_rate();
+-	int mix_budget_frames = 8192;
+-	if (mix_rate > 0) {
+-		mix_budget_frames = MAX(8192, (int)Math::ceil(_display_delta(p_delta) * speed * mix_rate * 1.5));
+-	}
++	const int mix_budget_frames = mix_rate > 0 ? MAX(8192, (int)Math::ceil(_display_delta(p_delta) * speed * mix_rate * 1.5)) : 8192;
+ 	int mixed_frames = 0;
+ 	List<Ref<DecodedAudioFrame>>::Element *next_audio_frame = available_audio_frames.front();
+ 	while (next_audio_frame) {
+@@ -584,6 +579,7 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ #ifdef GDEXTENSION
+ 				spatial_frame_ready = false;
+ #endif
++				pull_audio();
+ 				next_audio_frame = available_audio_frames.front();
+ 				continue;
+ 			}
+@@ -598,22 +594,24 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		const int channels = audio_frame->get_layout().nb_channels;
+ 		int sample_count = channels > 0 ? audio_frame->get_sample_data().size() / channels : 0;
+ 		if (sample_count <= 0) {
+-			next_audio_frame = next_audio_frame->next();
+ 			available_audio_frames.pop_front();
+ 			audio_frame_offset = 0;
+ #ifdef GDEXTENSION
+ 			spatial_frame_ready = false;
+ #endif
++			pull_audio();
++			next_audio_frame = available_audio_frames.front();
+ 			continue;
+ 		}
+ 		if (mixed_frames > 0 && mixed_frames + sample_count - audio_frame_offset > mix_budget_frames) {
+ 			break;
+ 		}
+ #ifdef GDEXTENSION
+-		if (audio_frame_offset == 0 && !spatial_frame_ready && av_channel_layout_compare(&spatial_layout, &audio_frame->get_layout()) != 0) {
++		if (audio_frame_offset == 0 && !spatial_frame_ready && (!spatial_configured || spatial_rate != mix_rate || av_channel_layout_compare(&spatial_layout, &audio_frame->get_layout()) != 0)) {
+ 			spatial.configure(audio_frame->get_layout(), mix_rate);
+ 			av_channel_layout_uninit(&spatial_layout);
+ 			av_channel_layout_copy(&spatial_layout, &audio_frame->get_layout());
++			spatial_rate = mix_rate;
+ 			spatial_configured = true;
+ 		}
+ 		int written = 0;
+@@ -632,11 +630,9 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		if (written <= 0) {
+ 			break;
+ 		}
+-		if (written > 0) {
+-			progress_serial++;
+-			if (live_audio) {
+-				live_audio_end_msec = MAX(live_audio_end_msec, audio_time + (audio_frame_offset + written) * 1000.0 * speed / MAX(mix_rate, 1));
+-			}
++		progress_serial++;
++		if (p_live_audio) {
++			live_audio_end_msec = MAX(live_audio_end_msec, audio_time + (audio_frame_offset + written) * 1000.0 * speed / MAX(mix_rate, 1));
+ 		}
+ 		audio_frame_offset += written;
+ 		mixed_frames += written;
+@@ -652,21 +648,10 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
+ 		if (just_seeked && decoder.is_valid() && decoder->is_audio_only()) {
+ 			just_seeked = false;
+ 		}
+-		next_audio_frame = next_audio_frame->next();
+ 		available_audio_frames.pop_front();
++		pull_audio();
++		next_audio_frame = available_audio_frames.front();
+ 	}
+-	if (!live_audio && available_audio_frames.size() == 0) {
+-		for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
+-			available_audio_frames.push_back(frame);
+-		}
+-	}
+-
+-	buffering = !decoder->is_audio_only() && decoder->is_running() && available_frames.size() == 0;
+-
+-	if (frame_time != get_current_frame_time()) {
+-		frames_processed++;
+-	}
+-	_pump_upload(p_delta);
+ }
+ 
+ void FFmpegVideoStreamPlayback::_pump_upload(double p_delta) {
+@@ -694,7 +679,8 @@ Error FFmpegVideoStreamPlayback::load(Ref<FileAccess> p_file_access, const Strin
+ 	decoder->start_decoding();
+ #ifdef GDEXTENSION
+ 	if (decoder->get_audio_channel_count() > 0) {
+-		spatial.configure(decoder->get_output_layout(), decoder->get_audio_mix_rate());
++		spatial_rate = decoder->get_audio_mix_rate();
++		spatial.configure(decoder->get_output_layout(), spatial_rate);
+ 		av_channel_layout_copy(&spatial_layout, &decoder->get_output_layout());
+ 		spatial_configured = true;
+ 	}
+@@ -988,7 +974,7 @@ int FFmpegVideoStreamPlayback::get_mix_rate_internal() const {
+ 
+ int FFmpegVideoStreamPlayback::get_channels_internal() const {
+ #ifdef GDEXTENSION
+-	if (spatial_configured) {
++	if (spatial_configured || (decoder.is_valid() && decoder->get_audio_channel_count() > 0)) {
+ 		return spatial.get_output_channels();
+ 	}
+ #endif
+@@ -1115,6 +1101,8 @@ Dictionary FFmpegVideoStreamPlayback::get_audio_info() const {
+ #endif
+ 	info["tempo_processor"] = decoder.is_valid() ? decoder->get_tempo_processor() : 0;
+ 	info["external"] = decoder.is_valid() && decoder->has_external_audio();
++	info["source_sample_rate"] = decoder.is_valid() ? decoder->get_source_sample_rate() : 0;
++	info["mix_rate"] = decoder.is_valid() ? decoder->get_audio_mix_rate() : 0;
+ 	return info;
+ }
+ 
+diff --git a/ffmpeg_video_stream.h b/ffmpeg_video_stream.h
+index e3056f7..c787294 100644
+--- a/ffmpeg_video_stream.h
++++ b/ffmpeg_video_stream.h
+@@ -249,6 +249,7 @@ class FFmpegVideoStreamPlayback : public VideoStreamPlayback {
+ 	double live_audio_buffer_msec = 0.0;
+ 	void seek_into_sync();
+ 	void _pump_upload(double p_delta);
++	void _mix_audio_frames(double p_delta, bool p_live_audio);
+ 	double get_current_frame_time();
+ 	bool check_next_frame_valid(Ref<DecodedFrame> p_decoded_frame, double p_lead);
+ 	bool check_next_audio_frame_valid(Ref<DecodedAudioFrame> p_decoded_frame, double p_slack_msec = 0.0);
+@@ -278,6 +279,7 @@ class FFmpegVideoStreamPlayback : public VideoStreamPlayback {
+ 	PackedFloat32Array spatial_buffer;
+ 	AVChannelLayout spatial_layout = {};
+ 	bool spatial_configured = false;
++	int spatial_rate = 0;
+ 	bool spatial_frame_ready = false;
+ 	std::deque<Ref<DecodedAudioFrame>> resonance_history;
+ #endif
+diff --git a/video_decoder.cpp b/video_decoder.cpp
+index 39e911b..52c2131 100644
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -29,6 +29,7 @@
+ /**************************************************************************/
+ 
+ #include "video_decoder.h"
++#include "vpx_audio_resample.h"
+ #include "ffmpeg_frame.h"
+ 
+ #include "libavcodec/codec.h"
+@@ -1185,10 +1186,12 @@ bool VideoDecoder::_open_audio_stream(int p_index) {
+ 		avcodec_free_context(&audio_codec_context);
+ 		return false;
+ 	}
+-	if (output_sample_rate == 0) {
+-		const int rate = audio_codec_context->sample_rate > 0 ? audio_codec_context->sample_rate : 48000;
+-		output_sample_rate = MIN(rate, 96000);
++	const int rate = audio_codec_context->sample_rate > 0 ? audio_codec_context->sample_rate : 48000;
++	source_sample_rate.store(rate);
++	if (output_sample_rate.load() == 0) {
++		output_sample_rate.store(vpx_resolve_output_sample_rate(rate, false));
+ 	}
++	swr_tail_msec = -1.0;
+ 	audio_buffer_mutex->lock();
+ 	av_channel_layout_uninit(&output_ch_layout);
+ 	if (audio_codec_context->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+@@ -1688,8 +1691,15 @@ void VideoDecoder::_thread_func(void *userdata) {
+ 					const bool active_seek = heavy_dmabuf && decoder->last_seek_done_usec > 0 && (vpx_ticks_usec() - decoder->last_seek_done_usec) < 1000000ull;
+ 					const int limit = heavy_dmabuf ? (active_seek ? 2 : 4) : MAX_PENDING_FRAMES;
+ 					decoder->decoded_frames_mutex->lock();
+-					needs_frame = decoder->decoded_frames.size() < limit;
++					const int pending_video = decoder->decoded_frames.size();
+ 					decoder->decoded_frames_mutex->unlock();
++					needs_frame = pending_video < limit;
++					const int audio_video_cap = heavy_dmabuf ? limit + 1 : MAX(limit, 8);
++					if (!needs_frame && decoder->has_audio && !decoder->audio_eof && pending_video < audio_video_cap) {
++						decoder->audio_buffer_mutex->lock();
++						needs_frame = decoder->decoded_audio_frames.size() < 16;
++						decoder->audio_buffer_mutex->unlock();
++					}
+ 				}
+ 				if (needs_frame) {
+ 					const uint64_t work_start = vpx_ticks_usec();
+@@ -2587,7 +2597,8 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
+ }
+ 
+ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+-	Vector<uint8_t> unwrapped_frame;
++	const auto emit = [&](const float *p_s, int p_n, double p_t) { _push_audio_samples(p_s, p_n, output_ch_layout.nb_channels, p_t); };
++	const auto tstate = [&]() -> VpxTempoState { return { tempo_source, tempo_sink, tempo_frame, &tempo_samples_in, &tempo_samples_out, &tempo_base_msec, tempo_active }; };
+ 	while (true) {
+ 		ZoneScopedN("Audio decoder read decoded frame");
+ 		int receive_frame_result = avcodec_receive_frame(audio_codec_context, p_received_frame);
+@@ -2598,7 +2609,9 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 			}
+ 
+ 			if (receive_frame_result == AVERROR_EOF) {
+-				_drain_tempo();
++				const VpxTempoState ts = tstate();
++				vpx_drain_audio_tail(swr_context, output_ch_layout, output_sample_rate.load(), tempo_graph != nullptr ? &ts : nullptr, true, audio_clock_msec, emit);
++				swr_tail_msec = -1.0;
+ 			}
+ 
+ 			break;
+@@ -2611,6 +2624,7 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 		}
+ 		int64_t frame_timestamp = p_received_frame->best_effort_timestamp != AV_NOPTS_VALUE ? p_received_frame->best_effort_timestamp : p_received_frame->pts;
+ 		const int64_t audio_origin = audio_stream->start_time != AV_NOPTS_VALUE ? audio_stream->start_time : 0;
++		prev_audio_clock_msec = audio_clock_msec;
+ 		double frame_time = audio_clock_msec;
+ 		const double frame_dur_msec = p_received_frame->nb_samples * 1000.0 / MAX(p_received_frame->sample_rate, 1);
+ 		if (audio_only && uses_network_io() && duration <= 0.0) {
+@@ -2622,7 +2636,11 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 			audio_clock_msec += frame_dur_msec;
+ 		}
+ 
++		if (p_received_frame->sample_rate > 0) {
++			source_sample_rate.store(p_received_frame->sample_rate);
++		}
+ 		if (skip_audio_until_time > frame_time || skip_current_outputs.is_set()) {
++			av_frame_unref(p_received_frame);
+ 			continue;
+ 		}
+ 		if (skip_audio_until_time >= 0.0) {
+@@ -2635,6 +2653,12 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 				av_channel_layout_default(&p_received_frame->ch_layout, ch);
+ 			}
+ 			if (av_channel_layout_compare(&output_ch_layout, &p_received_frame->ch_layout) != 0) {
++				if ((swr_context != nullptr || tempo_graph != nullptr) && !skip_current_outputs.is_set()) {
++					const VpxTempoState ts = tstate();
++					double drain_clock = (swr_tail_msec >= 0.0 && swr_tail_msec <= prev_audio_clock_msec) ? swr_tail_msec : prev_audio_clock_msec;
++					vpx_drain_audio_tail(swr_context, output_ch_layout, output_sample_rate.load(), tempo_graph != nullptr ? &ts : nullptr, true, drain_clock, emit);
++				}
++				swr_tail_msec = -1.0;
+ 				audio_buffer_mutex->lock();
+ 				av_channel_layout_uninit(&output_ch_layout);
+ 				av_channel_layout_copy(&output_ch_layout, &p_received_frame->ch_layout);
+@@ -2663,25 +2687,17 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 			}
+ 		}
+ 
++		const int out_rate = output_sample_rate.load();
+ 		const bool needs_convert = p_received_frame->format != AV_SAMPLE_FMT_FLT ||
+-				p_received_frame->sample_rate != output_sample_rate ||
++				p_received_frame->sample_rate != out_rate ||
+ 				av_channel_layout_compare(&p_received_frame->ch_layout, &output_ch_layout) != 0;
+ 
+ 		if (tempo_graph == nullptr && needs_convert) {
+ 			if (p_received_frame->nb_samples > 0 && _prepare_swr(p_received_frame, AV_SAMPLE_FMT_FLT)) {
+-				const int out_cap = swr_get_out_samples(swr_context, p_received_frame->nb_samples);
+-				if (out_cap > 0 && out_channels > 0) {
+-					Ref<DecodedAudioFrame> audio_frame = memnew(DecodedAudioFrame(frame_time, output_ch_layout));
+-					audio_frame->sample_data.resize((int64_t)out_cap * out_channels);
+-					uint8_t *out_planes[1] = { reinterpret_cast<uint8_t *>(audio_frame->sample_data.ptrw()) };
+-					const int got = swr_convert(swr_context, out_planes, out_cap, (const uint8_t **)p_received_frame->extended_data, p_received_frame->nb_samples);
+-					if (got > 0) {
+-						if (got != out_cap) {
+-							audio_frame->sample_data.resize((int64_t)got * out_channels);
+-						}
+-						_commit_audio_frame(audio_frame, got, frame_time);
+-					}
+-				}
++				Ref<DecodedAudioFrame> audio_frame = memnew(DecodedAudioFrame(frame_time, output_ch_layout));
++				vpx_convert_audio_frame(swr_context, p_received_frame, out_channels,
++						[&](int p_cap) { audio_frame->sample_data.resize((int64_t)p_cap * out_channels); return reinterpret_cast<uint8_t *>(audio_frame->sample_data.ptrw()); },
++						[&](int p_got) { audio_frame->sample_data.resize((int64_t)p_got * out_channels); swr_tail_msec = frame_time + p_got * 1000.0 / out_rate; _commit_audio_frame(audio_frame, p_got, frame_time); });
+ 			}
+ 			av_frame_unref(p_received_frame);
+ 			continue;
+@@ -2714,7 +2730,7 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
+ 			tempo_samples_in += frame->nb_samples;
+ 			if (av_buffersrc_add_frame_flags(tempo_source, frame, AV_BUFFERSRC_FLAG_KEEP_REF) >= 0) {
+ 				while (av_buffersink_get_frame(tempo_sink, tempo_frame) >= 0) {
+-					const double out_time = tempo_base_msec + tempo_samples_out * tempo_active * 1000.0 / output_sample_rate;
++					const double out_time = tempo_base_msec + tempo_samples_out * tempo_active * 1000.0 / out_rate;
+ 					_push_audio_samples((const float *)tempo_frame->data[0], tempo_frame->nb_samples, channels, out_time);
+ 					tempo_samples_out += tempo_frame->nb_samples;
+ 					av_frame_unref(tempo_frame);
+@@ -3367,7 +3383,7 @@ void VideoDecoder::_commit_audio_frame(Ref<DecodedAudioFrame> p_audio_frame, int
+ 			resonance_applied_gen = cur_gen;
+ 		}
+ 		const double vis_speed = tempo_graph != nullptr ? tempo_active : 1.0;
+-		resonance.process(p_audio_frame->sample_data.ptr(), p_sample_count, output_ch_layout, output_sample_rate, p_time, vis_speed, batch);
++		resonance.process(p_audio_frame->sample_data.ptr(), p_sample_count, output_ch_layout, output_sample_rate.load(), p_time, vis_speed, batch);
+ 	}
+ 	resonance_was_enabled = analyse;
+ #endif
+@@ -3402,19 +3418,9 @@ void VideoDecoder::_push_audio_samples(const float *p_samples, int p_sample_coun
+ }
+ 
+ void VideoDecoder::_drain_tempo() {
+-	if (tempo_graph == nullptr || tempo_frame == nullptr) {
+-		return;
+-	}
+-	const int result = av_buffersrc_add_frame_flags(tempo_source, nullptr, 0);
+-	if (result < 0 && result != AVERROR_EOF) {
+-		return;
+-	}
+-	while (av_buffersink_get_frame(tempo_sink, tempo_frame) >= 0) {
+-		const double time = tempo_base_msec + tempo_samples_out * tempo_active * 1000.0 / output_sample_rate;
+-		_push_audio_samples((const float *)tempo_frame->data[0], tempo_frame->nb_samples, output_ch_layout.nb_channels, time);
+-		tempo_samples_out += tempo_frame->nb_samples;
+-		av_frame_unref(tempo_frame);
+-	}
++	if (tempo_graph == nullptr) return;
++	const VpxTempoState ts = { tempo_source, tempo_sink, tempo_frame, &tempo_samples_in, &tempo_samples_out, &tempo_base_msec, tempo_active };
++	vpx_drain_swr_to_tempo(nullptr, output_ch_layout, output_sample_rate.load(), ts, audio_clock_msec, true, [&](const float *p_s, int p_n, double p_t) { _push_audio_samples(p_s, p_n, output_ch_layout.nb_channels, p_t); });
+ }
+ 
+ void VideoDecoder::_free_tempo() {
+@@ -3431,126 +3437,25 @@ void VideoDecoder::_free_tempo() {
+ }
+ 
+ bool VideoDecoder::_build_tempo(double p_tempo, int p_channels, int p_filter, bool p_fast) {
+-	tempo_graph = avfilter_graph_alloc();
+-	char layout[64];
+-	av_channel_layout_describe(&output_ch_layout, layout, sizeof(layout));
+-	const String source_args = vformat("time_base=1/%d:sample_rate=%d:sample_fmt=flt:channel_layout=%s", output_sample_rate, output_sample_rate, String(layout));
+-	PackedStringArray chain;
+-	const bool high_quality = !p_fast && requested_tempo_quality.load() == 0 && avfilter_get_by_name("rubberband") != nullptr;
+-	if (Math::abs(p_tempo - 1.0) > 0.001) {
+-		chain.push_back(high_quality ? vformat("rubberband=tempo=%f:transients=mixed:detector=soft:phase=laminar:channels=together", p_tempo) : vformat("atempo=%f", p_tempo));
+-		if (high_quality) {
+-			chain.push_back("volume=1.5dB");
+-			if (p_filter == 0) {
+-				chain.push_back("alimiter=limit=0.98:level=0");
+-			}
+-		}
+-	}
+-	if (p_filter == 1) {
+-		chain.push_back("acompressor=threshold=0.125:ratio=3:attack=10:release=300:makeup=2.5:knee=4");
+-		chain.push_back("alimiter=limit=0.95:level=0");
+-	} else if (p_filter == 2) {
+-		chain.push_back("acompressor=threshold=0.03:ratio=8:attack=5:release=250:makeup=6:knee=6");
+-		chain.push_back("alimiter=limit=0.9:level=0");
+-	}
+-	chain.push_back("aformat=sample_fmts=flt");
+-	const String chain_text = String(",").join(chain);
+-	const AVFilter *abuffer = avfilter_get_by_name("abuffer");
+-	const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
+-	bool ok = tempo_graph != nullptr && abuffer != nullptr && abuffersink != nullptr;
+-	ok = ok && avfilter_graph_create_filter(&tempo_source, abuffer, "in", source_args.utf8().get_data(), nullptr, tempo_graph) >= 0;
+-	ok = ok && avfilter_graph_create_filter(&tempo_sink, abuffersink, "out", nullptr, nullptr, tempo_graph) >= 0;
+-	if (ok) {
+-		AVFilterInOut *outputs = avfilter_inout_alloc();
+-		AVFilterInOut *inputs = avfilter_inout_alloc();
+-		outputs->name = av_strdup("in");
+-		outputs->filter_ctx = tempo_source;
+-		outputs->pad_idx = 0;
+-		outputs->next = nullptr;
+-		inputs->name = av_strdup("out");
+-		inputs->filter_ctx = tempo_sink;
+-		inputs->pad_idx = 0;
+-		inputs->next = nullptr;
+-		ok = avfilter_graph_parse_ptr(tempo_graph, chain_text.utf8().get_data(), &inputs, &outputs, nullptr) >= 0;
+-		avfilter_inout_free(&inputs);
+-		avfilter_inout_free(&outputs);
+-	}
+-	ok = ok && avfilter_graph_config(tempo_graph, nullptr) >= 0;
+-	if (!ok) {
+-		print_line(vformat("Audio filter chain '%s' unavailable for %d channels", chain_text, p_channels));
++	const int proc = vpx_build_tempo_graph(tempo_graph, tempo_source, tempo_sink, tempo_frame, output_ch_layout, output_sample_rate.load(), p_tempo, p_filter, requested_tempo_quality.load(), p_fast);
++	if (proc < 0) {
++		print_line(vformat("Audio filter chain unavailable for %d channels", p_channels));
+ 		_free_tempo();
+-		return high_quality ? _build_tempo(p_tempo, p_channels, p_filter, true) : false;
++		return false;
+ 	}
+-	tempo_processor.store(Math::abs(p_tempo - 1.0) > 0.001 ? (high_quality ? 2 : 1) : 0);
+-	print_line(vformat("Audio filter chain: %s", chain_text));
+-	tempo_frame = av_frame_alloc();
++	tempo_processor.store(proc);
+ 	return true;
+ }
+ 
+ bool VideoDecoder::_prepare_swr(AVFrame *p_frame, AVSampleFormat p_target_audio_format) {
+-	if (swr_context == nullptr || swr_in_format != p_frame->format || swr_in_rate != p_frame->sample_rate || av_channel_layout_compare(&swr_in_layout, &p_frame->ch_layout) != 0) {
+-		swr_free(&swr_context);
+-		AVChannelLayout in_layout = {};
+-		if (p_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+-			av_channel_layout_default(&in_layout, p_frame->ch_layout.nb_channels);
+-		} else {
+-			av_channel_layout_copy(&in_layout, &p_frame->ch_layout);
+-		}
+-		const int alloc_result = swr_alloc_set_opts2(&swr_context, &output_ch_layout, p_target_audio_format, output_sample_rate,
+-				&in_layout, (AVSampleFormat)p_frame->format, p_frame->sample_rate, 0, nullptr);
+-		av_channel_layout_uninit(&in_layout);
+-		if (alloc_result >= 0) {
+-			av_opt_set_int(swr_context, "filter_size", 128, 0);
+-			av_opt_set_double(swr_context, "cutoff", 0.995, 0);
+-		}
+-		if (alloc_result < 0 || swr_init(swr_context) < 0) {
+-			print_line("Failed to obtain SWR context");
+-			swr_free(&swr_context);
+-			return false;
+-		}
+-		av_channel_layout_uninit(&swr_in_layout);
+-		av_channel_layout_copy(&swr_in_layout, &p_frame->ch_layout);
+-		swr_in_format = p_frame->format;
+-		swr_in_rate = p_frame->sample_rate;
+-	}
+-	return true;
++	const VpxTempoState ts = { tempo_source, tempo_sink, tempo_frame, &tempo_samples_in, &tempo_samples_out, &tempo_base_msec, tempo_active };
++	return vpx_prepare_swr(swr_context, swr_in_layout, swr_in_format, swr_in_rate, swr_tail_msec, output_ch_layout, output_sample_rate.load(), p_frame, p_target_audio_format, !skip_current_outputs.is_set(), tempo_graph != nullptr ? &ts : nullptr, prev_audio_clock_msec, [&](const float *p_s, int p_n, double p_t) { _push_audio_samples(p_s, p_n, output_ch_layout.nb_channels, p_t); });
+ }
+ 
+ AVFrame *VideoDecoder::_ensure_frame_audio_format(AVFrame *p_frame, AVSampleFormat p_target_audio_format) {
+ 	ZoneScopedN("Audio decoder rescale");
+-	if (p_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+-		const int channels = p_frame->ch_layout.nb_channels;
+-		av_channel_layout_uninit(&p_frame->ch_layout);
+-		av_channel_layout_default(&p_frame->ch_layout, channels);
+-	}
+-	if (p_frame->format == p_target_audio_format && p_frame->sample_rate == output_sample_rate && av_channel_layout_compare(&p_frame->ch_layout, &output_ch_layout) == 0) {
+-		return p_frame;
+-	}
+-	if (!_prepare_swr(p_frame, p_target_audio_format)) {
+-		return nullptr;
+-	}
+-
+-	if (swr_frame == nullptr) {
+-		swr_frame = av_frame_alloc();
+-		if (swr_frame == nullptr) {
+-			return nullptr;
+-		}
+-	} else {
+-		av_frame_unref(swr_frame);
+-	}
+-	swr_frame->format = p_target_audio_format;
+-	av_channel_layout_copy(&swr_frame->ch_layout, &output_ch_layout);
+-	swr_frame->sample_rate = output_sample_rate;
+-
+-	int converter_result = swr_convert_frame(swr_context, swr_frame, p_frame);
+-
+-	if (converter_result < 0) {
+-		print_line("Failed to convert audio frame:", ffmpeg_get_error_message(converter_result));
+-		av_frame_unref(swr_frame);
+-		return nullptr;
+-	}
+-
+-	return swr_frame;
++	const VpxTempoState ts = { tempo_source, tempo_sink, tempo_frame, &tempo_samples_in, &tempo_samples_out, &tempo_base_msec, tempo_active };
++	return vpx_ensure_frame_audio_format(swr_context, swr_frame, swr_in_layout, swr_in_format, swr_in_rate, swr_tail_msec, output_ch_layout, output_sample_rate.load(), p_frame, p_target_audio_format, !skip_current_outputs.is_set(), tempo_graph != nullptr ? &ts : nullptr, prev_audio_clock_msec, [&](const float *p_s, int p_n, double p_t) { _push_audio_samples(p_s, p_n, output_ch_layout.nb_channels, p_t); });
+ }
+ 
+ String VideoDecoder::_codec_id_to_preferred_decoder_name(AVCodecID p_codec_id) const {
+@@ -3630,7 +3535,7 @@ void VideoDecoder::_prime_visualizer(Vector<Ref<DecodedAudioFrame>> p_pending) {
+ 		const int channels = frame->get_layout().nb_channels;
+ 		if (channels <= 0) continue;
+ 		const auto samples = frame->get_sample_data();
+-		resonance.process(samples.ptr(), samples.size() / channels, frame->get_layout(), output_sample_rate, frame->get_time(), vis_speed, batch);
++		resonance.process(samples.ptr(), samples.size() / channels, frame->get_layout(), output_sample_rate.load(), frame->get_time(), vis_speed, batch);
+ 	}
+ 	resonance_was_enabled = true;
+ 	audio_buffer_mutex->lock();
+@@ -3794,6 +3699,9 @@ void VideoDecoder::start_decoding() {
+ 		decoder_state = DecoderState::FAULTED;
+ 		return;
+ 	}
++	if (output_sample_rate.load() == 0) {
++		output_sample_rate.store(vpx_resolve_output_sample_rate(0, true));
++	}
+ 	if (audio_only) {
+ 		const int audio_index = audio_stream != nullptr ? audio_stream->index : -1;
+ 		if (!_open_audio_stream(audio_index)) {
+@@ -3922,7 +3830,11 @@ Vector2i VideoDecoder::get_size() const {
+ }
+ 
+ int VideoDecoder::get_audio_mix_rate() const {
+-	return output_sample_rate;
++	return output_sample_rate.load();
++}
++
++void VideoDecoder::set_output_sample_rate(int p_rate) {
++	output_sample_rate.store(p_rate > 0 ? CLAMP(p_rate, 8000, 192000) : 48000);
+ }
+ 
+ int VideoDecoder::get_audio_channel_count() const {
+diff --git a/video_decoder.h b/video_decoder.h
+index febf1be..bc2c5d1 100644
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -313,7 +313,10 @@ private:
+ 	std::atomic<int> subtitle_index{ -1 };
+ 	AVChannelLayout output_ch_layout = {};
+ 	std::atomic<int> output_channels{ 0 };
+-	int output_sample_rate = 0;
++	std::atomic<int> source_sample_rate{ 0 };
++	std::atomic<int> output_sample_rate{ 0 };
++	double swr_tail_msec = -1.0;
++	double prev_audio_clock_msec = 0.0;
+ 	AVChannelLayout swr_in_layout = {};
+ 	int swr_in_rate = 0;
+ 	int swr_in_format = -1;
+@@ -559,6 +562,8 @@ public:
+ 	Vector2i get_size() const;
+ 	static constexpr int NO_REQUEST = -2;
+ 	int get_audio_mix_rate() const;
++	void set_output_sample_rate(int p_rate);
++	int get_source_sample_rate() const { return source_sample_rate.load(); }
+ 	int get_audio_channel_count() const;
+ 	Array get_stream_list(AVMediaType p_type) const;
+ 	Array get_chapters() const;
+diff --git a/vpx_audio_resample.cpp b/vpx_audio_resample.cpp
+new file mode 100644
+index 0000000..444e995
+--- /dev/null
++++ b/vpx_audio_resample.cpp
+@@ -0,0 +1,290 @@
++#include "vpx_audio_resample.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++extern "C" {
++#include "libavfilter/buffersink.h"
++#include "libavfilter/buffersrc.h"
++#include "libavutil/opt.h"
++}
++
++#ifdef GDEXTENSION
++#include "gdextension_build/gdex_print.h"
++#include <godot_cpp/classes/audio_server.hpp>
++using namespace godot;
++#else
++#include <cstdio>
++#endif
++
++static void vpx_resample_log(const char *p_msg) {
++#ifdef GDEXTENSION
++	print_line(p_msg);
++#else
++	std::fprintf(stderr, "%s\n", p_msg);
++#endif
++}
++
++int vpx_resolve_output_sample_rate(int p_src_rate, bool p_allow_audio_server) {
++	int mix_rate = p_src_rate > 0 ? std::min(p_src_rate, 96000) : 48000;
++#ifdef GDEXTENSION
++	if (p_allow_audio_server) {
++		mix_rate = 48000;
++		AudioServer *audio_server = AudioServer::get_singleton();
++		if (audio_server != nullptr) {
++			const double server_rate = audio_server->get_mix_rate();
++			if (server_rate > 0.0 && std::isfinite(server_rate)) {
++				mix_rate = (int)std::lround(server_rate);
++			}
++		}
++	}
++#else
++	(void)p_allow_audio_server;
++#endif
++	return std::clamp(mix_rate, 8000, 192000);
++}
++
++int vpx_convert_audio_frame(SwrContext *p_swr, AVFrame *p_frame, int p_out_channels, const std::function<uint8_t *(int)> &p_alloc, const std::function<void(int)> &p_commit) {
++	if (p_swr == nullptr || p_frame == nullptr || p_frame->nb_samples <= 0 || p_out_channels <= 0) {
++		return 0;
++	}
++	const int out_cap = swr_get_out_samples(p_swr, p_frame->nb_samples);
++	if (out_cap <= 0) {
++		return 0;
++	}
++	uint8_t *dst = p_alloc(out_cap);
++	if (dst == nullptr) {
++		return 0;
++	}
++	uint8_t *out_planes[1] = { dst };
++	const int got = swr_convert(p_swr, out_planes, out_cap, (const uint8_t **)p_frame->extended_data, p_frame->nb_samples);
++	if (got > 0) {
++		p_commit(got);
++	}
++	return got;
++}
++
++int vpx_drain_swr(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const std::function<void(const float *, int)> &p_emit) {
++	if (p_swr == nullptr || p_out_layout.nb_channels <= 0 || p_out_rate <= 0 || !p_emit) {
++		return 0;
++	}
++	const int channels = p_out_layout.nb_channels;
++	std::vector<float> buffer;
++	int total = 0;
++	for (int iter = 0; iter < 64; iter++) {
++		const int delayed = swr_get_out_samples(p_swr, 0);
++		if (delayed <= 0) {
++			break;
++		}
++		const int cap = std::min(delayed, 4096);
++		buffer.resize((size_t)cap * (size_t)channels);
++		uint8_t *out_planes[1] = { reinterpret_cast<uint8_t *>(buffer.data()) };
++		const int got = swr_convert(p_swr, out_planes, cap, nullptr, 0);
++		if (got <= 0) {
++			break;
++		}
++		p_emit(buffer.data(), got);
++		total += got;
++	}
++	return total;
++}
++
++void vpx_drain_swr_to_tempo(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const VpxTempoState &p_tempo, double p_fallback_msec, bool p_flush_tempo, const std::function<void(const float *, int, double)> &p_emit) {
++	if (p_tempo.source == nullptr || p_tempo.sink == nullptr || p_tempo.frame == nullptr || p_tempo.samples_in == nullptr || p_tempo.samples_out == nullptr || p_tempo.base_msec == nullptr || p_out_layout.nb_channels <= 0 || p_out_rate <= 0 || !p_emit) {
++		return;
++	}
++	const double safe_fallback = p_fallback_msec >= 0.0 ? p_fallback_msec : 0.0;
++	const auto pull_sink = [&]() {
++		const double base = *p_tempo.base_msec >= 0.0 ? *p_tempo.base_msec : safe_fallback;
++		while (av_buffersink_get_frame(p_tempo.sink, p_tempo.frame) >= 0) {
++			const double out_time = base + (*p_tempo.samples_out) * p_tempo.tempo * 1000.0 / p_out_rate;
++			p_emit((const float *)p_tempo.frame->data[0], p_tempo.frame->nb_samples, out_time);
++			*p_tempo.samples_out += p_tempo.frame->nb_samples;
++			av_frame_unref(p_tempo.frame);
++		}
++	};
++	if (p_swr != nullptr) {
++		vpx_drain_swr(p_swr, p_out_layout, p_out_rate, [&](const float *p_samples, int p_count) {
++			AVFrame *frame = av_frame_alloc();
++			if (frame == nullptr) {
++				return;
++			}
++			frame->format = AV_SAMPLE_FMT_FLT;
++			frame->sample_rate = p_out_rate;
++			frame->nb_samples = p_count;
++			av_channel_layout_copy(&frame->ch_layout, &p_out_layout);
++			if (av_frame_get_buffer(frame, 0) >= 0) {
++				if (*p_tempo.base_msec < 0.0) {
++					*p_tempo.base_msec = safe_fallback;
++				}
++				memcpy(frame->data[0], p_samples, sizeof(float) * (size_t)p_count * (size_t)p_out_layout.nb_channels);
++				frame->pts = *p_tempo.samples_in;
++				*p_tempo.samples_in += p_count;
++				if (av_buffersrc_add_frame_flags(p_tempo.source, frame, 0) >= 0) {
++					pull_sink();
++				}
++			}
++			av_frame_free(&frame);
++		});
++	}
++	if (p_flush_tempo) {
++		const int result = av_buffersrc_add_frame_flags(p_tempo.source, nullptr, 0);
++		if (result >= 0 || result == AVERROR_EOF) {
++			pull_sink();
++		}
++	}
++}
++
++void vpx_drain_audio_tail(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const VpxTempoState *p_tempo, bool p_flush_tempo, double &r_clock_msec, const std::function<void(const float *, int, double)> &p_emit) {
++	if (!p_emit || p_out_layout.nb_channels <= 0 || p_out_rate <= 0) {
++		return;
++	}
++	if (p_tempo != nullptr && p_tempo->source != nullptr) {
++		vpx_drain_swr_to_tempo(p_swr, p_out_layout, p_out_rate, *p_tempo, r_clock_msec, p_flush_tempo, p_emit);
++		return;
++	}
++	vpx_drain_swr(p_swr, p_out_layout, p_out_rate, [&](const float *p_samples, int p_count) {
++		p_emit(p_samples, p_count, r_clock_msec);
++		r_clock_msec += p_count * 1000.0 / p_out_rate;
++	});
++}
++
++bool vpx_prepare_swr(SwrContext *&r_swr, AVChannelLayout &r_in_layout, int &r_in_format, int &r_in_rate, double &r_tail_msec, const AVChannelLayout &p_out_layout, int p_out_rate, AVFrame *p_frame, AVSampleFormat p_target_format, bool p_allow_drain, const VpxTempoState *p_tempo, double p_prev_clock_msec, const std::function<void(const float *, int, double)> &p_emit) {
++	if (r_swr != nullptr && r_in_format == p_frame->format && r_in_rate == p_frame->sample_rate && av_channel_layout_compare(&r_in_layout, &p_frame->ch_layout) == 0) {
++		return true;
++	}
++	if (r_swr != nullptr && p_allow_drain && p_emit) {
++		double drain_clock = (r_tail_msec >= 0.0 && r_tail_msec <= p_prev_clock_msec) ? r_tail_msec : p_prev_clock_msec;
++		vpx_drain_audio_tail(r_swr, p_out_layout, p_out_rate, p_tempo, false, drain_clock, p_emit);
++	}
++	swr_free(&r_swr);
++	r_tail_msec = -1.0;
++	AVChannelLayout in_layout = {};
++	if (p_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
++		av_channel_layout_default(&in_layout, p_frame->ch_layout.nb_channels);
++	} else {
++		av_channel_layout_copy(&in_layout, &p_frame->ch_layout);
++	}
++	const int alloc_result = swr_alloc_set_opts2(&r_swr, &p_out_layout, p_target_format, p_out_rate,
++			&in_layout, (AVSampleFormat)p_frame->format, p_frame->sample_rate, 0, nullptr);
++	av_channel_layout_uninit(&in_layout);
++	if (alloc_result >= 0) {
++		av_opt_set_int(r_swr, "filter_size", 128, 0);
++		av_opt_set_double(r_swr, "cutoff", 0.995, 0);
++	}
++	if (alloc_result < 0 || swr_init(r_swr) < 0) {
++		vpx_resample_log("Failed to obtain SWR context");
++		swr_free(&r_swr);
++		return false;
++	}
++	av_channel_layout_uninit(&r_in_layout);
++	av_channel_layout_copy(&r_in_layout, &p_frame->ch_layout);
++	r_in_format = p_frame->format;
++	r_in_rate = p_frame->sample_rate;
++	return true;
++}
++
++AVFrame *vpx_ensure_frame_audio_format(SwrContext *&r_swr, AVFrame *&r_swr_frame, AVChannelLayout &r_in_layout, int &r_in_format, int &r_in_rate, double &r_tail_msec, const AVChannelLayout &p_out_layout, int p_out_rate, AVFrame *p_frame, AVSampleFormat p_target_format, bool p_allow_drain, const VpxTempoState *p_tempo, double p_prev_clock_msec, const std::function<void(const float *, int, double)> &p_emit) {
++	if (p_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
++		const int channels = p_frame->ch_layout.nb_channels;
++		av_channel_layout_uninit(&p_frame->ch_layout);
++		av_channel_layout_default(&p_frame->ch_layout, channels);
++	}
++	if (p_frame->format == p_target_format && p_frame->sample_rate == p_out_rate && av_channel_layout_compare(&p_frame->ch_layout, &p_out_layout) == 0) {
++		return p_frame;
++	}
++	if (!vpx_prepare_swr(r_swr, r_in_layout, r_in_format, r_in_rate, r_tail_msec, p_out_layout, p_out_rate, p_frame, p_target_format, p_allow_drain, p_tempo, p_prev_clock_msec, p_emit)) {
++		return nullptr;
++	}
++	if (r_swr_frame == nullptr) {
++		r_swr_frame = av_frame_alloc();
++		if (r_swr_frame == nullptr) {
++			return nullptr;
++		}
++	} else {
++		av_frame_unref(r_swr_frame);
++	}
++	r_swr_frame->format = p_target_format;
++	av_channel_layout_copy(&r_swr_frame->ch_layout, &p_out_layout);
++	r_swr_frame->sample_rate = p_out_rate;
++	if (swr_convert_frame(r_swr, r_swr_frame, p_frame) < 0) {
++		vpx_resample_log("Failed to convert audio frame");
++		av_frame_unref(r_swr_frame);
++		return nullptr;
++	}
++	return r_swr_frame;
++}
++
++int vpx_build_tempo_graph(AVFilterGraph *&r_graph, AVFilterContext *&r_source, AVFilterContext *&r_sink, AVFrame *&r_frame, const AVChannelLayout &p_layout, int p_rate, double p_tempo, int p_filter, int p_quality, bool p_fast) {
++	r_graph = avfilter_graph_alloc();
++	char layout[64];
++	av_channel_layout_describe(&p_layout, layout, sizeof(layout));
++	char source_args[192];
++	std::snprintf(source_args, sizeof(source_args), "time_base=1/%d:sample_rate=%d:sample_fmt=flt:channel_layout=%s", p_rate, p_rate, layout);
++	const bool high_quality = !p_fast && p_quality == 0 && avfilter_get_by_name("rubberband") != nullptr;
++	std::string chain_text;
++	const auto append_filter = [&](const char *p_part) {
++		if (!chain_text.empty()) {
++			chain_text.push_back(',');
++		}
++		chain_text.append(p_part);
++	};
++	if (std::fabs(p_tempo - 1.0) > 0.001) {
++		char tempo_part[160];
++		if (high_quality) {
++			std::snprintf(tempo_part, sizeof(tempo_part), "rubberband=tempo=%f:transients=mixed:detector=soft:phase=laminar:channels=together", p_tempo);
++			append_filter(tempo_part);
++			append_filter("volume=1.5dB");
++			if (p_filter == 0) {
++				append_filter("alimiter=limit=0.98:level=0");
++			}
++		} else {
++			std::snprintf(tempo_part, sizeof(tempo_part), "atempo=%f", p_tempo);
++			append_filter(tempo_part);
++		}
++	}
++	if (p_filter == 1) {
++		append_filter("acompressor=threshold=0.125:ratio=3:attack=10:release=300:makeup=2.5:knee=4");
++		append_filter("alimiter=limit=0.95:level=0");
++	} else if (p_filter == 2) {
++		append_filter("acompressor=threshold=0.03:ratio=8:attack=5:release=250:makeup=6:knee=6");
++		append_filter("alimiter=limit=0.9:level=0");
++	}
++	append_filter("aformat=sample_fmts=flt");
++	const AVFilter *abuffer = avfilter_get_by_name("abuffer");
++	const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
++	bool ok = r_graph != nullptr && abuffer != nullptr && abuffersink != nullptr;
++	ok = ok && avfilter_graph_create_filter(&r_source, abuffer, "in", source_args, nullptr, r_graph) >= 0;
++	ok = ok && avfilter_graph_create_filter(&r_sink, abuffersink, "out", nullptr, nullptr, r_graph) >= 0;
++	if (ok) {
++		AVFilterInOut *outputs = avfilter_inout_alloc();
++		AVFilterInOut *inputs = avfilter_inout_alloc();
++		outputs->name = av_strdup("in");
++		outputs->filter_ctx = r_source;
++		outputs->pad_idx = 0;
++		outputs->next = nullptr;
++		inputs->name = av_strdup("out");
++		inputs->filter_ctx = r_sink;
++		inputs->pad_idx = 0;
++		inputs->next = nullptr;
++		ok = avfilter_graph_parse_ptr(r_graph, chain_text.c_str(), &inputs, &outputs, nullptr) >= 0;
++		avfilter_inout_free(&inputs);
++		avfilter_inout_free(&outputs);
++	}
++	ok = ok && avfilter_graph_config(r_graph, nullptr) >= 0;
++	if (!ok) {
++		avfilter_graph_free(&r_graph);
++		r_source = nullptr;
++		r_sink = nullptr;
++		if (r_frame != nullptr) {
++			av_frame_free(&r_frame);
++		}
++		return high_quality ? vpx_build_tempo_graph(r_graph, r_source, r_sink, r_frame, p_layout, p_rate, p_tempo, p_filter, p_quality, true) : -1;
++	}
++	r_frame = av_frame_alloc();
++	return std::fabs(p_tempo - 1.0) > 0.001 ? (high_quality ? 2 : 1) : 0;
++}
+diff --git a/vpx_audio_resample.h b/vpx_audio_resample.h
+new file mode 100644
+index 0000000..fb39f35
+--- /dev/null
++++ b/vpx_audio_resample.h
+@@ -0,0 +1,33 @@
++#ifndef VPX_AUDIO_RESAMPLE_H
++#define VPX_AUDIO_RESAMPLE_H
++
++#include <cstdint>
++#include <functional>
++
++extern "C" {
++#include "libavfilter/avfilter.h"
++#include "libavutil/channel_layout.h"
++#include "libavutil/frame.h"
++#include "libswresample/swresample.h"
++}
++
++struct VpxTempoState {
++	AVFilterContext *source = nullptr;
++	AVFilterContext *sink = nullptr;
++	AVFrame *frame = nullptr;
++	int64_t *samples_in = nullptr;
++	int64_t *samples_out = nullptr;
++	double *base_msec = nullptr;
++	double tempo = 1.0;
++};
++
++int vpx_resolve_output_sample_rate(int p_src_rate, bool p_allow_audio_server);
++int vpx_convert_audio_frame(SwrContext *p_swr, AVFrame *p_frame, int p_out_channels, const std::function<uint8_t *(int)> &p_alloc, const std::function<void(int)> &p_commit);
++int vpx_drain_swr(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const std::function<void(const float *, int)> &p_emit);
++void vpx_drain_swr_to_tempo(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const VpxTempoState &p_tempo, double p_fallback_msec, bool p_flush_tempo, const std::function<void(const float *, int, double)> &p_emit);
++void vpx_drain_audio_tail(SwrContext *p_swr, const AVChannelLayout &p_out_layout, int p_out_rate, const VpxTempoState *p_tempo, bool p_flush_tempo, double &r_clock_msec, const std::function<void(const float *, int, double)> &p_emit);
++bool vpx_prepare_swr(SwrContext *&r_swr, AVChannelLayout &r_in_layout, int &r_in_format, int &r_in_rate, double &r_tail_msec, const AVChannelLayout &p_out_layout, int p_out_rate, AVFrame *p_frame, AVSampleFormat p_target_format, bool p_allow_drain, const VpxTempoState *p_tempo, double p_prev_clock_msec, const std::function<void(const float *, int, double)> &p_emit);
++AVFrame *vpx_ensure_frame_audio_format(SwrContext *&r_swr, AVFrame *&r_swr_frame, AVChannelLayout &r_in_layout, int &r_in_format, int &r_in_rate, double &r_tail_msec, const AVChannelLayout &p_out_layout, int p_out_rate, AVFrame *p_frame, AVSampleFormat p_target_format, bool p_allow_drain, const VpxTempoState *p_tempo, double p_prev_clock_msec, const std::function<void(const float *, int, double)> &p_emit);
++int vpx_build_tempo_graph(AVFilterGraph *&r_graph, AVFilterContext *&r_source, AVFilterContext *&r_sink, AVFrame *&r_frame, const AVChannelLayout &p_layout, int p_rate, double p_tempo, int p_filter, int p_quality, bool p_fast = false);
++
++#endif

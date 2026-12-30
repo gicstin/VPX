@@ -1,7 +1,7 @@
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_test_disabled, depth_draw_never, shadows_disabled, fog_disabled;
 
-uniform sampler2D subtitle_texture : source_color, filter_linear;
+uniform sampler2D subtitle_texture : source_color, filter_linear, repeat_disable;
 uniform float flat_curve = 0.0;
 
 void vertex()
@@ -20,9 +20,10 @@ void fragment()
 	vec2 dx = dFdx(UV);
 	vec2 dy = dFdy(UV);
 	vec2 tex_sz = vec2(textureSize(subtitle_texture, 0));
-	float footprint = max(length(dx * tex_sz), length(dy * tex_sz));
+	vec2 pdx = dx * tex_sz;
+	vec2 pdy = dy * tex_sz;
 	vec4 c;
-	if (footprint > 1.35)
+	if (max(dot(pdx, pdx), dot(pdy, pdy)) > 1.8225)
 	{
 		vec2 sx = dx * 0.25;
 		vec2 sy = dy * 0.25;

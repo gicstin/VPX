@@ -16,6 +16,8 @@ const SPEAKERS := [
 
 
 class RadarCanvas extends Control:
+	signal preview_changed
+
 	var head_yaw := 0.0
 	var preview_yaw := 0.0
 	var dragging := false
@@ -39,8 +41,10 @@ class RadarCanvas extends Control:
 		var mb := event as InputEventMouseButton
 		if mb != null and mb.button_index == MOUSE_BUTTON_LEFT:
 			if mb.double_click and mb.pressed:
+				dragging = false
 				preview_yaw = 0.0
 				queue_redraw()
+				preview_changed.emit()
 				accept_event()
 				return
 			dragging = mb.pressed
@@ -57,6 +61,7 @@ class RadarCanvas extends Control:
 		if d.length_squared() > 25.0:
 			preview_yaw = atan2(d.x, -d.y)
 			queue_redraw()
+			preview_changed.emit()
 
 	func _draw() -> void:
 		var center := size * 0.5 + Vector2(0.0, 6.0)
@@ -138,6 +143,7 @@ func _ready() -> void:
 	add_child(row)
 	radar = RadarCanvas.new()
 	radar.size_flags_vertical = SIZE_SHRINK_CENTER
+	radar.preview_changed.connect(_on_preview_changed)
 	row.add_child(radar)
 	var info := VBoxContainer.new()
 	info.size_flags_horizontal = SIZE_EXPAND_FILL
@@ -188,14 +194,28 @@ func _ready() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_VISIBILITY_CHANGED:
-		set_process(is_visible_in_tree())
+		var visible_now := is_visible_in_tree()
+		set_process(visible_now)
+		if not visible_now and radar != null:
+			radar.dragging = false
+	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		if radar != null:
+			radar.dragging = false
+
+
+func _on_preview_changed() -> void:
+	_update_yaw_label()
+	_sync_calibration_buttons()
 
 
 func set_head_yaw(radians: float) -> void:
-	live_yaw = radians
+	if is_finite(radians):
+		live_yaw = radians
 
 
 func snap_head_yaw(radians: float) -> void:
+	if not is_finite(radians):
+		return
 	live_yaw = radians
 	if radar != null:
 		radar.head_yaw = radians
@@ -288,15 +308,17 @@ func _process(delta: float) -> void:
 	if bus >= 0:
 		var db_l := AudioServer.get_bus_peak_volume_left_db(bus, 0)
 		var db_r := AudioServer.get_bus_peak_volume_right_db(bus, 0)
-		target_l = clampf((db_l + 54.0) / 48.0, 0.0, 1.0)
-		target_r = clampf((db_r + 54.0) / 48.0, 0.0, 1.0)
+		if is_finite(db_l):
+			target_l = clampf((db_l + 54.0) / 48.0, 0.0, 1.0)
+		if is_finite(db_r):
+			target_r = clampf((db_r + 54.0) / 48.0, 0.0, 1.0)
 	var rate := 1.0 - exp(-delta * 16.0)
 	var prev_l := radar.left_level
 	var prev_r := radar.right_level
 	var prev_yaw := radar.head_yaw
 	radar.left_level = lerpf(radar.left_level, target_l, rate)
 	radar.right_level = lerpf(radar.right_level, target_r, rate)
-	radar.head_yaw = lerpf(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
+	radar.head_yaw = lerp_angle(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
 	if absf(radar.left_level - prev_l) > 0.002 or absf(radar.right_level - prev_r) > 0.002 or absf(radar.head_yaw - prev_yaw) > 0.0005:
 		_update_yaw_label()
 		_sync_calibration_buttons()

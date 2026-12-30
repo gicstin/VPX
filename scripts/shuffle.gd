@@ -11,6 +11,7 @@ var history: Array[String] = []
 var cursor := -1
 var upcoming := ""
 var upcoming_queue: Array[String] = []
+var round_complete := false
 var rng := RandomNumberGenerator.new()
 
 
@@ -30,6 +31,7 @@ func sync(list: PackedStringArray, current: String) -> void:
 		cursor = -1
 		upcoming = ""
 		upcoming_queue.clear()
+		round_complete = false
 		_refill("")
 	if members.has(current):
 		visit(current)
@@ -65,6 +67,7 @@ func visit(path: String) -> void:
 	if history.size() > HISTORY_LIMIT + HISTORY_LIMIT / 4:
 		history = history.slice(history.size() - HISTORY_LIMIT)
 	cursor = history.size() - 1
+	round_complete = false
 	_take(path)
 	upcoming_queue.erase(path)
 	upcoming = upcoming_queue[0] if not upcoming_queue.is_empty() else ""
@@ -145,7 +148,7 @@ func peek_behind(count: int) -> Array[String]:
 
 
 func seen_count() -> int:
-	return items.size() - remaining.size()
+	return items.size() if round_complete else items.size() - remaining.size()
 
 
 func _refill(skip: String) -> void:
@@ -166,3 +169,5 @@ func _take(path: String) -> void:
 	slots[last] = slot
 	remaining.pop_back()
 	slots.erase(path)
+	if remaining.is_empty():
+		round_complete = true

@@ -94,6 +94,7 @@ static func build_media_rename(rows: VBoxContainer, ui: Control) -> void:
 	edit_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	edit_name.pressed.connect(func() -> void:
 		ui.keyboard_purpose = "rename_media"
+		ui.set_meta("_rename_keyboard_path", ui.player.current_path)
 		ui.keyboard.open("Edit proposed filename", ui.rename_name.text, "Keep format tags and extension"))
 	actions.add_child(edit_name)
 	var rename_button: Button = ui._action_button("Rename file", "format")
@@ -111,16 +112,29 @@ static func build_media_rename(rows: VBoxContainer, ui: Control) -> void:
 	undo.theme_type_variation = &"Button"
 	undo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	undo.pressed.connect(func() -> void:
+		undo.disabled = true
+		ui.rename_button.disabled = true
 		var result: Dictionary = await ui.media_rename.undo()
 		ui._refresh_rename()
+		undo.disabled = false
 		ui.rename_status.text = "Rename undone" if result["ok"] else result["error"])
 	actions.add_child(undo)
 	ui.rename_status = Rows.hint(rows, "")
 	rename_name.text_changed.connect(ui._validate_rename_name)
 	Rows.hint(rows, "Renames one local file and matching subtitle sidecars. Saved picture choices stay with the file; embedded metadata still takes precedence in other players.")
-	ui.player.opened.connect(func(_path: String) -> void: ui._refresh_rename())
+	ui.player.opened.connect(func(_path: String) -> void:
+		if ui._keyboard != null and ui._keyboard.visible and ui.keyboard_purpose == "rename_media" and ui.player.current_path != str(ui.get_meta("_rename_keyboard_path", "")):
+			ui._keyboard.close(false)
+		ui._refresh_rename())
 	Settings.changed.connect(ui._refresh_rename)
 	ui._refresh_rename()
+
+
+static func submit_rename_keyboard(ui: Control, text: String) -> void:
+	if ui.player.current_path != str(ui.get_meta("_rename_keyboard_path", "")):
+		return
+	ui.rename_name.text = text
+	ui._validate_rename_name(text)
 
 
 static func build_view_profiles(rows: VBoxContainer, ui: Control) -> void:
@@ -271,3 +285,26 @@ static func build_appearance(rows: VBoxContainer) -> void:
 	Rows.stepper(rows, "UI size", &"ui_size", 0.8, 1.25, 0.05, {"scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.stepper(rows, "Text size", &"text_size", 1.0, 1.5, 0.1, {"scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.hint(rows, "UI size enlarges controls on desktop and the menu in VR. Text size adjusts interface labels independently. Both are saved globally; subtitles keep their own size.")
+
+
+static func refresh_source_labels(ui: Control) -> void:
+	var hit := VpxTheme.min_hit()
+	for i in ui.source_buttons.size():
+		var named: bool = not ui.source_compact or i == Settings.library_source
+		ui.source_buttons[i].text = ui.SOURCES[i][0] if named else ""
+		ui.source_buttons[i].custom_minimum_size = Vector2(0.0 if named else float(hit), hit)
+	var narrow: bool = ui.accessibility_size.x > 0.0 and ui.accessibility_size.x < 1100.0
+	var vr := VpxTheme.is_vr()
+	ui.sort_button.text = "" if ui.source_compact and narrow else ui.SORTS[clampi(Settings.library_sort, 0, ui.SORTS.size() - 1)]
+	var sort_compact := hit + (28 if narrow else (126 if vr else (144 if Settings.text_size > 1.2 else 118)))
+	var items := [
+		[ui.sort_button, sort_compact, 180 if vr else 156, "Sort: ", ui.SORTS, Settings.library_sort],
+		[ui.filter_option, hit + (54 if vr else 50), 124 if vr else 108, "Filter: ", ui.FILTERS, Settings.library_filter],
+		[ui.rating_filter_option, hit + (78 if vr else 96), 128 if vr else 120, "Rating: ", ui.RATING_FILTERS, Settings.library_min_rating],
+	]
+	for item in items:
+		if item[0] != null:
+			item[0].text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			item[0].custom_minimum_size = Vector2(item[1] if ui.source_compact else item[2], hit)
+			Tooltips.set_text(item[0], item[3] + item[4][clampi(item[5], 0, item[4].size() - 1)])
+	ui.clock_label.visible = not ui.source_compact

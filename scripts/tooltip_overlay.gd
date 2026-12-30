@@ -54,6 +54,7 @@ func _process(delta: float) -> void:
 			_clear()
 		return
 	if viewport is Window and (not viewport.visible or not viewport.has_focus()):
+		pointer_position = Vector2(-1, -1)
 		if panel.visible or source != null:
 			_clear()
 		return
@@ -77,7 +78,9 @@ func _process(delta: float) -> void:
 	var tips := _tooltips if is_instance_valid(_tooltips) else get_node_or_null("/root/Tooltips")
 	while is_instance_valid(hovered) and hovered.is_visible_in_tree():
 		if tips != null:
-			next_text = tips.get_text(hovered, hovered.get_global_transform_with_canvas().affine_inverse() * cursor).strip_edges()
+			var xform := hovered.get_global_transform_with_canvas()
+			var local_cursor := xform.affine_inverse() * cursor if absf(xform.determinant()) > 1e-6 else Vector2.ZERO
+			next_text = tips.get_text(hovered, local_cursor).strip_edges()
 		if not next_text.is_empty():
 			next_source = hovered
 			break
@@ -143,7 +146,7 @@ func _show_tooltip() -> void:
 		label.text = source.tr(text)
 		var font := panel.theme.get_font("font", "TooltipLabel")
 		var font_size := panel.theme.get_font_size("font_size", "TooltipLabel")
-		width = minf(width, font.get_multiline_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x)
+		width = minf(width, ceilf(font.get_multiline_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x))
 		label.custom_minimum_size.x = width
 		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		label.max_lines_visible = maxi(1, floori(available.y / font.get_height(font_size)))

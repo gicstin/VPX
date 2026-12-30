@@ -404,7 +404,7 @@ func _check_music_visualizer_paused() -> void:
 
 func _check_mini_player_source() -> void:
 	var src := FileAccess.get_file_as_string("res://scripts/mini_player.gd")
-	check(src.contains("radial_menu.cancel_wheel()") and not src.contains("radial_menu.cancel()"), "mini_player calls radial_menu.cancel_wheel()")
+	check((src.contains("radial_menu.cancel_wheel()") or src.contains("rm.cancel_wheel()")) and not src.contains("radial_menu.cancel()") and not src.contains("rm.cancel()"), "mini_player calls cancel_wheel() on radial menu")
 
 
 func _check_desktop_controllers_hidden() -> void:

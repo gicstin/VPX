@@ -23,10 +23,16 @@ static func build_gallery(picker: Control, tile_class: Script) -> void:
 	grid.add_theme_constant_override("v_separation", VpxTheme.gap_inner())
 	picker._grid = grid
 
+	var scene_pad := MarginContainer.new()
+	scene_pad.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for side in ["left", "top", "right", "bottom"]:
+		scene_pad.add_theme_constant_override("margin_" + side, VpxTheme.FOCUS_ROOM)
+	gallery.add_child(scene_pad)
+
 	var scene_list := VBoxContainer.new()
 	scene_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scene_list.add_theme_constant_override("separation", VpxTheme.gap_group())
-	gallery.add_child(scene_list)
+	scene_pad.add_child(scene_list)
 	picker._scene_list = scene_list
 
 	var mix_controls := VBoxContainer.new()
@@ -364,11 +370,13 @@ static func pull_controls(picker: Control) -> void:
 	for entry in picker._adjustment_rows:
 		var key: StringName = entry["key"]
 		var slider: HSlider = entry["slider"]
+		var val := float(Settings.get(key))
+		slider.set_block_signals(true)
 		if key == &"visualizer_sync":
 			slider.max_value = Settings.visualizer_advance_limit()
-		var val := float(Settings.get(key))
 		if not is_equal_approx(slider.value, val):
 			slider.set_value_no_signal(val)
+		slider.set_block_signals(false)
 		var txt := "%d%s" % [roundi(slider.value * float(entry["scale"])), str(entry["suffix"])]
 		var value_label: Label = entry["value"]
 		if value_label.text != txt:

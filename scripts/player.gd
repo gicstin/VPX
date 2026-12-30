@@ -166,8 +166,7 @@ func _notification(what: int) -> void:
 			video.cancel_open()
 		if playback != null:
 			playback.cancel_io()
-		for loader in ([image_loader] if image_loader != null else []) + discarded_loaders:
-			loader.abort()
+		panorama_cache.abort_all(self)
 		for task in source_tasks:
 			WorkerThreadPool.wait_for_task_completion(task)
 		source_tasks.clear()
@@ -185,16 +184,17 @@ func _update_radio_metadata(delta: float) -> void:
 
 
 func remember_position() -> void:
-	if not music_path.is_empty() and playback != null:
-		Settings.remember_position(music_path, 0.0, 0.0)
-		if image != null or image_loader != null:
-			return
+	if not music_path.is_empty():
+		if playback != null:
+			Settings.remember_position(music_path, 0.0, 0.0)
+		return
 	if current_path.is_empty() or is_image():
 		return
 	if _is_audio_item(current_path) or bool(stream_metadata.get("audio_only", false)):
 		Settings.remember_position(current_path, 0.0, 0.0)
 		return
-	Settings.remember_position(current_path, stream_position, get_stream_length())
+	if can_seek():
+		Settings.remember_position(current_path, stream_position, get_stream_length())
 
 
 func _is_audio_item(path: String) -> bool:
@@ -203,6 +203,9 @@ func _is_audio_item(path: String) -> bool:
 
 func _on_finished() -> void:
 	if replacing_stream:
+		return
+	if loop_b > loop_a and loop_a >= 0.0 and can_seek():
+		seek_to(loop_a, false)
 		return
 	watch_history.sample(get_stream_length(), get_stream_length(), true, _audio_only_playing())
 	if not music_path.is_empty() and (image != null or image_loader != null):
@@ -239,7 +242,7 @@ static func guess_format(path: String, aspect: float, metadata := {}) -> Diction
 
 
 static func format_label(projection: int, stereo: int) -> String:
-	var stereo_name := "" if stereo == Settings.Stereo.MONO else (" 3D" if projection != Settings.ProjectionMode.FLAT else (" SBS" if stereo == Settings.Stereo.SIDE_BY_SIDE else " OU"))
+	var stereo_name := "" if stereo == Settings.Stereo.MONO else (" SBS" if stereo == Settings.Stereo.SIDE_BY_SIDE else " OU")
 	match projection:
 		Settings.ProjectionMode.EQUIRECT_360:
 			return "360°" + stereo_name
@@ -264,7 +267,7 @@ static func resolution_label(width: int, height: int) -> String:
 
 func detect_format(path: String) -> void:
 	var format := FormatDetector.guess_format(path, aspect_ratio(), stream_metadata if not is_image() else {}, source_title)
-	var alpha := Settings.AlphaMask.PACKED_CORNERS if format["alpha"] else int(Library.get_pref(path, ALPHA_PROBE_KEY, Settings.AlphaMask.NONE))
+	var alpha := Settings.AlphaMask.NONE if is_image() else (Settings.AlphaMask.PACKED_CORNERS if format["alpha"] else int(Library.get_pref(path, ALPHA_PROBE_KEY, Settings.AlphaMask.NONE)))
 	if alpha not in [Settings.AlphaMask.NONE, Settings.AlphaMask.PACKED_CORNERS, Settings.AlphaMask.STACKED_BELOW]:
 		alpha = Settings.AlphaMask.NONE
 	if not format["tagged"] and alpha == Settings.AlphaMask.NONE and Settings.restore_session_format():
@@ -358,6 +361,11 @@ func open(path: String, options := {}) -> bool:
 		if image != null:
 			current_path = image_path
 			Settings.format_path = image_path
+		elif not music_path.is_empty():
+			current_path = music_path
+			music_path = ""
+			Settings.format_path = current_path
+			music_changed.emit()
 		var remote := path.contains("://") and not path.begins_with("sacd://")
 		if not remote and PanoramaFiles.is_image(path):
 			_fail_load("image", "Could not open this image. It may be damaged or use an unsupported format.", load_error)
@@ -394,19 +402,13 @@ func cancel_open() -> void:
 		opening_stream.cancel_open()
 		discarded_streams.append(opening_stream)
 		opening_stream = null
-	if is_instance_valid(image_request):
-		image_request.cancel_request()
-		image_request.queue_free()
-		image_request = null
+	PanoramaCache.cancel_image_request(self)
 	_discard_loader()
 	if not preparing and playback != null and (music_path == load_state.get("path", "") or (current_path == load_state.get("path", "") and not PanoramaFiles.is_image(current_path))):
-		_retire_stream()
-		stop()
-		stream = null
-		playback = null
-		playback_state.clear()
+		PanoramaCache.stop_stream(self)
 		current_path = ""
 		music_path = ""
+		if image == null: Settings.format_path = ""
 		music_changed.emit()
 	if image != null:
 		current_path = image_path
@@ -443,7 +445,6 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		Settings.remember_position(path, 0.0, 0.0)
 	var keep_music := _audio_only_playing()
 	var picture := image != null or image_loader != null
-	source_title = str(options.get("title", ""))
 	if not fast_image:
 		Library.mark_played(path)
 		if not PanoramaFiles.is_image(path) and not path.contains("://") and path.get_extension().to_lower() != "iso":
@@ -456,11 +457,16 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		cube_padding = 0.0
 		if _auto_crop != null: _auto_crop.cancel()
 		auto_cropped = false
+		var prev_title := source_title
+		source_title = str(options.get("title", ""))
 		_load_stage("Decoding image…")
 		_open_image(path, keep_music, source_info)
 		while serial == open_serial and image_loader != null:
 			await get_tree().process_frame
-		return serial == open_serial and load_error.is_empty() and image != null
+		var img_ok := serial == open_serial and load_error.is_empty() and image != null
+		if not img_ok and serial == open_serial:
+			source_title = prev_title if keep_music or image != null else ""
+		return img_ok
 	if picture and (_is_audio_item(path) or bool(options.get("audio_only", false))):
 		return await _play_with_picture(path, options, serial, source_info)
 	_apply_decode_mode(bool(options.get("software", false)))
@@ -468,35 +474,31 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	if not await _prepare_stream(video, serial):
 		return false
 	Settings.format_path = ""
-	stream_metadata = {}
 	content_rotation = Basis.IDENTITY
 	cube_padding = 0.0
 	if _auto_crop != null: _auto_crop.cancel()
 	auto_cropped = false
+	var had_music := not music_path.is_empty()
 	music_path = ""
 	_close_image()
-	tracks.reset()
+	PanoramaCache.reset_stream_state(self)
 	_load_stage("Starting decoder…")
 	Log.info("open %s (decode mode %d)" % [path, Settings.decode_mode])
 	replacing_stream = true
 	_retire_stream()
 	playback = null
 	playback_state.clear()
-	frame_info = {}
-	video_fps = 0.0
-	probe_wanted = false
 	stream = video
 	replacing_stream = false
 	current_path = path
 	watch_history.begin(path)
 	file_bytes = int(source_info.get("bytes", 0))
-	chapters = []
-	clear_loop()
 	play()
 	if not is_playing():
 		Log.warn("cannot play %s" % path)
 		push_warning("Cannot play %s" % path)
-		stream = null; playback = null; current_path = ""
+		stream = null; playback = null; current_path = ""; source_title = ""; watch_history.begin("")
+		if had_music: music_changed.emit()
 		return false
 	playback = video.get_playback()
 	apply_priority()
@@ -521,10 +523,12 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 	elif texture == null and not is_audio_only:
 		Log.warn("no video texture after waiting")
 		_fail_load("decode", "The video did not produce a picture. Try software decoding or another file.", "No decoded video frame arrived within %d seconds." % (TEXTURE_WAIT_MSEC / 1000))
-		stop()
-		stream = null; playback = null; current_path = ""
+		PanoramaCache.stop_stream(self)
+		current_path = ""
+		if had_music: music_changed.emit()
 		return false
-	tracks.load_for(path, playback, source_info.get("subtitles", []))
+	source_title = str(options.get("title", ""))
+	tracks.load_for(path, playback, source_info.get("subtitles", null))
 	chapters = playback.get_chapters() if playback != null else []
 	_apply_content_metadata()
 	if playback != null:
@@ -1019,7 +1023,7 @@ func step_mark(direction: int) -> bool:
 				target = times[i]
 				break
 		if target < 0.0:
-			target = 0.0
+			target = float(times[0]) if not marker_filter.is_empty() else 0.0
 	if target < 0.0:
 		return false
 	seek_to(target)
@@ -1041,7 +1045,7 @@ func chapter_title(index: int) -> String:
 
 
 func set_loop_point() -> void:
-	if current_path.is_empty() or is_image():
+	if current_path.is_empty() or is_image() or not can_seek():
 		return
 	if loop_a < 0.0 or loop_b >= 0.0:
 		loop_a = stream_position
@@ -1144,9 +1148,8 @@ func stop_music() -> void:
 	playback = null
 	playback_state.clear()
 	replacing_stream = false
-	tracks.reset()
-	chapters = []
-	clear_loop()
+	PanoramaCache.reset_stream_state(self)
+	clear_marker_filter()
 	music_changed.emit()
 
 
@@ -1183,7 +1186,7 @@ func _play_with_picture(path: String, options: Dictionary, serial: int, source_i
 	if not is_playing():
 		Log.warn("cannot play %s" % path)
 		push_warning("Cannot play %s" % path)
-		music_path = ""
+		stream = null; watch_history.begin(""); music_path = ""
 		music_changed.emit()
 		return false
 	playback = video.get_playback()
@@ -1193,6 +1196,7 @@ func _play_with_picture(path: String, options: Dictionary, serial: int, source_i
 	await _texture_ready(serial)
 	if serial != open_serial:
 		return false
+	source_title = str(options.get("title", ""))
 	if playback != null:
 		tracks.load_for(path, playback, source_info.get("subtitles", []))
 		frame_info = playback.get_frame_info()
@@ -1502,24 +1506,26 @@ func _monitor_stream(delta: float) -> void:
 				load_state = playback_state.duplicate(true)
 				load_changed.emit(load_state.duplicate(true))
 		return
+	var fail_details := ""
 	if int(progress.get("error", 0)) != 0:
+		fail_details = "The media decoder could not read more data (error %s)." % progress["error"]
+	else:
+		stall_seconds += delta
+		if stall_seconds >= 30.0:
+			fail_details = "No video frames or audio samples arrived for 30 seconds."
+		elif stall_seconds >= 3.0 and (playback_state.get("status") != "buffering" or load_state.get("path") != playback_state["path"] or load_state.get("status") != "buffering"):
+			playback_state["options"]["start_time"] = position
+			playback_state["status"] = "buffering"
+			load_state = playback_state.duplicate(true)
+			load_changed.emit(load_state.duplicate(true))
+	if not fail_details.is_empty():
 		remember_position()
 		playback_state["status"] = "failed"
 		load_state = playback_state.duplicate(true)
-		_fail_load("connection", "This stream stopped responding. Check the connection, then retry.", "The media decoder could not read more data (error %s)." % progress["error"])
-		playback.cancel_io()
+		_fail_load("connection", "This stream stopped responding. Check the connection, then retry.", fail_details)
+		_retire_stream()
 		stop()
-		return
-	stall_seconds += delta
-	if stall_seconds >= 30.0:
-		remember_position()
-		playback_state["status"] = "failed"
-		load_state = playback_state.duplicate(true)
-		_fail_load("connection", "This stream stopped responding. Check the connection, then retry.", "No video frames or audio samples arrived for 30 seconds.")
-		playback.cancel_io()
-		stop()
-	elif stall_seconds >= 3.0 and (playback_state.get("status") != "buffering" or load_state.get("path") != playback_state["path"] or load_state.get("status") != "buffering"):
-		playback_state["options"]["start_time"] = position
-		playback_state["status"] = "buffering"
-		load_state = playback_state.duplicate(true)
-		load_changed.emit(load_state.duplicate(true))
+		stream = null; playback = null
+		PanoramaCache.reset_stream_state(self)
+		var had_music := not music_path.is_empty(); music_path = ""
+		if had_music: music_changed.emit()

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from run_check import isolated_environment
+from run_check import dp2_placement, isolated_environment
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +32,14 @@ class PipelinePerformanceTests(unittest.TestCase):
             command = [godot, "--headless", "--path", str(ROOT), "--xr-mode", "off", "--audio-driver", "Dummy", "--script", "res://packaging/checks/pipeline_performance.gd", "--", str(report_path)]
             if not headless:
                 command.remove("--headless")
+                screen, pos = dp2_placement()
+                prefix = []
+                if screen is not None:
+                    prefix.extend(["--screen", str(screen)])
+                if pos is not None:
+                    prefix.extend(["--position", f"{pos[0]},{pos[1]}"])
+                if prefix:
+                    command = [godot, *prefix, *command[1:]]
             result = subprocess.run(command, env=isolated_environment(directory), capture_output=True, text=True, timeout=45)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)

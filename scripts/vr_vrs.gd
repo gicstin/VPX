@@ -33,12 +33,11 @@ static func radial_texture() -> ImageTexture:
 static func apply(vp: Viewport, xr_interface: XRInterface = null) -> void:
 	if vp == null:
 		return
-	if xr_interface != null and xr_interface.has_method("is_foveation_supported") and bool(xr_interface.call("is_foveation_supported")):
+	if vp.use_xr and xr_interface != null and xr_interface.has_method("is_foveation_supported") and bool(xr_interface.call("is_foveation_supported")):
 		xr_interface.set("foveation_level", 2)
 		xr_interface.set("foveation_dynamic", true)
-		if vp.use_xr:
-			vp.vrs_mode = Viewport.VRS_XR
-			return
+		vp.vrs_mode = Viewport.VRS_XR
+		return
 	if vp.use_xr and not OS.has_environment("VPX_VRS_TEXTURE"):
 		disable(vp)
 		return
@@ -54,7 +53,7 @@ static func disable(vp: Viewport) -> void:
 
 
 static func preferred_refresh_rate(xr_interface: XRInterface, player: VPXPlayer, video_fps: float, tolerance: float) -> float:
-	if not Settings.match_refresh_rate or video_fps < 1.0 or xr_interface == null or not xr_interface.has_method("get_available_display_refresh_rates"):
+	if not Settings.match_refresh_rate or not is_finite(video_fps) or video_fps < 1.0 or xr_interface == null or not xr_interface.has_method("get_available_display_refresh_rates"):
 		return 0.0
 	var current: float = xr_interface.get_display_refresh_rate()
 	var tex := player.get_video_texture() if player != null else null
@@ -66,7 +65,7 @@ static func preferred_refresh_rate(xr_interface: XRInterface, player: VPXPlayer,
 		if high_res and r > 95.0 and current > 0.0 and current <= 95.0:
 			continue
 		var ratio: float = r / video_fps
-		if absf(ratio - roundf(ratio)) > tolerance * ratio or ratio < 0.98:
+		if not is_finite(ratio) or absf(ratio - roundf(ratio)) > tolerance * ratio or ratio < 0.98:
 			continue
 		if best <= 0.0 or r < best:
 			best = r

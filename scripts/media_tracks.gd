@@ -37,6 +37,13 @@ func _process(_delta: float) -> void:
 			subtitle_tasks.remove_at(i)
 
 
+func _exit_tree() -> void:
+	subtitle_serial += 1
+	for task in subtitle_tasks:
+		WorkerThreadPool.wait_for_task_completion(task)
+	subtitle_tasks.clear()
+
+
 func reset() -> void:
 	subtitle_serial += 1
 	playback = null
@@ -82,7 +89,7 @@ func load_for(file_path: String, video_playback: FFmpegVideoStreamPlayback, exte
 
 
 func add_external_file(file_path: String, select_after := true) -> bool:
-	if file_path.get_extension().to_lower() not in SUBTITLE_EXTENSIONS:
+	if file_path.get_extension().to_lower() not in SUBTITLE_EXTENSIONS or not FileAccess.file_exists(file_path):
 		return false
 	var track := _external_track(file_path, file_path.get_file())
 	if not _has_external_path(file_path):
@@ -288,7 +295,8 @@ func select_subtitle(choice: int, remember := true) -> void:
 		source = playback.get_subtitles()
 		if remember:
 			var player := get_parent() as VideoStreamPlayer
-			player.stream_position = player.stream_position
+			if player != null and player.has_method("can_seek") and player.has_method("is_live") and bool(player.call("can_seek")) and not bool(player.call("is_live")):
+				player.stream_position = player.stream_position
 	elif track.get("kind", "") == "external":
 		_load_external(track["path"], subtitle_serial)
 	if remember and not path.is_empty():
@@ -377,8 +385,13 @@ func _load_external(file_path: String, serial: int) -> void:
 	var task := WorkerThreadPool.add_task(func() -> void: loaded.load_file(file_path))
 	var deadline := Time.get_ticks_msec() + 15000
 	while not WorkerThreadPool.is_task_completed(task):
-		if serial != subtitle_serial or Time.get_ticks_msec() >= deadline:
+		if serial != subtitle_serial:
 			subtitle_tasks.append(task)
+			return
+		if Time.get_ticks_msec() >= deadline:
+			subtitle_tasks.append(task)
+			Log.warn("subtitle file %s timed out" % file_path.get_file())
+			changed.emit()
 			return
 		await get_tree().process_frame
 	WorkerThreadPool.wait_for_task_completion(task)
@@ -442,9 +455,19 @@ static func _external_track(file_path: String, tail: String) -> Dictionary:
 	var language := ""
 	var forced := false
 	var hearing := false
+	var has_other_language := false
+	for token in tokens:
+		if token != "hi" and token not in FORCED_TAGS and token not in SDH_TAGS and Languages.index_of(token) >= 0:
+			has_other_language = true
+			break
 	for token in tokens:
 		if token in FORCED_TAGS:
 			forced = true
+		elif token == "hi":
+			if not language.is_empty() or has_other_language:
+				hearing = true
+			else:
+				language = token
 		elif token in SDH_TAGS:
 			hearing = true
 		elif language.is_empty() and Languages.index_of(token) >= 0:

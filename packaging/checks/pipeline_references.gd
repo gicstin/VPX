@@ -88,11 +88,13 @@ class ReferenceStereo extends StereoImage:
 		var side := 0.0
 		var total := 0.0
 		var pan_sum := 0.0
+		var max_level := 0.0
 		for band in BANDS:
 			var left := sqrt(_power(left_levels[band]))
 			var right := sqrt(_power(right_levels[band]))
 			side += absf(right - left)
 			total += right + left
+			max_level = maxf(max_level, levels[band])
 			var weight := _weight(levels[band])
 			band_ring.row[band] = Color(pans[band], levels[band], left_levels[band], right_levels[band])
 			if weight <= 0.0:
@@ -114,7 +116,7 @@ class ReferenceStereo extends StereoImage:
 		for i in SLOTS:
 			var slot := slots[i]
 			source_ring.row[i] = Color(slot.pan, slot.band, slot.level, slot.hue)
-		correlation_ring.row[0] = Color(correlation, maxf(channel_balance.x, channel_balance.y), 0.0, 0.0)
+		correlation_ring.row[0] = Color(correlation, maxf(maxf(channel_balance.x, channel_balance.y), max_level), 0.0, 0.0)
 		correlation_ring.write()
 		band_ring.write()
 		field_ring.write()

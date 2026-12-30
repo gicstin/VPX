@@ -34,6 +34,9 @@ var button_rects := {}
 var _icons := {}
 var _icon_accent := Color(0, 0, 0, 0)
 var _caret_pts := PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
+var _pill_box := StyleBoxFlat.new()
+static var _cursor_styles := {}
+static var _cursor_accent := Color(0, 0, 0, 0)
 
 
 func _init() -> void:
@@ -158,12 +161,44 @@ static func hint_state(feedback: String, fine: bool, cancel_zone: bool, is_pinne
 
 
 static func cursor_style(bookmark := false) -> StyleBoxFlat:
+	var key := 1 if bookmark else 0
+	if not _cursor_accent.is_equal_approx(VpxTheme.ACCENT):
+		_cursor_styles.clear()
+		_cursor_accent = VpxTheme.ACCENT
+	var cached: StyleBoxFlat = _cursor_styles.get(key)
+	var border_col := VpxTheme.FAVORITE if bookmark else VpxTheme.ACCENT_HOVER
+	if cached != null and cached.bg_color == VpxTheme.TEXT and cached.border_color == border_col:
+		return cached
 	var style := StyleBoxFlat.new()
 	style.bg_color = VpxTheme.TEXT
-	style.border_color = VpxTheme.FAVORITE if bookmark else VpxTheme.ACCENT_HOVER
+	style.border_color = border_col
 	style.set_border_width_all(3)
 	style.set_corner_radius_all(11)
+	_cursor_styles[key] = style
 	return style
+
+
+func sync_hover(p_hover_time: float, p_cursor_x: float, p_snapped: bool, p_snapped_bm: bool, p_caret_vis: bool, p_caret_top_y: float) -> bool:
+	var changed := (
+		not is_equal_approx(hover_time, p_hover_time)
+		or not is_equal_approx(cursor_x, p_cursor_x)
+		or snapped != p_snapped
+		or snapped_bookmark != p_snapped_bm
+		or caret_visible != p_caret_vis
+		or not is_equal_approx(caret_x, p_cursor_x)
+		or not is_equal_approx(caret_top_y, p_caret_top_y)
+	)
+	if not changed:
+		return false
+	hover_time = p_hover_time
+	cursor_x = p_cursor_x
+	snapped = p_snapped
+	snapped_bookmark = p_snapped_bm
+	caret_visible = p_caret_vis
+	caret_x = p_cursor_x
+	caret_top_y = p_caret_top_y
+	queue_redraw()
+	return true
 
 
 static func make_label(pos: Vector2, sz: Vector2, font_size: int, col: Color, font: FontVariation = null) -> Label:
@@ -201,14 +236,16 @@ func _time_x(t: float) -> float:
 
 
 func _draw_pill(rect: Rect2, color: Color, radius: float, border_color := Color(0, 0, 0, 0), border_w := 0.0) -> void:
-	var box := StyleBoxFlat.new()
-	box.bg_color = color
+	_pill_box.bg_color = color
 	var r := int(roundf(minf(radius, minf(rect.size.x, rect.size.y) * 0.5)))
-	box.set_corner_radius_all(r)
+	_pill_box.set_corner_radius_all(r)
 	if border_w > 0.0 and border_color.a > 0.001:
-		box.border_color = border_color
-		box.set_border_width_all(int(roundf(border_w)))
-	draw_style_box(box, rect)
+		_pill_box.border_color = border_color
+		_pill_box.set_border_width_all(int(roundf(border_w)))
+	else:
+		_pill_box.border_color = Color(0, 0, 0, 0)
+		_pill_box.set_border_width_all(0)
+	draw_style_box(_pill_box, rect)
 
 
 func _draw() -> void:
@@ -233,12 +270,14 @@ func _draw() -> void:
 			for seg: Dictionary in filter_segments:
 				var sx0 := _time_x(float(seg["start"]))
 				var sx1 := _time_x(float(seg["end"]))
-				_draw_pill(Rect2(sx0, track_rect.position.y, maxf(sx1 - sx0, 4.0), track_h), Color(VpxTheme.FAVORITE, 0.28), radius)
+				var sw := maxf(sx1 - sx0, 4.0)
+				_draw_pill(Rect2(minf(sx0, track_rect.end.x - sw), track_rect.position.y, sw, track_h), Color(VpxTheme.FAVORITE, 0.28), radius)
 		if loop_range.x >= 0.0:
 			var le := loop_range.y if loop_range.y >= 0.0 else loop_range.x
 			var lx0 := _time_x(loop_range.x)
 			var lx1 := _time_x(le)
-			_draw_pill(Rect2(lx0, track_rect.position.y, maxf(lx1 - lx0, 4.0), track_h), Color(VpxTheme.ACCENT, 0.32), radius)
+			var lw := maxf(lx1 - lx0, 4.0)
+			_draw_pill(Rect2(minf(lx0, track_rect.end.x - lw), track_rect.position.y, lw, track_h), Color(VpxTheme.ACCENT, 0.32), radius)
 
 		var play_x := _time_x(current_time)
 		var played_w := play_x - track_rect.position.x
@@ -253,7 +292,8 @@ func _draw() -> void:
 			if x1 - x0 > 1.5:
 				var forward := target_x >= play_x
 				var delta_col := VpxTheme.ACCENT_HOVER if forward else VpxTheme.ACCENT.lerp(VpxTheme.TEXT, 0.25)
-				_draw_pill(Rect2(x0, track_rect.position.y, maxf(x1 - x0, 4.0), track_h), Color(delta_col, 0.92), radius)
+				var dw := maxf(x1 - x0, 4.0)
+				_draw_pill(Rect2(minf(x0, track_rect.end.x - dw), track_rect.position.y, dw, track_h), Color(delta_col, 0.92), radius)
 			draw_circle(Vector2(play_x, bar_center_y), 4.5, Color(VpxTheme.TEXT, 0.85))
 			if fine_weight > 0.02:
 				_draw_fine_ruler(target_x)

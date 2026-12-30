@@ -37,8 +37,9 @@ func _ready() -> void:
 	if interactive:
 		set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_exited.connect(func() -> void:
-		if hovered >= 0.0:
+		if hovered >= 0.0 or hovered_bookmark:
 			hovered = -1.0
+			hovered_bookmark = false
 			queue_redraw())
 
 
@@ -183,7 +184,7 @@ func snap_at(point: Vector2) -> Dictionary:
 		time = auto_at(point)
 	if time < 0.0:
 		time = scene_at(point)
-	if time < 0.0 and hovered >= 0.0 and _in_band(point) and absf(point.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
+	if time < 0.0 and hovered >= 0.0 and _in_band(point) and not _on_handle(point) and absf(point.x - _x(hovered)) <= _grab(hovered_bookmark) + STICKY_PAD * _grab_scale():
 		time = hovered
 		bookmark = hovered if hovered_bookmark else -1.0
 	return {"time": time, "bookmark": bookmark >= 0.0}
@@ -199,8 +200,9 @@ func _gui_input(event: InputEvent) -> void:
 	var time: float = float(snap.time)
 	var is_bookmark: bool = bool(snap.bookmark)
 	if time < 0.0:
-		if hovered >= 0.0:
+		if hovered >= 0.0 or hovered_bookmark:
 			hovered = -1.0
+			hovered_bookmark = false
 			queue_redraw()
 		return
 	if event is InputEventMouseMotion:
@@ -265,7 +267,7 @@ func _has_mark(time: float, is_bookmark: bool) -> bool:
 
 
 func _x(time: float) -> float:
-	return inset + clampf(time / maxf(length, 0.001), 0.0, 1.0) * (size.x - inset * 2.0)
+	return inset + clampf(time / maxf(length, 0.001), 0.0, 1.0) * maxf(size.x - inset * 2.0, 0.0)
 
 
 func _hovering(time: float, bookmark: bool) -> bool:
@@ -273,7 +275,7 @@ func _hovering(time: float, bookmark: bool) -> bool:
 
 
 func _draw() -> void:
-	if length <= 0.0:
+	if not is_finite(length) or length <= 0.0:
 		return
 	var middle := _row_height() * 0.5
 	if not filter_segments.is_empty():
@@ -293,6 +295,8 @@ func _draw() -> void:
 		var active := _hovering(start, false)
 		_tick(start, VpxTheme.ACCENT_HOVER if active else VpxTheme.TEXT, 7.0 if active else TICK_WIDTH)
 	for time: float in bookmarks:
+		if not is_finite(time) or time < 0.0:
+			continue
 		var x := _x(time)
 		var half := PIN_HOVER_HALF if _hovering(time, true) else PIN_HALF
 		_tri_pts[0] = Vector2(x - half, middle - TICK_HEIGHT)
@@ -318,6 +322,8 @@ func _draw() -> void:
 		draw_colored_polygon(_tri_pts, color)
 	var dot_y := minf(lane + 9.0, _row_height() - 2.0)
 	for time: float in scenes:
+		if not is_finite(time) or time < 0.0:
+			continue
 		draw_circle(Vector2(_x(time), dot_y), 1.5, VpxTheme.FAINT)
 
 

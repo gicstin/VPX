@@ -21,6 +21,10 @@ var _task_id := -1
 var _cancel_flag := [false]
 
 
+func _ready() -> void:
+	set_process(false)
+
+
 func _exit_tree() -> void:
 	cancel()
 
@@ -29,10 +33,17 @@ func request(path: String, stereo: int, length: float) -> void:
 	cancel()
 	var cached: Variant = Library.get_pref(path, PREF_KEY)
 	if cached is Dictionary and int(cached.get("stereo", -1)) == stereo:
-		var values: Array = cached.get("rect", [])
-		if values.size() == 4:
-			detected.emit(path, stereo, Vector4(values[0], values[1], values[2], values[3]))
-			return
+		var raw_rect: Variant = cached.get("rect", [])
+		if raw_rect is Array and raw_rect.size() == 4:
+			var values: Array = raw_rect
+			var all_finite := true
+			for item: Variant in values:
+				if not (item is int or item is float) or not is_finite(float(item)):
+					all_finite = false
+					break
+			if all_finite:
+				detected.emit(path, stereo, Vector4(float(values[0]), float(values[1]), float(values[2]), float(values[3])))
+				return
 	if length <= 1.0:
 		return
 	job_serial += 1
@@ -63,12 +74,15 @@ func request(path: String, stereo: int, length: float) -> void:
 	pid = Shell.spawn(SCRIPT % [NICE, FRAMES_PER_POINT], [path, output, " ".join(time_strings), pre])
 	if pid <= 0:
 		pid = -1
+		set_process(false)
 		return
 	job = {"path": path, "stereo": stereo, "output": output, "started": Time.get_ticks_msec()}
+	set_process(true)
 	Log.info("auto crop: scanning %s" % path.get_file())
 
 
 func cancel() -> void:
+	job_serial += 1
 	_cancel_flag[0] = true
 	if _task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(_task_id)
@@ -80,6 +94,7 @@ func cancel() -> void:
 		DirAccess.remove_absolute(output)
 	pid = -1
 	job = {}
+	set_process(false)
 
 
 func _on_native_done(serial: int, path: String, stereo: int, rect: Vector4) -> void:
@@ -196,12 +211,14 @@ static func _scan_native(path: String, stereo: int, times: PackedFloat64Array, c
 
 func _process(_delta: float) -> void:
 	if pid <= 0:
+		set_process(false)
 		return
 	if OS.is_process_running(pid):
 		if Time.get_ticks_msec() - int(job["started"]) > JOB_TIMEOUT_MSEC:
 			cancel()
 		return
 	pid = -1
+	set_process(false)
 	var finished := job
 	job = {}
 	var text := FileAccess.get_file_as_string(finished["output"])

@@ -199,6 +199,7 @@ static func _refresh_themes() -> void:
 		accent_helper.merge_blocked(theme, fresh)
 		live.append(reference)
 	themes = live
+	accent_boxes.assign(accent_boxes.filter(func(entry: Array) -> bool: return (entry[0] as WeakRef).get_ref() != null))
 
 
 static func _refresh_profile_tree(node: Node) -> void:
@@ -243,7 +244,10 @@ static func set_accent(color: Color) -> void:
 		var box := (entry[0] as WeakRef).get_ref() as StyleBoxFlat
 		if box == null:
 			continue
+		var prev := box.is_blocking_signals()
+		box.set_block_signals(true)
 		box.bg_color = accent_tone(entry[1])
+		box.set_block_signals(prev)
 		boxes.append(entry)
 	accent_boxes = boxes
 
@@ -516,21 +520,41 @@ static func scroll_fade(scroll: ScrollContainer, reserve := 0.0, color := BACKGR
 	scroll.get_v_scroll_bar().value_changed.connect(func(_value: float) -> void: refresh.call())
 	scroll.resized.connect(refresh)
 	scroll.visibility_changed.connect(refresh)
-	var clear_fades := func(control: Control) -> void:
-		if not is_instance_valid(control) or not scroll.is_ancestor_of(control):
+	scroll.item_rect_changed.connect(refresh)
+	scroll.tree_exiting.connect(func() -> void:
+		for fade in fades:
+			if is_instance_valid(fade):
+				fade.visible = false
+				if scroll.is_queued_for_deletion():
+					fade.queue_free())
+	var scroll_ref: WeakRef = weakref(scroll)
+	var fade_refs: Array[WeakRef] = [weakref(fades[0]), weakref(fades[1])]
+	var clear_fades := func(control_ref: WeakRef) -> void:
+		var s: ScrollContainer = scroll_ref.get_ref() as ScrollContainer
+		var control: Control = control_ref.get_ref() as Control
+		var f0: TextureRect = fade_refs[0].get_ref() as TextureRect
+		var f1: TextureRect = fade_refs[1].get_ref() as TextureRect
+		if s == null or control == null or f0 == null or f1 == null or not s.is_ancestor_of(control):
 			return
-		var view := scroll.get_global_rect()
+		var view := s.get_global_rect()
 		var rect := control.get_global_rect()
-		if fades[0].visible and rect.end.y > view.end.y - FADE_HEIGHT:
-			scroll.scroll_vertical += ceili(rect.end.y - (view.end.y - FADE_HEIGHT))
-		elif fades[1].visible and rect.position.y < view.position.y + FADE_HEIGHT:
-			scroll.scroll_vertical -= ceili(view.position.y + FADE_HEIGHT - rect.position.y)
+		if f0.visible and rect.end.y > view.end.y - FADE_HEIGHT:
+			s.scroll_vertical += ceili(rect.end.y - (view.end.y - FADE_HEIGHT))
+		elif f1.visible and rect.position.y < view.position.y + FADE_HEIGHT:
+			s.scroll_vertical -= ceili(view.position.y + FADE_HEIGHT - rect.position.y)
+	var on_focus := func(control: Control) -> void:
+		clear_fades.call_deferred(weakref(control))
 	var watch_focus := func() -> void:
-		scroll.get_viewport().gui_focus_changed.connect(func(control: Control) -> void: clear_fades.call_deferred(control))
+		var vp := scroll.get_viewport()
+		if vp == null or vp.gui_focus_changed.is_connected(on_focus):
+			return
+		vp.gui_focus_changed.connect(on_focus)
+		scroll.tree_exiting.connect(func() -> void:
+			if is_instance_valid(vp) and vp.gui_focus_changed.is_connected(on_focus):
+				vp.gui_focus_changed.disconnect(on_focus), CONNECT_ONE_SHOT)
+	scroll.tree_entered.connect(watch_focus)
 	if scroll.is_inside_tree():
 		watch_focus.call()
-	else:
-		scroll.tree_entered.connect(watch_focus, CONNECT_ONE_SHOT)
 
 
 static func circle(color: Color, size: int) -> Texture2D:
@@ -664,7 +688,7 @@ static func _icon_buttons(theme: Theme) -> void:
 	theme.set_stylebox("pressed", "FlatIcon", flat(ACCENT_SOFT, r, fm, fm))
 	theme.set_stylebox("hover_pressed", "FlatIcon", hover(ACCENT_SOFT, r, fm, fm))
 	theme.set_stylebox("disabled", "FlatIcon", flat(TRANSPARENT, r, fm, fm))
-	_button_colors(theme, "FlatIcon", MUTED, ACCENT_HOVER)
+	_button_colors(theme, "FlatIcon", MUTED, ACCENT_HOVER, 0, r)
 	theme.set_color("font_hover_color", "FlatIcon", TEXT)
 	theme.set_color("icon_hover_color", "FlatIcon", TEXT)
 	theme.set_type_variation("ValueButton", "Button")
@@ -884,7 +908,7 @@ static func _panels(theme: Theme) -> void:
 	theme.set_type_variation("SectionCard", "PanelContainer")
 	theme.set_stylebox("panel", "SectionCard", section_card_style())
 	theme.set_type_variation("PlayerBar", "PanelContainer")
-	theme.set_stylebox("panel", "PlayerBar", elevated_bar_style())
+	theme.set_stylebox("panel", "PlayerBar", elevated_bar_style(-1, -1, 14 if is_vr() else 6))
 	theme.set_type_variation("Bubble", "PanelContainer")
 	var bubble_border := RIM_BORDER.lerp(Color(ACCENT.r, ACCENT.g, ACCENT.b, 0.45), 0.35)
 	theme.set_stylebox("panel", "Bubble", preload("res://scripts/theme_accent.gd").floating_surface(radius_md(), 12, 6, bubble_border, 0.96, 14))

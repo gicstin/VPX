@@ -50,9 +50,14 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
-	var rm: Node3D = main.get("_radial_menu") if main != null else null
+	if main == null or not main.desktop_mode:
+		if _root != null:
+			_root.visible = false
+			_root.seeking = false
+		return
+	var rm: Node3D = main.get("_radial_menu")
 	var radial_open: bool = rm != null and rm.active
-	var show_bar: bool = player != null and player.playback != null and (player.is_image() or player.is_music_mode()) and main != null and main.desktop_mode and not main.panel.visible and not radial_open and (main.desktop_view == null or not main.desktop_view.is_mini_active())
+	var show_bar: bool = player != null and player.playback != null and (player.is_image() or player.is_music_mode()) and not main.panel.visible and not radial_open and (main.desktop_view == null or not main.desktop_view.is_mini_active())
 	if not show_bar:
 		if _root != null:
 			_root.visible = false
@@ -84,5 +89,5 @@ func _layout() -> void:
 	var margin := MARGIN * scale
 	_root.size = _root.wanted_size()
 	var available_height := maxf(window.y - top - margin * 2.0, 1.0)
-	_root.scale = Vector2.ONE * maxf(0.001, minf(scale, minf((window.x - margin * 2.0) / _root.size.x, available_height / _root.size.y)))
+	_root.scale = Vector2.ONE * maxf(0.001, minf(scale, minf((window.x - margin * 2.0) / maxf(_root.size.x, 1.0), available_height / maxf(_root.size.y, 1.0))))
 	_root.position = Vector2(margin, top + margin).round()

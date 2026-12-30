@@ -288,7 +288,7 @@ func save() -> Error:
 func _save_async() -> void:
 	_prune()
 	dirty = false
-	var snapshot := {"version": 1, "files": entries.duplicate()}
+	var snapshot := {"version": 1, "files": entries.duplicate(true)}
 	writer = Thread.new()
 	writer.start(_write_snapshot.bind(snapshot))
 
@@ -326,8 +326,16 @@ func _load() -> void:
 	var text := FileAccess.get_file_as_string(PATH)
 	var data: Variant = JSON.parse_string(text)
 	if data is Dictionary and data.get("files") is Dictionary:
-		entries = data["files"]
+		entries = {}
+		var files: Dictionary = data["files"]
+		for path: Variant in files:
+			if path is String and files[path] is Dictionary:
+				entries[path] = files[path]
 	else:
+		if FileAccess.get_size(PATH) > 0:
+			var backup_error := DirAccess.copy_absolute(ProjectSettings.globalize_path(PATH), ProjectSettings.globalize_path(PATH + ".bak"))
+			if backup_error != OK:
+				Log.warn("library: cannot back up %s: %s" % [PATH, error_string(backup_error)])
 		Log.warn("library: %s unreadable, starting empty" % PATH)
 
 

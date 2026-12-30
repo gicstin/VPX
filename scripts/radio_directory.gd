@@ -5,6 +5,8 @@ signal catalogs_changed
 
 const PAGE_SIZE := 40
 const MAX_RESULTS := 240
+const MAX_SCAN_PAGES := 5
+const MAX_MIRROR_ATTEMPTS := 4
 const HEADERS := ["User-Agent: VPX/0.0.5 (radio discovery)", "Accept: application/json"]
 const BOOTSTRAP := "https://all.api.radio-browser.info"
 const FALLBACK := "https://de1.api.radio-browser.info"
@@ -90,7 +92,9 @@ func _search_page(query: Dictionary, start: int, serial: int) -> Dictionary:
 		return await _api(search_path(query, start), serial)
 	var rows := []
 	var more := true
-	while rows.is_empty() and more and serial == generation:
+	var pages := 0
+	while rows.is_empty() and more and pages < MAX_SCAN_PAGES and serial == generation:
+		pages += 1
 		more = false
 		for codec in [wanted, "OGG"]:
 			if codec_ends.has(codec) and start >= int(codec_ends[codec]):
@@ -98,7 +102,11 @@ func _search_page(query: Dictionary, start: int, serial: int) -> Dictionary:
 			var candidate_query := query.duplicate()
 			candidate_query["codec"] = codec
 			var response := await _api(search_path(candidate_query, start), serial)
-			if serial != generation or not response.get("data") is Array:
+			if serial != generation:
+				return {}
+			if not response.get("data") is Array:
+				if not rows.is_empty():
+					return {"data": rows, "next_offset": start + PAGE_SIZE, "has_more": more}
 				return {}
 			var candidates: Array = response["data"]
 			if candidates.size() < PAGE_SIZE:
@@ -131,7 +139,10 @@ func _load_catalogs(serial: int) -> void:
 
 
 func _api(path: String, serial: int) -> Dictionary:
-	for server in servers.duplicate():
+	var candidates := servers.duplicate()
+	var attempts := mini(candidates.size(), MAX_MIRROR_ATTEMPTS)
+	for i in attempts:
+		var server: String = candidates[i]
 		var result := await _fetch(server + path, serial)
 		if serial != generation:
 			return {}

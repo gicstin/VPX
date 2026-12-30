@@ -408,6 +408,8 @@ func open_wheel(camera: Camera3D, start_pinned := false, controller: XRControlle
 	if wheel != null:
 		wheel.selected = -1
 		wheel.hub_hovered = false
+		wheel.hub_weight = 0.0
+		wheel.transition_scale = 1.0
 		wheel.pinned = pinned
 		wheel.desktop_mode = desktop_mode
 		wheel.hover_weights.fill(0.0)
@@ -669,7 +671,7 @@ func aim_from_ray(origin: Vector3, direction: Vector3) -> Dictionary:
 func aim_from_2d(norm: Vector2) -> void:
 	if not active:
 		return
-	var in_bounds := norm.length() <= RAY_OUTER_LIMIT
+	var in_bounds := norm.length() <= 1.15
 	pointer_in_bounds = in_bounds
 	var in_hub := in_bounds and _in_hub(norm.length())
 	_set_hub_hovered(in_hub)

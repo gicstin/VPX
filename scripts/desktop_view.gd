@@ -73,6 +73,7 @@ var resync_frames := 0
 var last_canvas := Vector2i.ZERO
 var last_backing := Vector2i.ZERO
 var glass_copy: BackBufferCopy
+var _window: Window
 
 
 func _ready() -> void:
@@ -96,13 +97,10 @@ func _ready() -> void:
 		add_child(control)
 	PerfHelpers.bind_desktop_radial(self, main.get("_radial_menu"))
 	_build_seek_preview()
-	get_window().mouse_exited.connect(func() -> void: _set_menu_hover(false))
-	get_window().files_dropped.connect(func(files: PackedStringArray) -> void:
-		if main.ui.open_dropped(files) == "folder" and not is_mini_active():
-			main._open_menu())
-	Settings.changed.connect(func() -> void:
-		if not Settings.seek_previews:
-			_hide_seek_preview())
+	_window = get_window()
+	_window.mouse_exited.connect(_on_window_mouse_exited)
+	_window.files_dropped.connect(_on_files_dropped)
+	Settings.changed.connect(_on_settings_changed)
 	panel.quad.visible = false
 	osd.quad.visible = false
 	var reticle := ui_viewport.get_node_or_null("UI/Reticle") as Control
@@ -187,6 +185,34 @@ func _make_glass_material(blur: float, mix_amount: float, sheen: float) -> Shade
 	return mat
 
 
+func _on_settings_changed() -> void:
+	if not Settings.seek_previews:
+		_hide_seek_preview()
+
+
+func _on_window_mouse_exited() -> void:
+	_set_menu_hover(false)
+	if not seeking:
+		_hide_seek_preview()
+
+
+func _on_files_dropped(files: PackedStringArray) -> void:
+	if main.ui.open_dropped(files) == "folder" and not is_mini_active():
+		main._open_menu()
+
+
+func _exit_tree() -> void:
+	if Settings.changed.is_connected(_sync_glass_accent):
+		Settings.changed.disconnect(_sync_glass_accent)
+	if Settings.changed.is_connected(_on_settings_changed):
+		Settings.changed.disconnect(_on_settings_changed)
+	if is_instance_valid(_window):
+		if _window.mouse_exited.is_connected(_on_window_mouse_exited):
+			_window.mouse_exited.disconnect(_on_window_mouse_exited)
+		if _window.files_dropped.is_connected(_on_files_dropped):
+			_window.files_dropped.disconnect(_on_files_dropped)
+
+
 func _sync_glass_accent() -> void:
 	for mat: ShaderMaterial in [menu_glass, osd_glass, radial_glass]:
 		if mat != null:
@@ -238,6 +264,7 @@ func _process(delta: float) -> void:
 		menu_pressed = false
 		video_pressed = false
 		seeking = false
+		skip_release = false
 	if menu_click_pressed and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		menu_click_pressed = false
 	_layout_menu(window)
@@ -484,8 +511,9 @@ func _menu_input(mouse: InputEventMouse) -> bool:
 		if button.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
 			panel.close()
 		return true
-	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
-		menu_pressed = button.pressed
+	var left_button := button != null and button.button_index == MOUSE_BUTTON_LEFT
+	if left_button and not button.pressed:
+		menu_pressed = false
 	var rect := menu_rect.get_rect()
 	if rect.size.x < 1.0 or rect.size.y < 1.0:
 		return true
@@ -498,6 +526,8 @@ func _menu_input(mouse: InputEventMouse) -> bool:
 		motion.relative *= canvas / rect.size
 	if PopupDismiss.outside_press(ui_viewport, forwarded):
 		return true
+	if left_button and button.pressed:
+		menu_pressed = true
 	var opens_popup := button != null and button.pressed and button.button_index == MOUSE_BUTTON_RIGHT and ui_viewport.get_embedded_subwindows().is_empty()
 	ui_viewport.push_input(forwarded, true)
 	if opens_popup:
@@ -540,10 +570,12 @@ func _video_input(mouse: InputEventMouse) -> bool:
 		_seek_at(mouse.position)
 		return true
 	var motion := mouse as InputEventMouseMotion
-	if motion.button_mask & (MOUSE_BUTTON_MASK_LEFT | MOUSE_BUTTON_MASK_RIGHT):
+	var drag_left := video_pressed and (motion.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0
+	var drag_right := menu_click_pressed and (motion.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0
+	if drag_left or drag_right:
 		if motion.position.distance_to(press_position) > CLICK_SLOP:
 			dragged = true
-		if dragged and _is_flat() and motion.button_mask & MOUSE_BUTTON_MASK_LEFT:
+		if dragged and _is_flat() and drag_left:
 			if Settings.flat_pan_limit(Settings.pan_tiled) <= 0.0001:
 				if not pan_hint_shown:
 					pan_hint_shown = true
@@ -569,18 +601,19 @@ func _video_button(button: InputEventMouseButton) -> void:
 	match button.button_index:
 		MOUSE_BUTTON_LEFT:
 			if button.pressed:
+				skip_release = false
+				if _over_osd(button.position):
+					seeking = _near_seek_bar(button.position)
+					if seeking:
+						last_seek_target = -1.0
+						_seek_at(button.position)
+					return
 				if button.double_click:
 					toggle_fullscreen()
 					if click_toggled:
 						main.toggle_pause()
 					click_toggled = false
 					skip_release = true
-					return
-				if _over_osd(button.position):
-					seeking = _near_seek_bar(button.position)
-					if seeking:
-						last_seek_target = -1.0
-						_seek_at(button.position)
 					return
 				press_position = button.position
 				dragged = false

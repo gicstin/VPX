@@ -150,6 +150,8 @@ func prepare(player: VPXPlayer) -> void:
 	var picture := _picture_size(player, video_path)
 	if picture.x > 0 and picture.y > 0:
 		request(video_path, length, picture)
+	elif video_path != path and not path.is_empty():
+		clear()
 
 
 func warm(player: VPXPlayer) -> void:
@@ -373,8 +375,9 @@ func _process(_delta: float) -> void:
 			_cancel()
 	elif is_instance_valid(frame_job) and desired != active and Time.get_ticks_msec() - wanted_at >= SETTLE_MSEC and (not active_quick or Time.get_ticks_msec() - started >= CANCEL_STALE_MSEC):
 		_cancel()
+	var exact_exhausted := desired >= 0 and failed_exact.has(desired) and int(attempts.get("%d:false" % desired, 0)) >= MAX_ATTEMPTS
 	if pid > 0 or is_instance_valid(frame_job) or desired < 0 or exact_textures.has(desired) or _waiting_on_failure(desired, false):
-		if pid <= 0 and not is_instance_valid(frame_job) and desired < 0 and not _tiles.has_work():
+		if pid <= 0 and not is_instance_valid(frame_job) and not _tiles.has_work() and (desired < 0 or exact_exhausted):
 			set_process(false)
 		return
 	var elapsed := Time.get_ticks_msec() - wanted_at

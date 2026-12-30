@@ -35,7 +35,7 @@ float stars(vec3 d, float scale) {
 		return 0.0;
 	}
 	vec3 local = fract(p) - 0.5;
-	return smoothstep(0.32, 0.0, length(local)) * (0.4 + 0.6 * hash(cell + 7.0));
+	return (1.0 - smoothstep(0.0, 0.32, length(local))) * (0.4 + 0.6 * hash(cell + 7.0));
 }
 
 vec4 field_now(float pan01) {
@@ -85,8 +85,8 @@ void fragment() {
 	vec3 base = vec3(0.002, 0.002, 0.008);
 	vec3 sky = vec3(0.0);
 	float spread = v_c0.x;
-	bool needs_az = spread > 0.0 || stereo_style == 28 || stereo_style == 42 || stereo_style == 43 || stereo_style == 45;
-	float az = needs_az ? atan(d.x, -d.z) : 0.0;
+	bool needs_az = (spread > 0.0 && (stereo_style == 7 || abs(d.y - 0.02) < 0.45)) || stereo_style == 28 || stereo_style == 42 || stereo_style == 43 || stereo_style == 45;
+	float az = (needs_az && dot(d.xz, d.xz) > 1e-8) ? atan(d.x, -d.z) : 0.0;
 	if (spread > 0.0 && (stereo_style == 7 || abs(d.y - 0.02) < 0.45)) {
 		float pan = az / spread;
 		if (abs(pan) <= 1.0) {

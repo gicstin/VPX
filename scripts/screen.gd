@@ -4,6 +4,7 @@ const SCREEN_ALPHA_SHADER := preload("res://shaders/screen.gdshader")
 const SCREEN_OPAQUE_SHADER := preload("res://shaders/screen_opaque.gdshader")
 const ScreenMeshes := preload("res://scripts/screen_meshes.gd")
 const ScreenFrameBinder := preload("res://scripts/screen_frame_binder.gd")
+const VRFlatGrab := preload("res://scripts/vr_flat_grab.gd")
 const SPHERE_RADIUS := 50.0
 const SPHERE_SEGMENTS := 32
 const SPHERE_RINGS := 16
@@ -67,6 +68,7 @@ var _last_needs_alpha := true
 var hidden_by_layer := false
 var auto_swapped := false
 var flat_desktop := false
+var flat_rotating := false
 var menu_dim_value := 1.0
 var media_dim_value := -1.0
 
@@ -81,6 +83,7 @@ func _ready() -> void:
 	player.opened.connect(func(_path: String) -> void:
 		displayed_zoom = Settings.picture_zoom
 		zoom_snap = true
+		_unbind_image()
 		_unbind_video()
 		last_frame_time = -1.0
 		player.shown_period_msec = 0.0
@@ -143,12 +146,32 @@ func _process(delta: float) -> void:
 		if bound_image != player.image:
 			_bind_image(player.image, player.image_info)
 		return
-	if bound_image != null:
-		bound_image = null
-		material.set_shader_parameter("picture_source", 0)
-		for param in PICTURE_TILE_PARAMS + PICTURE_CUBE_PARAMS:
-			material.set_shader_parameter(param, null)
+	if bound_image != null and _unbind_image():
 		refresh()
+	var has_video := sync_layer_visibility()
+	if not has_video:
+		if bound_playback != null:
+			_unbind_video()
+		return
+	var playback := player.playback
+	var serial: int = playback.get_frame_serial()
+	refreshes_since_frame += 1
+	if playback != bound_playback or serial != bound_serial:
+		_sync_video_frame(playback, serial, true)
+	probe.tick(delta, bound_serial >= 0)
+
+
+func _unbind_image() -> bool:
+	if bound_image == null:
+		return false
+	bound_image = null
+	material.set_shader_parameter("picture_source", 0)
+	for param in PICTURE_TILE_PARAMS + PICTURE_CUBE_PARAMS:
+		material.set_shader_parameter(param, null)
+	return true
+
+
+func sync_layer_visibility() -> bool:
 	var playback := player.playback
 	var texture := player.get_video_texture()
 	var has_video := playback != null and texture != null and texture.get_height() > 0
@@ -157,15 +180,7 @@ func _process(delta: float) -> void:
 	if next_visible != visible:
 		visible = next_visible
 		alpha_need_changed.emit()
-	if not has_video:
-		if bound_playback != null:
-			_unbind_video()
-		return
-	var serial: int = playback.get_frame_serial()
-	refreshes_since_frame += 1
-	if playback != bound_playback or serial != bound_serial:
-		_sync_video_frame(playback, serial, true)
-	probe.tick(delta, bound_serial >= 0)
+	return has_video
 
 
 func register_glow_material(target: ShaderMaterial, owner: Node = null) -> void:
@@ -174,10 +189,11 @@ func register_glow_material(target: ShaderMaterial, owner: Node = null) -> void:
 	if target not in glow_materials:
 		glow_materials.append(target)
 	if owner != null:
+		var prev_owner: Variant = _glow_owners.get(target)
 		_glow_owners[target] = owner
-		if owner.has_signal("visibility_changed"):
+		if prev_owner != owner and owner.has_signal("visibility_changed"):
 			owner.visibility_changed.connect(func() -> void:
-				if is_instance_valid(owner) and bool(owner.get("visible")):
+				if is_instance_valid(owner) and _glow_owners.get(target) == owner and bool(owner.get("visible")):
 					bind_material_now(target))
 
 
@@ -187,6 +203,8 @@ func _mark_layer_dirty() -> void:
 
 
 func needs_alpha() -> bool:
+	if Settings.background in [Settings.Background.CINEMA, Settings.Background.PANORAMA]:
+		return Settings.projection == Settings.ProjectionMode.FLAT
 	if Settings.background != Settings.Background.PASSTHROUGH:
 		return false
 	if Settings.projection in [Settings.ProjectionMode.EQUIRECT_360, Settings.ProjectionMode.EAC, Settings.ProjectionMode.CUBEMAP]:
@@ -201,7 +219,7 @@ func is_direction_identity() -> bool:
 func _geometry_key() -> String:
 	if Settings.projection != Settings.ProjectionMode.FLAT:
 		return "sphere"
-	return "flat %d %.5f %.1f %s %d" % [Settings.stereo, player.content_aspect(), snappedf(Settings.flat_rotation, 0.1), Settings.screen_curve > 0.001, _flat_tiles()]
+	return "flat %d %.5f %s %d" % [Settings.stereo, player.content_aspect(), Settings.screen_curve > 0.001, _flat_tiles()]
 
 
 func flat_source_aspect() -> float:
@@ -254,6 +272,8 @@ func refresh() -> void:
 	material.render_priority = -16
 	material.set_shader_parameter("projection", Settings.projection)
 	material.set_shader_parameter("stereo_layout", Settings.stereo)
+	if Settings.stereo == Settings.Stereo.MONO or Settings.projection not in AUTO_SWAP_PROJECTIONS:
+		auto_swapped = false
 	material.set_shader_parameter("swap_eyes", eyes_swapped())
 	material.set_shader_parameter("single_eye", Settings.single_eye)
 	material.set_shader_parameter("fisheye_fov", Settings.fisheye_fov)
@@ -343,20 +363,36 @@ func _place() -> void:
 	position = rotation_basis * Vector3(0, 0, -Settings.SCREEN_DISTANCE) if Settings.projection == Settings.ProjectionMode.FLAT else (get_parent().to_local(view_origin.global_position) if is_instance_valid(view_origin) else Vector3.ZERO)
 
 
+func _update_flat_quad() -> void:
+	var quad := mesh as QuadMesh
+	if quad == null:
+		return
+	var base_w := Settings.flat_screen_width() * float(_flat_tiles())
+	var target := VRFlatGrab.flat_quad_size(base_w, flat_source_aspect(), Settings.flat_rotation)
+	if not quad.size.is_equal_approx(target):
+		quad.size = target
+	var bend := curve_inverse_radius()
+	material.set_shader_parameter("flat_curve", bend)
+	if base_w > 0.0:
+		material.set_shader_parameter("flat_angles", VRFlatGrab.flat_angles(target, base_w))
+	var depth := (1.0 - cos(minf(target.x * 0.5 * bend, PI))) / bend if bend > 0.0 else 0.0
+	quad.custom_aabb = AABB(Vector3(-target.x * 0.5, -target.y * 0.5, 0.0), Vector3(target.x, target.y, maxf(depth, 0.01)))
+
+
+func apply_flat_rotation() -> void:
+	if Settings.projection != Settings.ProjectionMode.FLAT:
+		return
+	_update_flat_quad()
+	material.set_shader_parameter("flat_rotation", float(Settings.flat_rotation))
+	if _sync_shader() and bound_playback != null:
+		bind_material_now(material)
+	_mark_layer_dirty()
+
+
 func apply_angles() -> void:
 	_place()
 	if Settings.projection == Settings.ProjectionMode.FLAT:
-		var quad := mesh as QuadMesh
-		var width := Settings.flat_screen_width() * float(_flat_tiles())
-		if quad != null and quad.size.x > 0.0 and not is_equal_approx(quad.size.x, width):
-			quad.size *= width / quad.size.x
-		var bend := curve_inverse_radius()
-		material.set_shader_parameter("flat_curve", bend)
-		if quad != null and quad.size.x > 0.0:
-			material.set_shader_parameter("flat_angles", Vector2(Settings.screen_size, Settings.screen_size * quad.size.y / quad.size.x))
-		if quad != null:
-			var depth := (1.0 - cos(minf(width * 0.5 * bend, PI))) / bend if bend > 0.0 else 0.0
-			quad.custom_aabb = AABB(Vector3(-width * 0.5, -quad.size.y * 0.5, 0.0), Vector3(width, quad.size.y, maxf(depth, 0.01)))
+		_update_flat_quad()
 	else:
 		material.set_shader_parameter("flat_curve", 0.0)
 
@@ -468,7 +504,7 @@ func hit_from_ray(world_origin: Vector3, world_dir: Vector3) -> Dictionary:
 				return {"ok": false}
 			local = origin + direction * t
 			view_uv = Vector2((local.x + size.x * 0.5) / size.x, (size.y * 0.5 - local.y) / size.y)
-		view_uv = Vector2(0.5, 0.5) + (view_uv - Vector2(0.5, 0.5)) / maxf(displayed_zoom, 0.01) + Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
+		view_uv = Vector2(0.5, 0.5) + (view_uv - Vector2(0.5, 0.5)) * float(_flat_tiles()) / maxf(displayed_zoom, 0.01) + Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
 		if Settings.flat_flip_h:
 			view_uv.x = 1.0 - view_uv.x
 		if Settings.flat_flip_v:
@@ -483,6 +519,8 @@ func hit_from_ray(world_origin: Vector3, world_dir: Vector3) -> Dictionary:
 			var q := (view_uv - Vector2(0.5, 0.5)) * Vector2(w_rot, h_rot)
 			var src := Vector2(q.x * c + q.y * s, -q.x * s + q.y * c)
 			view_uv = Vector2(0.5 + src.x / src_a, 0.5 + src.y)
+		if _flat_tiles() > 1:
+			view_uv = Vector2(fposmod(view_uv.x, 1.0), fposmod(view_uv.y, 1.0))
 	else:
 		var d := direction.normalized()
 		var b := origin.dot(d)
@@ -508,6 +546,8 @@ func sample_color(packed_uv: Vector2) -> Color:
 	pick_material.set_shader_parameter("sample_uv", packed_uv)
 	pick_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	await RenderingServer.frame_post_draw
+	if not is_instance_valid(pick_viewport):
+		return Color.BLACK
 	var image := pick_viewport.get_texture().get_image()
 	if image == null:
 		return Color.BLACK

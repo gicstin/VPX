@@ -51,7 +51,7 @@ float energy(float u, float channel, float delay) {
 			textureLod(spectral_history_texture, vec2(band, (row + 0.5) * (1.0 / 384.0)), 0.0).r, f);
 	}
 	value *= 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.08, delay);
-	return 1.0 - exp(-pow(max(value, 0.0), 1.35) * sensitivity * 1.5);
+	return value > 0.0001 ? 1.0 - exp(-pow(value, 1.35) * sensitivity * 1.5) : 0.0;
 }
 
 vec3 wave_colour(float t) {
@@ -143,13 +143,14 @@ void vertex() {
 		}
 		edge = VERTEX.y;
 		float wave = shape == 2 ? 0.0 : loop_sample(wave_texture, u, (channel + 0.5) * 0.5, 256.0) * exp(-age * 2.5);
-		light = (shape == 2 ? (0.01 + response * 0.35) : (0.025 + response * 1.6)) * (1.0 + max(beat_pulse, transients.x * 0.85) * 0.18 + transients.y * 0.1 + bar_pulse * 0.06 + max(release, drop_pulse) * 0.15) * exp(-age * 1.8);
+		light = (shape == 2 ? (0.01 + response * 0.35) : (0.025 + response * 1.15)) * (1.0 + max(beat_pulse, transients.x * 0.85) * 0.18 + transients.y * 0.1 + bar_pulse * 0.06 + max(release, drop_pulse) * 0.15) * exp(-age * 1.8);
 		vec3 point = trace(u, age, channel, response, wave, t);
 		vec3 tangent = trace(u + 0.001, age, channel, response, wave, t) - trace(u - 0.001, age, channel, response, wave, t);
 		vec3 across = cross(tangent, normalize(-point + vec3(0.0001)));
 		across /= max(length(across), 0.00001);
 		VERTEX = point + across * VERTEX.y * (0.012 + response * 0.025);
 	}
+	light = light / (1.0 + light * 0.55);
 	tint *= light * intensity * dim;
 }
 

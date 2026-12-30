@@ -389,7 +389,10 @@ func set_active(value: bool) -> void:
 	active = value
 	visible = value
 	if value:
-		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+		var viewport := get_viewport()
+		if viewport != null:
+			RenderingServer.viewport_set_measure_render_time(viewport.get_viewport_rid(), true)
+		_cached_refresh = ResonanceCaps.display_refresh_rate()
 	if active:
 		menu_covered = _desktop_menu_covered()
 		_apply_quality()
@@ -418,9 +421,17 @@ func apply_render_quality() -> void:
 func feed(data: PackedFloat32Array, features: Dictionary) -> void:
 	if data.size() != BANDS * ROWS:
 		return
+	var clean_data := data
+	var copied := false
+	for i in data.size():
+		if not is_finite(data[i]):
+			if not copied:
+				clean_data = data.duplicate()
+				copied = true
+			clean_data[i] = 0.0
 	has_audio = true
-	if (_caps & (ResonanceCaps.CAP_SPECTRUM | ResonanceCaps.CAP_SPECTRAL)) != 0 and spectrum_targets != data:
-		spectrum_targets = data.duplicate()
+	if (_caps & (ResonanceCaps.CAP_SPECTRUM | ResonanceCaps.CAP_SPECTRAL)) != 0 and spectrum_targets != clean_data:
+		spectrum_targets = clean_data if copied else clean_data.duplicate()
 		spectrum_settled = false
 	var channels := int(features.get("channels", 2))
 	var spatial := bool(features.get("spatial", Settings.spatial_audio))
@@ -430,18 +441,18 @@ func feed(data: PackedFloat32Array, features: Dictionary) -> void:
 	elif (channels == 2 and not features.get("ambisonic", false)) or not spatial:
 		source_count = 2
 	if (_caps & ResonanceCaps.CAP_STEREO) != 0 and _stereo_mask != 0:
-		stereo.feed(data, source_count == 1, float(features.get("correlation", 1.0)))
+		stereo.feed(clean_data, source_count == 1, float(features.get("correlation", 1.0)))
 	if (_caps & ResonanceCaps.CAP_AFFECT) != 0:
-		affect.feed(data, float(features.get("rms", 0.0)))
+		affect.feed(clean_data, float(features.get("rms", 0.0)))
 	for channel in 2:
 		var power := Vector3.ZERO
 		for band in BANDS:
-			var value := data[channel * BANDS + band]
+			var value := clean_data[channel * BANDS + band]
 			var magnitude := db_to_linear(value * 60.0 - 60.0) if value > 0.0 else 0.0
 			var domain := 0 if band < 14 else (1 if band < 34 else 2)
 			power[domain] += magnitude * magnitude / (20.0 if domain == 1 else 14.0)
 		channel_targets[channel] = Vector3(sqrt(power.x), sqrt(power.y), sqrt(power.z)) * 5.0
-	signals.feed_field(self, data, features)
+	signals.feed_field(self, clean_data, features)
 
 
 func silence() -> void:
@@ -463,6 +474,7 @@ func silence() -> void:
 		spectral_history_elapsed = 0.0
 		spectral_history_duration = 0.0
 	desired_presence = 0.0
+	stereo_width = 0.0
 	correlation = 1.0
 	domain_targets = Vector3.ZERO
 	clear_waveform()
@@ -708,9 +720,10 @@ func _smooth_spectrum(delta: float) -> void:
 	var count := spectrum_levels.size() if (_caps & ResonanceCaps.CAP_DIRECTIONS) != 0 else BANDS * 2
 	for i in count:
 		var previous := spectrum_levels[i]
-		var target := spectrum_targets[i]
-		var value := lerpf(previous, target, attack if target > previous else release)
-		spectrum_levels[i] = 0.0 if value < 0.00001 else value
+		var target := spectrum_targets[i] if is_finite(spectrum_targets[i]) else 0.0
+		var base := previous if is_finite(previous) else 0.0
+		var value := lerpf(base, target, attack if target > base else release)
+		spectrum_levels[i] = 0.0 if (not is_finite(value) or value < 0.00001) else value
 		changed = changed or spectrum_levels[i] != previous
 	spectrum_settled = not changed
 	spectrum_settled_delta = delta

@@ -168,9 +168,22 @@ static func set_menu_option_selected(button: Button, selected: bool, radius: int
 	button.add_theme_color_override("icon_focus_color", hover_color)
 
 
+static func sync_subtitle_option(option: Button, selected: bool, ui_factor: float, radius: int) -> void:
+	var icon_name := "check" if selected else "radio_unchecked"
+	option.set_meta("mini_icon", icon_name)
+	option.icon = VpxTheme.icon(icon_name, ceili(16 * ui_factor))
+	set_menu_option_selected(option, selected, radius)
+
+
 static func sync_accent_styles(mp: Control) -> void:
 	style_toggle_button(mp.pin_button, mp.BUTTON_RADIUS)
 	style_toggle_button(mp.fade_button, mp.BUTTON_RADIUS)
 	style_play_button(mp.play_button)
 	style_slider(mp.progress)
 	style_slider(mp.volume)
+	if mp.subtitle_menu != null and mp.subtitle_menu.visible:
+		var chosen: int = mp.desktop.player.tracks.subtitle_choice
+		for i in mp.subtitle_options.size():
+			var option: Button = mp.subtitle_options[i]
+			if is_instance_valid(option):
+				sync_subtitle_option(option, i - 1 == chosen, mp.ui_factor, mp.BUTTON_RADIUS)

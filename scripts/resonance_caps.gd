@@ -82,6 +82,8 @@ static func caps_for(preset_index: int, pulse_start: int, stereo_start: int, psy
 
 
 static func sync_preset_buffers(field: Variant, prev_caps: int, next_caps: int) -> void:
+	if ((next_caps & ~prev_caps) & CAP_SPECTRUM) != 0:
+		field.spectrum_settled = false
 	var dropped := prev_caps & ~next_caps
 	if dropped == 0:
 		return

@@ -195,27 +195,29 @@ void vertex() {
 		u = fract(hash(id + 7.0) + travel * (0.012 + hash(id + 3.0) * 0.018));
 		lane = hash(id + 19.0);
 	}
-	vec3 rest;
-	if (shape == 2 || (shape == 3 && closed)) {
-		float radius = shape == 2 ? 1.1 + lane * 25.0 : 4.5 + floor(id * 0.5) * 1.4;
-		rest = (shape == 2 && (live_style == 1 || live_style == 4))
-			? vec3(cos(u * TAU) * radius, -2.5, sin(u * TAU) * radius - 7.0)
-			: vec3(cos(u * TAU) * radius, sin(u * TAU) * radius, -8.0 - lane * 15.0);
-	} else {
-		rest = stream(u, lane, 0.0, t, 0.0);
+	float channel = 0.0;
+	float frequency = 0.0;
+	float fresh = 0.0;
+	float signal = 0.0;
+	float pulse = 0.0;
+	float power = 0.0;
+	if (shape == 0 || shape == 1) {
+		vec3 rest = stream(u, lane, 0.0, t, 0.0);
+		channel = smoothstep(-0.3, 0.3, rest.x);
+		frequency = live_style == 4 ? clamp((-rest.z - 2.0) / 28.0, 0.0, 1.0) : clamp((rest.y + 7.0) / 14.0, 0.0, 1.0);
+		float delay = shape == 0 ? lane * 0.65 : 0.0;
+		fresh = energy(frequency, channel, 0.0);
+		signal = delay < 0.001 ? fresh : mix(energy(frequency, channel, delay), fresh, 0.7);
+		pulse = max(transients.x, max(transients.y * 0.75, transients.z * 0.5));
+		tint = palette(frequency, channel, t);
+		power = clamp(bass * 0.55 + mids * 0.3 + treble * 0.15, 0.0, 1.0);
+		if (shape == 0) {
+			light = (0.002 + power * 0.08 + signal * (0.55 + fresh * 0.35)) * (0.85 + min(1.0, bass + sub * 0.4) * 0.3) * (1.0 + hit * 0.85 + transients.y * 0.25 + bar_pulse * 0.18);
+		}
+	} else if (shape == 2) {
+		float radius = 1.1 + lane * 25.0;
+		channel = smoothstep(-0.3, 0.3, cos(u * TAU) * radius);
 	}
-	float channel = smoothstep(-0.3, 0.3, rest.x);
-	float frequency = clamp((rest.y + 7.0) / 14.0, 0.0, 1.0);
-	if (live_style == 4) {
-		frequency = clamp((-rest.z - 2.0) / 28.0, 0.0, 1.0);
-	}
-	float delay = shape == 0 ? lane * 0.65 : 0.0;
-	float fresh = energy(frequency, channel, 0.0);
-	float signal = delay < 0.001 ? fresh : mix(energy(frequency, channel, delay), fresh, 0.7);
-	float pulse = max(transients.x, max(transients.y * 0.75, transients.z * 0.5));
-	tint = palette(frequency, channel, t);
-	float power = clamp(bass * 0.55 + mids * 0.3 + treble * 0.15, 0.0, 1.0);
-	light = (0.002 + power * 0.08 + signal * (0.55 + fresh * 0.35)) * (0.85 + min(1.0, bass + sub * 0.4) * 0.3) * (1.0 + hit * 0.85 + transients.y * 0.25 + bar_pulse * 0.18);
 	vec3 p;
 	if (shape == 1) {
 		p = stream(u, lane, signal, t, hit);

@@ -170,6 +170,11 @@ func refresh_profile() -> void:
 		keyboard_button.custom_minimum_size.y = VpxTheme.row_height()
 	if results != null:
 		results.add_theme_constant_override("separation", VpxTheme.gap_inner())
+		if visible:
+			var row_h := 88 if VpxTheme.is_vr() else 68
+			for child in results.get_children():
+				if child is Button:
+					(child as Button).custom_minimum_size.y = row_h
 
 
 func open(source: Control) -> void:
@@ -267,7 +272,7 @@ func _is_accordion_group(node: Control) -> bool:
 func _available(target: Control, page: Control) -> bool:
 	var node := target
 	while node != null and node != page:
-		if not node.visible and not _is_accordion_group(node) and not node.get_meta("vr_only", false):
+		if not node.visible and not _is_accordion_group(node) and not (VpxTheme.is_vr() and bool(node.get_meta("vr_only", false))):
 			return false
 		node = node.get_parent() as Control
 	return true
@@ -276,7 +281,7 @@ func _available(target: Control, page: Control) -> bool:
 static func expand_ancestors(target: Control, page: Control) -> void:
 	var node := target
 	while node != null and node != page:
-		if node.get_meta("vr_only", false):
+		if VpxTheme.is_vr() and bool(node.get_meta("vr_only", false)):
 			node.visible = true
 		if node.has_meta("accordion_header"):
 			var header := node.get_meta("accordion_header") as Button
@@ -289,7 +294,8 @@ static func expand_ancestors(target: Control, page: Control) -> void:
 		node = node.get_parent() as Control
 
 
-func _matching_target(node: Control, words: PackedStringArray) -> Control:
+func _matching_target(node: Control, words: PackedStringArray, page: Control = null) -> Control:
+	var fallback: Control = null
 	if node is SettingRow or node is BaseButton:
 		var text := _normalize(_terms(node, true))
 		var matches := true
@@ -298,13 +304,18 @@ func _matching_target(node: Control, words: PackedStringArray) -> Control:
 				matches = false
 				break
 		if matches:
-			return node
+			if page == null or _available(node, page):
+				return node
+			fallback = node
 	for child in node.get_children():
 		if child is Control:
-			var target := _matching_target(child, words)
+			var target := _matching_target(child, words, page)
 			if target != null:
-				return target
-	return null
+				if page == null or _available(target, page):
+					return target
+				if fallback == null:
+					fallback = target
+	return fallback
 
 
 func _refresh() -> void:
@@ -330,7 +341,7 @@ func _refresh() -> void:
 			if not word in context:
 				target_words.append(word)
 		if not target_words.is_empty():
-			var match_target := _matching_target(target, target_words)
+			var match_target := _matching_target(target, target_words, page)
 			if match_target != null:
 				target = match_target
 				heading = match_target

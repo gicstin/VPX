@@ -168,13 +168,15 @@ var _scope_frame: Image
 func feed_scope(data: PackedFloat32Array) -> void:
 	var peak := 0.0001
 	for value in data:
-		peak = maxf(peak, absf(value))
+		if is_finite(value):
+			peak = maxf(peak, absf(value))
 	var speed := -log(0.92 if 0.85 / peak < scope_gain else 0.98) * 90.0
 	scope_gain = lerpf(scope_gain, clampf(0.85 / peak, 1.0, 300.0), 1.0 - exp(-scope_delta * speed))
 	if _scope_scaled.size() != data.size():
 		_scope_scaled.resize(data.size())
 	for i in data.size():
-		_scope_scaled[i] = clampf(data[i] * scope_gain, -1.2, 1.2)
+		var sample := data[i] if is_finite(data[i]) else 0.0
+		_scope_scaled[i] = clampf(sample * scope_gain, -1.2, 1.2)
 	_scope_frame.set_data(SCOPE_SAMPLES, 2, false, Image.FORMAT_RF, _scope_scaled.to_byte_array())
 	while scope_elapsed >= 1.0 / SCOPE_RATE:
 		scope_elapsed -= 1.0 / SCOPE_RATE
@@ -267,8 +269,8 @@ func sync_mask(next_mask: int) -> void:
 
 
 func update(delta: float) -> void:
-	scope_elapsed += delta
-	scope_delta += delta
+	scope_elapsed = minf(scope_elapsed + delta, 4.0 / SCOPE_RATE)
+	scope_delta = minf(scope_delta + delta, 1.0)
 	var mask := update_mask
 	if mask == 0:
 		return

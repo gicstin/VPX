@@ -53,7 +53,7 @@ float energy(float u, float channel, float age) {
 		history *= 1.0 - smoothstep(spectral_history_valid * 3.8, spectral_history_valid * 3.8 + 0.05, age);
 		value = mix(current, history, smoothstep(0.0, 0.12, age));
 	}
-	return 1.0 - exp(-pow(max(value, 0.0), 1.6) * sensitivity * 1.8);
+	return value > 0.0001 ? 1.0 - exp(-pow(value, 1.6) * sensitivity * 1.8) : 0.0;
 }
 
 vec3 colour(float u, float channel, float t) {

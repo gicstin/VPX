@@ -120,33 +120,58 @@ func _load(key: String) -> MusicMap:
 		return null
 	var file := FileAccess.open_compressed(file_path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 	if file == null:
+		if FileAccess.get_open_error() in [ERR_FILE_CORRUPT, ERR_FILE_UNRECOGNIZED, ERR_FILE_EOF]:
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(file_path))
 		return null
 	var value: Variant = file.get_var()
 	file.close()
 	if not value is Dictionary or int(value.get("version", -1)) != _version():
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(file_path))
 		return null
-	return MusicMap.from_dictionary(value)
+	var loaded := MusicMap.from_dictionary(value)
+	if loaded == null:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(file_path))
+	return loaded
 
 
 func _save(key: String, result: Dictionary) -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(directory))
-	var file := FileAccess.open_compressed(cache_file(key), FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+	var dst := cache_file(key)
+	var tmp := dst + ".tmp"
+	var tmp_abs := ProjectSettings.globalize_path(tmp)
+	var file := FileAccess.open_compressed(tmp, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
 	if file == null:
 		return
 	file.store_var(result)
+	var err := file.get_error()
 	file.close()
-	_prune()
-
-
-func _prune() -> void:
-	var files := DirAccess.get_files_at(directory)
-	if files.size() <= LIMIT:
+	if err != OK:
+		DirAccess.remove_absolute(tmp_abs)
 		return
+	if DirAccess.rename_absolute(tmp_abs, ProjectSettings.globalize_path(dst)) != OK:
+		DirAccess.remove_absolute(tmp_abs)
+		return
+	_prune(dst)
+
+
+func _prune(keep_path := "") -> void:
+	var files := DirAccess.get_files_at(directory)
 	var dated := []
 	for name in files:
+		if not name.ends_with(".map"):
+			continue
 		var full := directory.path_join(name)
 		dated.append([FileAccess.get_modified_time(full), full])
+	if dated.size() <= LIMIT:
+		return
 	dated.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
-	for i in dated.size() - LIMIT:
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(dated[i][1]))
+	var to_remove: int = dated.size() - LIMIT
+	var removed := 0
+	for entry: Array in dated:
+		if removed >= to_remove:
+			break
+		var full: String = entry[1]
+		if full == keep_path:
+			continue
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(full))
+		removed += 1

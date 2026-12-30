@@ -430,21 +430,12 @@ vec3 grade(vec3 linear_color)
 		c = max(mix(vec3(luma), c, saturation), vec3(0.0));
 	}
 	if (abs(gamma - 1.0) > 0.001)
-		c = pow(max(c, vec3(0.0)), vec3(1.0 / max(gamma, 0.01)));
+		c = pow(max(c, vec3(1e-7)), vec3(1.0 / max(gamma, 0.01))) * step(vec3(1e-7), c);
 	c *= menu_dim * brightness;
 	float excess = max(brightness - 1.0, saturation - 1.0);
 	if (excess > 0.001)
 		c = soft_clip(c, excess * 4.0);
 	return c;
-}
-
-vec3 linear_to_srgb(vec3 c)
-{
-	vec3 clamped = max(c, vec3(0.0));
-	vec3 lo = clamped * 12.92;
-	vec3 q = sqrt(sqrt(clamped));
-	vec3 hi = (((0.0655327 * q - 0.2934978) * q + 1.0828355) * q + 0.2119473) * q - 0.0667981;
-	return clamp(mix(lo, hi, step(0.0031308, clamped)), 0.0, 1.0);
 }
 
 vec3 dither_srgb(vec3 c, vec2 coord)
@@ -479,10 +470,9 @@ void fragment()
 			direction = adjust_direction(direction, eye_sign);
 		uv = project(direction, UV, fisheye_theta, fisheye_inv_half);
 	}
-	bool explicit_grad = has_mipmaps && ((!direct_equirect && (projection == 1 || projection >= 4)) || (projection == 0 && flat_repeat > 1) || deband.x > 0.0 || alpha_mask != 0);
 	vec2 gx = vec2(0.0);
 	vec2 gy = vec2(0.0);
-	if (explicit_grad)
+	if (has_mipmaps)
 	{
 		if (projection == 4 || projection == 5)
 			cube_face_grad(direction, cube_face(direction), projection == 4, gx, gy);
@@ -490,7 +480,7 @@ void fragment()
 		{
 			gx = dFdx(uv);
 			gy = dFdy(uv);
-			if (projection == 1)
+			if (!direct_equirect && projection == 1)
 			{
 				gx.x -= round(gx.x);
 				gy.x -= round(gy.x);
@@ -529,6 +519,7 @@ void fragment()
 		{
 			vec2 mask_lo = vec2(eye_lo.x, 0.5 + (eye_lo.y - texel_guard.y) * 0.5 + texel_guard.y);
 			vec2 mask_hi = vec2(eye_hi.x, 0.5 + (eye_hi.y + texel_guard.y) * 0.5 - texel_guard.y);
+			mask_lo.y = min(mask_lo.y, mask_hi.y);
 			mask = mask_alpha(vec2(packed_uv.x, 0.5 + packed_uv.y * 0.5), grad_x * vec2(1.0, 0.5), grad_y * vec2(1.0, 0.5), tex_size, inv_tex_size, mask_lo, mask_hi);
 			packed_uv.y *= 0.5;
 			pack.y *= 0.5;
@@ -542,7 +533,7 @@ void fragment()
 			video_alpha = 0.0;
 		else
 		{
-			vec4 yuva = has_mipmaps ? (explicit_grad ? sample_yuva_grad(packed_uv, grad_x, grad_y) : sample_yuva(packed_uv)) : sample_yuva_lod(packed_uv, 0.0);
+			vec4 yuva = has_mipmaps ? sample_yuva_grad(packed_uv, grad_x, grad_y) : sample_yuva_lod(packed_uv, 0.0);
 			if (!packed_rgb && deband.x > 0.0)
 				yuva = deband_yuva(yuva, packed_uv, FRAGCOORD.xy, grad_x, grad_y, inv_tex_size, eye_lo, eye_hi);
 			if (sharpness > 0.001)
@@ -550,8 +541,8 @@ void fragment()
 				float cas_lod = 0.0;
 				if (has_mipmaps)
 				{
-					vec2 sx = (explicit_grad ? grad_x : dFdx(packed_uv)) * tex_size;
-					vec2 sy = (explicit_grad ? grad_y : dFdy(packed_uv)) * tex_size;
+					vec2 sx = grad_x * tex_size;
+					vec2 sy = grad_y * tex_size;
 					cas_lod = 0.5 * log2(max(max(dot(sx, sx), dot(sy, sy)), 1.0));
 				}
 				float fade = clamp(1.0 - max(cas_lod - 1.0, 0.0) * 0.5, 0.0, 1.0);
@@ -606,7 +597,7 @@ void fragment()
 					k_alpha = cut_invert ? 1.0 - a : a;
 				}
 				vec3 lin = grade(raw);
-				if (alpha_mask != 0 && background_mode != 0 && mask < 0.9999)
+				if (alpha_mask != 0 && background_mode != 0 && mask < 0.9999 && mask_darken > 0.0)
 					lin *= abs(mask_darken - 2.0) < 0.001 ? (mask * mask) : pow(mask, mask_darken);
 				lin_out = lin * visualizer_media_dim;
 			}

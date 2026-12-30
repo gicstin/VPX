@@ -307,6 +307,8 @@ var scene_marks := false
 var drag_speed := 1.0
 var menu_translucent := false
 var lock_horizon := false
+var quick_custom_slots := PackedStringArray(["filename", "lying_down", "passthrough", "flat_rotation", "playback_speed"])
+var invert_twist_rotation := false
 var laser_menu_only := false
 var follow_posture := false
 var look_gain := 1.0
@@ -387,8 +389,9 @@ func _sync_subtitle_size() -> void:
 	if key == subtitle_size_format:
 		return
 	subtitle_size_format = key
-	if subtitle_size_by_format.has(key):
-		apply("subtitle_size", float(subtitle_size_by_format[key]))
+	var raw: Variant = subtitle_size_by_format.get(key)
+	if (raw is float or raw is int) and is_finite(float(raw)):
+		subtitle_size = clampf(float(raw), 0.5, 2.5)
 
 
 func _sync_accent() -> void:
@@ -402,7 +405,6 @@ func set_media_accent(color: Color) -> void:
 		return
 	media_accent_color = color
 	if dynamic_accent:
-		_sync_accent()
 		changed.emit()
 
 
@@ -609,10 +611,12 @@ func apply(property: StringName, value: Variant) -> void:
 			value = int(value)
 		if property == &"music_visualizer_mode" and value == 1:
 			value = 0
-	if property == &"picture_zoom":
+	if property in [&"picture_zoom", &"subtitle_size"]:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
-		value = clampf(float(value), ZOOM_MIN, ZOOM_MAX)
+		value = clampf(float(value), ZOOM_MIN, ZOOM_MAX) if property == &"picture_zoom" else clampf(float(value), 0.5, 2.5)
+	if property == &"quick_custom_slots":
+		value = preload("res://scripts/quick_panel_custom.gd").sanitize_slots(value)
 	if property in [&"photo_pan_x", &"photo_pan_y"]:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
@@ -658,6 +662,8 @@ func apply(property: StringName, value: Variant) -> void:
 			session_format[key] = get(key)
 	if property in FORMAT_PROPERTIES and not detecting and not format_path.is_empty():
 		remember_format()
+	if property in [&"projection", &"stereo"]:
+		_sync_subtitle_size()
 	save_config()
 	changed.emit()
 
@@ -906,19 +912,29 @@ func load_config() -> void:
 	var saved_window: Variant = config.get_value("window", "session", {})
 	window_session = saved_window if saved_window is Dictionary else {}
 	for property in _persisted():
-		set(property, config.get_value("player", property, get(property)))
+		if not config.has_section_key("player", property):
+			continue
+		var raw: Variant = config.get_value("player", property)
+		var expected: Variant = defaults[property]
+		if expected is float or expected is int:
+			if (raw is float or raw is int) and is_finite(float(raw)) and (expected is float or float(raw) == floorf(float(raw))):
+				set(property, type_convert(raw, typeof(expected)))
+		elif typeof(raw) == typeof(expected):
+			set(property, raw)
 	if not config.has_section_key("player", "vr_panel_width") and not config.has_section_key("player", "vr_panel_height") and config.has_section_key("player", "vr_panel_size"):
 		var legacy_panel := float(config.get_value("player", "vr_panel_size", 1.0))
 		if is_finite(legacy_panel):
 			vr_panel_size = legacy_panel
 	if not library_folder_scroll is Dictionary:
 		library_folder_scroll = {}
+	quick_custom_slots = preload("res://scripts/quick_panel_custom.gd").sanitize_slots(quick_custom_slots)
 	if not config.has_section_key("player", "immersive_music_visualizer"):
 		immersive_music_visualizer = music_visualizer and int(config.get_value("player", "music_visualizer_mode", 1)) == 1
 	_validate_visualizer()
 	_validate_spatial()
 	_validate_stereo()
 	background = clampi(int(background), Background.CHROMA_KEY, Background.PANORAMA)
+	subtitle_size = clampf(subtitle_size, 0.5, 2.5) if is_finite(subtitle_size) else 1.0
 	scene_panorama_exposure = clampf(scene_panorama_exposure, -8.0, 8.0) if is_finite(scene_panorama_exposure) else 0.0
 	scene_panorama_brightness = clampf(scene_panorama_brightness, 0.1, 2.0) if is_finite(scene_panorama_brightness) else 0.85
 	scene_panorama_yaw = clampf(scene_panorama_yaw, -180.0, 180.0) if is_finite(scene_panorama_yaw) else 0.0
@@ -936,6 +952,7 @@ func load_config() -> void:
 	if config.has_section_key("player", "screen_distance"):
 		for property in ["grip_action", "trigger_action", "chord_action"]:
 			set(property, maxi(int(get(property)) - 1, 0))
+		save_config()
 	if not config.has_section_key("player", "library_source") and bool(config.get_value("player", "show_favorites", false)):
 		library_source = LibrarySource.FAVORITES
 	legacy_positions = config.get_value("player", "resume_positions", {})
@@ -973,13 +990,13 @@ func _persisted() -> PackedStringArray:
 		"sharpness_level", "gamma", "saturation", "angle_yaw", "angle_pitch", "angle_roll",
 		"match_refresh_rate", "prefer_desktop",
 		"muted", "volume", "decode_mode", "playback_priority", "shuffle", "auto_detect", "hide_menu_on_play",
-		"end_action", "resume_playback", "scene_marks", "drag_speed", "menu_translucent", "lock_horizon", "follow_posture", "look_gain", "grip_action", "trigger_action", "chord_action",
+		"end_action", "resume_playback", "scene_marks", "drag_speed", "menu_translucent", "lock_horizon", "invert_twist_rotation", "follow_posture", "look_gain", "grip_action", "trigger_action", "chord_action",
 		"laser_menu_only", "dim_behind_menu", "menu_follow", "video_follow", "pause_when_removed", "hover_haptics", "face_on_open",
 		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth",
 		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
 		"auto_crop", "deband", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
-		"remote_control", "flat_video_pan", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
+		"remote_control", "flat_video_pan", "quick_custom_slots", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])
 
@@ -998,6 +1015,8 @@ func restore_session_format() -> bool:
 func select_format(mode: int, layout: int) -> void:
 	apply("projection", mode)
 	apply("stereo", layout)
+	if layout == Stereo.MONO and swap_eyes:
+		apply("swap_eyes", false)
 	if not format_path.is_empty():
 		remember_format()
 	for key: String in SESSION_FORMAT_PROPERTIES:

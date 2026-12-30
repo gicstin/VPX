@@ -143,6 +143,7 @@ func rename_current(title_text: String) -> bool:
 		if entry["id"] == active:
 			entry["name"] = title_value
 			return _finish(data)
+	error = "Select a saved profile first"
 	return false
 
 
@@ -160,6 +161,7 @@ func select(id: String) -> bool:
 		return _finish(custom)
 	var entry := find_entry(id)
 	if entry.is_empty():
+		error = "Selected profile not found"
 		return false
 	var previous := snapshot()
 	var data := snapshot()
@@ -203,9 +205,12 @@ func _finish(data: Dictionary) -> bool:
 func _save() -> bool:
 	var config := ConfigFile.new()
 	config.set_value("profiles", "data", snapshot())
+	var tmp_path := ProjectSettings.globalize_path(PATH + ".tmp")
 	var result := config.save(PATH + ".tmp")
 	if result == OK:
-		result = DirAccess.rename_absolute(ProjectSettings.globalize_path(PATH + ".tmp"), ProjectSettings.globalize_path(PATH))
+		result = DirAccess.rename_absolute(tmp_path, ProjectSettings.globalize_path(PATH))
+		if result != OK:
+			DirAccess.remove_absolute(tmp_path)
 	if result != OK:
 		error = "Could not save viewing profiles: " + error_string(result)
 		return false

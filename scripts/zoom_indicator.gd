@@ -24,6 +24,7 @@ func _init() -> void:
 	distance = 1.2
 	drop = 0.2
 	tilt = -10.0
+	accepts_input = false
 
 
 func _ready() -> void:
@@ -80,6 +81,8 @@ func _process(delta: float) -> void:
 	remaining -= delta
 	if remaining <= 0.0 and target_opacity > 0.0:
 		dismiss()
+	if target_opacity <= 0.0:
+		return
 	_refresh()
 
 

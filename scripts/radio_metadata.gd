@@ -63,12 +63,17 @@ func apply_stream(raw: Dictionary) -> void:
 	var tags: Dictionary = raw.get("radio_tags", {})
 	var data := normalize(tags)
 	var bytes: PackedByteArray = raw.get("artwork_data", PackedByteArray())
+	if api_url.is_empty():
+		var raw_meta: Variant = tags.get("icy-metadata-url", "")
+		var meta_url := (raw_meta as String).strip_edges() if raw_meta is String else ""
+		if meta_url.is_empty():
+			var fallback_meta: Variant = tags.get("metadata_url", "")
+			meta_url = (fallback_meta as String).strip_edges() if fallback_meta is String else ""
+		api_url = image_url(meta_url)
 	if data == stream_data and bytes == embedded:
 		return
 	stream_data = data
 	embedded = bytes
-	if api_url.is_empty():
-		api_url = image_url(str(tags.get("icy-metadata-url", tags.get("metadata_url", ""))))
 	_refresh()
 
 
@@ -86,8 +91,12 @@ static func normalize(tags: Dictionary) -> Dictionary:
 				break
 	var title := str(result.get("title", ""))
 	if not result.has("artist") and title.contains(" - "):
-		result["artist"] = title.get_slice(" - ", 0)
-		result["title"] = title.substr(title.find(" - ") + 3)
+		var sep := title.find(" - ")
+		var artist_part := title.left(sep).strip_edges()
+		var title_part := title.substr(sep + 3).strip_edges()
+		if not artist_part.is_empty() and not title_part.is_empty():
+			result["artist"] = artist_part
+			result["title"] = title_part
 	if not result.has("cover"):
 		var link := str(tags.get("streamurl", ""))
 		if link.get_slice("?", 0).get_extension().to_lower() in ["jpg", "jpeg", "png", "webp"]:

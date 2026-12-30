@@ -35,6 +35,7 @@ var symbol_button: Button
 var previous_focus: WeakRef
 var _keys_built := false
 var _reveal := 1.0
+var _last_caret := -1
 
 
 func _ready() -> void:
@@ -86,6 +87,9 @@ func _ready() -> void:
 		if live:
 			edited.emit(text))
 	field.text_submitted.connect(func(_text: String) -> void: _submit())
+	field.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventKey or event is InputEventMouseButton:
+			_sync_caret.call_deferred())
 	layout.add_child(field)
 	suggest_row = HBoxContainer.new()
 	suggest_row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -100,6 +104,11 @@ func _ready() -> void:
 	add_child(dock)
 	_keys_built = true
 	_build_keys()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_RESIZED and _keys_built and visible:
+		_fit_viewport()
 
 
 func _process(delta: float) -> void:
@@ -166,7 +175,7 @@ func _build_keys() -> void:
 			shift_button = _key("⇧", _toggle_shift, 1.3)
 			shift_button.toggle_mode = true
 			row.add_child(shift_button)
-		for column in LETTER_ROWS[row_index].length():
+		for column in maxi(LETTER_ROWS[row_index].length(), SYMBOL_ROWS[row_index].length()):
 			var key := _key("", Callable())
 			key.set_meta("row", row_index)
 			key.set_meta("column", column)
@@ -185,6 +194,7 @@ func _build_keys() -> void:
 	var done := _key("Done", _submit, 1.8)
 	done.theme_type_variation = &"PrimaryButton"
 	bottom.add_child(done)
+	_relabel()
 
 
 func _row() -> HBoxContainer:
@@ -219,19 +229,23 @@ func _fit_viewport() -> void:
 	var view := Vector2(sub.size_2d_override) if sub != null and sub.size_2d_override != Vector2i.ZERO else Vector2(vp.get_visible_rect().size)
 	if view.x <= 0.0:
 		return
-	var fit_x := (view.x - 32.0) / float(PANEL_WIDTH)
+	var avail_x := maxf(view.x - 32.0, 0.0)
+	var fit_x := avail_x / float(PANEL_WIDTH)
 	var target_h := clampf(view.y * 0.60, 310.0, 520.0)
 	var fit_y := clampf((target_h - 310.0) / 210.0, 0.0, 1.0)
-	var fit := clampf(minf(fit_x, lerpf(0.55, 1.0, fit_y)), 0.48, 1.0)
+	var fit := clampf(minf(fit_x, lerpf(0.55, 1.0, fit_y)), 0.25, 1.0)
+	var pad_h := int(roundf(lerpf(10.0, 24.0, fit)))
+	var row_budget := maxf(avail_x - float(pad_h * 2), 0.0)
+	fit = minf(fit, clampf(row_budget / float(PANEL_WIDTH - 48), 0.25, 1.0))
+	pad_h = int(roundf(lerpf(10.0, 24.0, fit)))
 	var gap := roundf(KEY_GAP * fit)
-	panel.custom_minimum_size.x = minf(float(PANEL_WIDTH), maxf(view.x - 32.0, 320.0))
+	panel.custom_minimum_size.x = minf(float(PANEL_WIDTH), avail_x)
 	var pad_v := int(roundf(lerpf(10.0, 20.0, fit_y)))
-	var pad_h := int(roundf(lerpf(14.0, 24.0, fit)))
 	panel.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SURFACE_1, VpxTheme.RIM_BORDER, 1, 20 if fit_y < 0.5 else 26, pad_h, pad_v))
 	if layout != null:
 		layout.add_theme_constant_override("separation", int(roundf(lerpf(6.0, 14.0, fit_y))))
 	field.custom_minimum_size.y = roundf(lerpf(42.0, 64.0, fit_y))
-	var key_font := int(roundf(lerpf(19.0, 28.0, fit_y)))
+	var key_font := int(roundf(lerpf(19.0, 28.0, minf(fit_y, fit))))
 	title_label.add_theme_font_size_override("font_size", int(roundf(lerpf(19.0, 26.0, fit_y))))
 	field.add_theme_font_size_override("font_size", key_font)
 	rows.add_theme_constant_override("separation", int(gap))
@@ -274,6 +288,11 @@ func _insert(text: String) -> void:
 
 
 func _backspace() -> void:
+	if field.has_selection():
+		var start := field.get_selection_from_column()
+		var end := field.get_selection_to_column()
+		_set_text(field.text.substr(0, start) + field.text.substr(end), start)
+		return
 	var column := field.caret_column
 	if column <= 0:
 		return
@@ -294,9 +313,15 @@ func _current_word() -> String:
 	return head.substr(space + 1)
 
 
+func _sync_caret() -> void:
+	if field != null and field.caret_column != _last_caret:
+		_refresh_suggestions()
+
+
 func _refresh_suggestions() -> void:
 	if suggest_row == null:
 		return
+	_last_caret = field.caret_column if field != null else -1
 	for child in suggest_row.get_children():
 		suggest_row.remove_child(child)
 		child.queue_free()

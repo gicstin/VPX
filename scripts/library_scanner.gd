@@ -266,7 +266,7 @@ func _read_dir(dir: DirAccess, path: String, state: Dictionary, serial: int, wor
 			if not name.begins_with("."):
 				if collect_folders_only_matching and not dir.is_link(name):
 					children.append(path.path_join(name))
-				if not state["request"].get("recursive", false) and (not collect_folders_only_matching or words_match(name, words)):
+				if not state["request"].get("recursive", false) and (not collect_folders_only_matching or words_match(name.uri_decode(), words)):
 					_add_folder(state, path, name)
 		elif is_media(name) and (words.is_empty() or words_match(name.uri_decode(), words)):
 			_add_file(state, path, name)
@@ -511,7 +511,8 @@ func _scan_playlist(request: Dictionary) -> PackedStringArray:
 	dir.include_navigational = false
 	var folders: Array[String] = []
 	var names: Array[String] = []
-	dir.list_dir_begin()
+	if dir.list_dir_begin() != OK:
+		return _folder_media(own_folder)
 	var name := dir.get_next()
 	var count := 0
 	while not name.is_empty():

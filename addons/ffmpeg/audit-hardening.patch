@@ -1,0 +1,973 @@
+diff --git a/vpx_vulkan.cpp b/vpx_vulkan.cpp
+--- a/vpx_vulkan.cpp
++++ b/vpx_vulkan.cpp
+@@ -460,6 +460,9 @@
+ 			retired.push_back(stale);
+ 		}
+ 		over_budget = live_bytes.load() + (int64_t)p_size > max_bytes;
++		if (!over_budget) {
++			live_bytes.fetch_add((int64_t)p_size);
++		}
+ 	}
+ 	for (VpxPinnedBuffer *stale : retired) {
+ 		delete stale;
+@@ -467,6 +470,10 @@
+ 	if (over_budget) {
+ 		return nullptr;
+ 	}
++	const auto rollback_reservation = [&]() {
++		std::lock_guard<std::mutex> lock(mutex);
++		live_bytes.fetch_sub((int64_t)p_size);
++	};
+ 
+ 	VpxPinnedBuffer *buffer = new VpxPinnedBuffer();
+ 	buffer->vk = vk;
+@@ -479,6 +486,7 @@
+ 	buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ 	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+ 	if (vk->vkCreateBuffer(vk->device, &buffer_info, nullptr, &buffer->buffer) != VK_SUCCESS) {
++		rollback_reservation();
+ 		delete buffer;
+ 		return nullptr;
+ 	}
+@@ -493,6 +501,7 @@
+ 				VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ 	}
+ 	if (memory_type == UINT32_MAX) {
++		rollback_reservation();
+ 		delete buffer;
+ 		return nullptr;
+ 	}
+@@ -504,15 +513,18 @@
+ 	alloc_info.memoryTypeIndex = memory_type;
+ 	if (vk->vkAllocateMemory(vk->device, &alloc_info, nullptr, &buffer->memory) != VK_SUCCESS) {
+ 		buffer->memory = VK_NULL_HANDLE;
++		rollback_reservation();
+ 		delete buffer;
+ 		return nullptr;
+ 	}
+ 	if (vk->vkBindBufferMemory(vk->device, buffer->buffer, buffer->memory, 0) != VK_SUCCESS) {
++		rollback_reservation();
+ 		delete buffer;
+ 		return nullptr;
+ 	}
+ 	void *mapped = nullptr;
+ 	if (vk->vkMapMemory(vk->device, buffer->memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
++		rollback_reservation();
+ 		delete buffer;
+ 		return nullptr;
+ 	}
+@@ -521,7 +533,6 @@
+ 		std::lock_guard<std::mutex> lock(mutex);
+ 		live_buffers.insert(buffer);
+ 		live_count.fetch_add(1);
+-		live_bytes.fetch_add((int64_t)p_size);
+ 	}
+ 	return buffer;
+ }
+diff --git a/vpx_panorama.cpp b/vpx_panorama.cpp
+--- a/vpx_panorama.cpp
++++ b/vpx_panorama.cpp
+@@ -243,7 +243,8 @@
+ 	RID pipeline;
+ };
+ 
+-static PanoramaMipPipeline *panorama_mip[2] = {};
++static std::mutex panorama_mip_mutex;
++static std::shared_ptr<PanoramaMipPipeline> panorama_mip[2];
+ 
+ static String mip_shader_source(bool p_hdr, bool p_layered) {
+ 	const char *format = p_hdr ? "r16f" : "r8";
+@@ -299,7 +300,8 @@
+ 	}
+ };
+ 
+-static PanoramaAsyncMips *panorama_async = nullptr;
++static std::mutex panorama_async_mutex;
++static std::shared_ptr<PanoramaAsyncMips> panorama_async;
+ static bool panorama_async_failed = false;
+ 
+ class PanoramaPinnedPool {
+@@ -918,10 +920,11 @@
+ 	return p_bytes.size() > 3 && p_bytes[0] == 0xFF && p_bytes[1] == 0xD8 && p_bytes[2] == 0xFF;
+ }
+ 
+-static const PanoramaMipPipeline *ensure_mip_pipeline(RD *p_rd, bool p_hdr) {
+-	PanoramaMipPipeline *&mip = panorama_mip[p_hdr ? 1 : 0];
+-	if (mip != nullptr) {
+-		return mip;
++static std::shared_ptr<PanoramaMipPipeline> ensure_mip_pipeline(RD *p_rd, bool p_hdr) {
++	const int idx = p_hdr ? 1 : 0;
++	std::lock_guard<std::mutex> mip_lock(panorama_mip_mutex);
++	if (panorama_mip[idx]) {
++		return panorama_mip[idx];
+ 	}
+ 	Ref<RDShaderSource> source;
+ 	source.instantiate();
+@@ -929,14 +932,15 @@
+ 	Ref<RDShaderSPIRV> spirv = p_rd->shader_compile_spirv_from_source(source);
+ 	const String compile_error = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
+ 	ERR_FAIL_COND_V_MSG(!compile_error.is_empty(), nullptr, "Panorama mip shader: " + compile_error);
+-	mip = new PanoramaMipPipeline();
++	std::shared_ptr<PanoramaMipPipeline> mip = std::make_shared<PanoramaMipPipeline>();
+ 	mip->shader = p_rd->shader_create_from_spirv(spirv);
+ 	mip->pipeline = p_rd->compute_pipeline_create(mip->shader);
++	panorama_mip[idx] = mip;
+ 	return mip;
+ }
+ 
+ static bool copy_queue_computes(const std::shared_ptr<VpxVulkanDevice> &p_vk) {
+-	if (p_vk->vkGetPhysicalDeviceQueueFamilyProperties == nullptr) {
++	if (!p_vk || p_vk->copy_queue_family == p_vk->queue_family || p_vk->vkGetPhysicalDeviceQueueFamilyProperties == nullptr) {
+ 		return false;
+ 	}
+ 	uint32_t count = 0;
+@@ -946,11 +950,17 @@
+ 	return p_vk->copy_queue_family < count && (families[p_vk->copy_queue_family].queueFlags & VK_QUEUE_COMPUTE_BIT);
+ }
+ 
+-static PanoramaAsyncMips *ensure_async_mips(RD *p_rd, const std::shared_ptr<VpxVulkanDevice> &p_vk) {
+-	if (panorama_async != nullptr && panorama_async->vk == p_vk) {
+-		return panorama_async;
+-	}
+-	if (panorama_async_failed || !p_vk || OS::get_singleton()->has_environment("VPX_PANO_RD_MIPS") || !copy_queue_computes(p_vk)) {
++static std::shared_ptr<PanoramaAsyncMips> ensure_async_mips(RD *p_rd, const std::shared_ptr<VpxVulkanDevice> &p_vk) {
++	{
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		if (panorama_async && panorama_async->vk == p_vk) {
++			return panorama_async;
++		}
++		if (panorama_async_failed) {
++			return nullptr;
++		}
++	}
++	if (!p_vk || OS::get_singleton()->has_environment("VPX_PANO_RD_MIPS") || !copy_queue_computes(p_vk)) {
+ 		return nullptr;
+ 	}
+ 	PackedByteArray code[2];
+@@ -961,7 +971,7 @@
+ 		Ref<RDShaderSPIRV> spirv = p_rd->shader_compile_spirv_from_source(source);
+ 		code[i] = spirv->get_stage_bytecode(RD::SHADER_STAGE_COMPUTE);
+ 	}
+-	PanoramaAsyncMips *async = new PanoramaAsyncMips();
++	std::shared_ptr<PanoramaAsyncMips> async = std::make_shared<PanoramaAsyncMips>();
+ 	async->vk = p_vk;
+ 	bool ok = !code[0].is_empty() && !code[1].is_empty() && async->load(async->vkCreateShaderModule, "vkCreateShaderModule") && async->load(async->vkDestroyShaderModule, "vkDestroyShaderModule") &&
+ 			async->load(async->vkCreateDescriptorSetLayout, "vkCreateDescriptorSetLayout") && async->load(async->vkDestroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout") &&
+@@ -1017,34 +1027,54 @@
+ 	}
+ 	if (!ok) {
+ 		print_line("Panorama mips: async compute unavailable, using the render queue");
+-		delete async;
+-		panorama_async_failed = true;
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		if (!panorama_async || panorama_async->vk != p_vk) {
++			panorama_async_failed = true;
++		}
+ 		return nullptr;
+ 	}
+-	delete panorama_async;
+-	panorama_async = async;
+-	return panorama_async;
++	std::shared_ptr<PanoramaAsyncMips> old_async;
++	{
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		if (panorama_async && panorama_async->vk == p_vk) {
++			return panorama_async;
++		}
++		old_async = std::move(panorama_async);
++		panorama_async = async;
++	}
++	old_async.reset();
++	return async;
+ }
+ 
+ void vpx_panorama_release_shared() {
+-	delete panorama_async;
+-	panorama_async = nullptr;
++	std::shared_ptr<PanoramaAsyncMips> old_async;
++	{
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		old_async = std::move(panorama_async);
++	}
++	old_async.reset();
+ 	{
+ 		std::lock_guard<std::mutex> pool_lock(panorama_pool_mutex);
+ 		panorama_pool.reset();
+ 	}
++	std::shared_ptr<PanoramaMipPipeline> local_mips[2];
++	{
++		std::lock_guard<std::mutex> mip_lock(panorama_mip_mutex);
++		for (int i = 0; i < 2; i++) {
++			local_mips[i] = std::move(panorama_mip[i]);
++		}
++	}
+ 	RenderingServer *rs = RenderingServer::get_singleton();
+ 	RD *rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+-	for (PanoramaMipPipeline *&mip : panorama_mip) {
+-		if (mip == nullptr) {
++	for (std::shared_ptr<PanoramaMipPipeline> &mip : local_mips) {
++		if (!mip) {
+ 			continue;
+ 		}
+ 		if (rd != nullptr) {
+ 			rd->free_rid(mip->pipeline);
+ 			rd->free_rid(mip->shader);
+ 		}
+-		delete mip;
+-		mip = nullptr;
++		mip.reset();
+ 	}
+ }
+ 
+@@ -1163,7 +1193,7 @@
+ 				panorama_pool = std::make_shared<PanoramaPinnedPool>(vk);
+ 			}
+ 			pool = panorama_pool;
+-			if (ensure_async_mips(rd, vk) != nullptr) {
++			if (vk->copy_queue_family != vk->queue_family && ensure_async_mips(rd, vk)) {
+ 				can_async_submit = true;
+ 			}
+ 		}
+@@ -2046,7 +2076,7 @@
+ 				stage = STAGE_FAILED;
+ 				return STATUS_FAILED;
+ 			}
+-			if (owned_images[0] != VK_NULL_HANDLE) {
++			if (vk && vk->copy_queue_family != vk->queue_family && owned_images[0] != VK_NULL_HANDLE) {
+ 				if ((uint64_t)Engine::get_singleton()->get_frames_drawn() < prime_frame + PRIME_FRAMES) {
+ 					return STATUS_LOADING;
+ 				}
+@@ -2108,7 +2138,7 @@
+ bool VPXPanorama::_prepare_gpu() {
+ 	RD *rd = RenderingServer::get_singleton()->get_rendering_device();
+ 	ERR_FAIL_NULL_V(rd, false);
+-	ERR_FAIL_NULL_V(ensure_mip_pipeline(rd, sample_bytes > 1), false);
++	ERR_FAIL_COND_V(!ensure_mip_pipeline(rd, sample_bytes > 1), false);
+ 	gpu_prepared = true;
+ 	Ref<RDTextureView> view;
+ 	view.instantiate();
+@@ -2326,7 +2356,7 @@
+ }
+ 
+ bool VPXPanorama::_submit_face_dma(int p_face) {
+-	if (!can_async_submit || p_face < 0 || p_face >= CUBE_FACES) {
++	if (!can_async_submit || !vk || vk->copy_queue_family == vk->queue_family || p_face < 0 || p_face >= CUBE_FACES) {
+ 		return false;
+ 	}
+ 	if (owned_state.load(std::memory_order_acquire) == OWNED_PENDING) {
+@@ -2430,7 +2460,7 @@
+ }
+ 
+ bool VPXPanorama::_submit_transfer(bool p_direct_shader_read) {
+-	if ((int)layer_buffers.size() < layers) {
++	if (!vk || vk->copy_queue_family == vk->queue_family || (int)layer_buffers.size() < layers) {
+ 		return false;
+ 	}
+ 	for (int layer = 0; layer < layers; layer++) {
+@@ -2547,14 +2577,18 @@
+ }
+ 
+ bool VPXPanorama::_record_async_mips(bool p_direct_shader_read) {
+-	PanoramaAsyncMips *async = panorama_async;
+-	if (async == nullptr || async->vk != vk) {
++	std::shared_ptr<PanoramaAsyncMips> async;
++	{
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		async = panorama_async;
++	}
++	if (!async || async->vk != vk) {
+ 		if (p_direct_shader_read) {
+ 			return false;
+ 		}
+ 		async = ensure_async_mips(RenderingServer::get_singleton()->get_rendering_device(), vk);
+ 	}
+-	if (async == nullptr || scratch_image == VK_NULL_HANDLE) {
++	if (!async || scratch_image == VK_NULL_HANDLE) {
+ 		return false;
+ 	}
+ 	std::vector<VkImageView> plane_views[PLANE_COUNT];
+@@ -2769,17 +2803,22 @@
+ }
+ 
+ void VPXPanorama::_free_async_mips() {
+-	if (panorama_async == nullptr) {
++	std::shared_ptr<PanoramaAsyncMips> async;
++	{
++		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
++		async = panorama_async;
++	}
++	if (!async || async->vk != vk) {
+ 		async_views.clear();
+ 		async_pool = VK_NULL_HANDLE;
+ 		return;
+ 	}
+ 	for (VkImageView view : async_views) {
+-		panorama_async->vkDestroyImageView(vk->device, view, nullptr);
++		async->vkDestroyImageView(vk->device, view, nullptr);
+ 	}
+ 	async_views.clear();
+ 	if (async_pool != VK_NULL_HANDLE) {
+-		panorama_async->vkDestroyDescriptorPool(vk->device, async_pool, nullptr);
++		async->vkDestroyDescriptorPool(vk->device, async_pool, nullptr);
+ 		async_pool = VK_NULL_HANDLE;
+ 	}
+ }
+@@ -2829,6 +2868,9 @@
+ 			initial.push_back(bytes);
+ 			const RID upload_rid = rd->texture_create(staging, view, initial);
+ 			if (!upload_rid.is_valid()) {
++				for (const RID &prev_rid : transient) {
++					rd->free_rid(prev_rid);
++				}
+ 				_release_layer_stores(layer);
+ 				_fail("cannot upload panorama layer");
+ 				return false;
+@@ -2911,7 +2953,14 @@
+ 	std::vector<RID> sets;
+ 	Ref<RDTextureView> slice_view;
+ 	slice_view.instantiate();
+-	const PanoramaMipPipeline *mip = panorama_mip[sample_bytes > 1 ? 1 : 0];
++	std::shared_ptr<PanoramaMipPipeline> mip;
++	{
++		std::lock_guard<std::mutex> mip_lock(panorama_mip_mutex);
++		mip = panorama_mip[sample_bytes > 1 ? 1 : 0];
++	}
++	if (!mip) {
++		return;
++	}
+ 	const int64_t list = rd->compute_list_begin();
+ 	rd->compute_list_bind_compute_pipeline(list, mip->pipeline);
+ 	int64_t spent = 0;
+@@ -2967,19 +3016,25 @@
+ }
+ 
+ void VPXPanorama::_free_transfer(bool p_release_stores) {
++	bool gpu_idle = true;
+ 	if (vk && (transfer_in_flight || worker_transfer_submitted.load(std::memory_order_acquire)) && fence != VK_NULL_HANDLE) {
+ 		VkResult wait_res = VK_TIMEOUT;
+ 		while (wait_res == VK_TIMEOUT) {
+ 			wait_res = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 2000000000ull);
+ 		}
+-		transfer_in_flight = false;
+-		worker_transfer_submitted.store(false, std::memory_order_relaxed);
+-		any_face_dma = false;
++		if (wait_res == VK_SUCCESS) {
++			transfer_in_flight = false;
++			worker_transfer_submitted.store(false, std::memory_order_relaxed);
++			any_face_dma = false;
++		} else {
++			gpu_idle = false;
++		}
+ 	} else if (vk && any_face_dma) {
++		bool drained = false;
+ 		VkFence drain_fence = VK_NULL_HANDLE;
+ 		VkFenceCreateInfo fence_info = {};
+ 		fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+-		if (vk->vkCreateFence(vk->device, &fence_info, nullptr, &drain_fence) == VK_SUCCESS) {
++		if (vk->copy_queue_family != vk->queue_family && vk->vkCreateFence(vk->device, &fence_info, nullptr, &drain_fence) == VK_SUCCESS) {
+ 			VkResult submit_res = VK_SUCCESS;
+ 			{
+ 				std::lock_guard<std::mutex> queue_lock(vk->copy_queue_mutex);
+@@ -2990,10 +3045,32 @@
+ 				while (wait_res == VK_TIMEOUT) {
+ 					wait_res = vk->vkWaitForFences(vk->device, 1, &drain_fence, VK_TRUE, 2000000000ull);
+ 				}
+-			}
+-			vk->vkDestroyFence(vk->device, drain_fence, nullptr);
+-		}
+-		any_face_dma = false;
++				drained = wait_res == VK_SUCCESS;
++			}
++			if (submit_res != VK_SUCCESS || drained) {
++				vk->vkDestroyFence(vk->device, drain_fence, nullptr);
++			}
++		}
++		if (drained) {
++			any_face_dma = false;
++		} else {
++			gpu_idle = false;
++		}
++	}
++	if (!gpu_idle) {
++		if (p_release_stores) {
++			for (int layer = 0; layer < (int)layer_buffers.size(); layer++) {
++				layer_buffers[layer] = nullptr;
++				for (int p = 0; p < PLANE_COUNT; p++) {
++					if (layer < (int)stores[p].size()) {
++						stores[p][layer].bytes = PackedByteArray();
++						stores[p][layer].data = nullptr;
++						stores[p][layer].buffer_offset = 0;
++					}
++				}
++			}
++		}
++		return;
+ 	}
+ 	if (vk) {
+ 		for (int f = 0; f < CUBE_FACES; f++) {
+diff --git a/vpx_audio_resample.cpp b/vpx_audio_resample.cpp
+--- a/vpx_audio_resample.cpp
++++ b/vpx_audio_resample.cpp
+@@ -189,6 +189,9 @@
+ }
+ 
+ AVFrame *vpx_ensure_frame_audio_format(SwrContext *&r_swr, AVFrame *&r_swr_frame, AVChannelLayout &r_in_layout, int &r_in_format, int &r_in_rate, double &r_tail_msec, const AVChannelLayout &p_out_layout, int p_out_rate, AVFrame *p_frame, AVSampleFormat p_target_format, bool p_allow_drain, const VpxTempoState *p_tempo, double p_prev_clock_msec, const std::function<void(const float *, int, double)> &p_emit) {
++	if (p_frame == nullptr || p_frame->ch_layout.nb_channels <= 0) {
++		return nullptr;
++	}
+ 	if (p_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+ 		const int channels = p_frame->ch_layout.nb_channels;
+ 		av_channel_layout_uninit(&p_frame->ch_layout);
+@@ -220,6 +223,9 @@
+ }
+ 
+ int vpx_build_tempo_graph(AVFilterGraph *&r_graph, AVFilterContext *&r_source, AVFilterContext *&r_sink, AVFrame *&r_frame, const AVChannelLayout &p_layout, int p_rate, double p_tempo, int p_filter, int p_quality, bool p_fast) {
++	if (p_rate <= 0 || p_layout.nb_channels <= 0 || !std::isfinite(p_tempo) || p_tempo < 0.01 || p_tempo > 1000.0) {
++		return -1;
++	}
+ 	r_graph = avfilter_graph_alloc();
+ 	char layout[64];
+ 	av_channel_layout_describe(&p_layout, layout, sizeof(layout));
+@@ -243,7 +249,16 @@
+ 				append_filter("alimiter=limit=0.98:level=0");
+ 			}
+ 		} else {
+-			std::snprintf(tempo_part, sizeof(tempo_part), "atempo=%f", p_tempo);
++			double remaining = p_tempo;
++			while (remaining < 0.5) {
++				append_filter("atempo=0.5");
++				remaining /= 0.5;
++			}
++			while (remaining > 100.0) {
++				append_filter("atempo=100.0");
++				remaining /= 100.0;
++			}
++			std::snprintf(tempo_part, sizeof(tempo_part), "atempo=%f", remaining);
+ 			append_filter(tempo_part);
+ 		}
+ 	}
+@@ -263,15 +278,19 @@
+ 	if (ok) {
+ 		AVFilterInOut *outputs = avfilter_inout_alloc();
+ 		AVFilterInOut *inputs = avfilter_inout_alloc();
+-		outputs->name = av_strdup("in");
+-		outputs->filter_ctx = r_source;
+-		outputs->pad_idx = 0;
+-		outputs->next = nullptr;
+-		inputs->name = av_strdup("out");
+-		inputs->filter_ctx = r_sink;
+-		inputs->pad_idx = 0;
+-		inputs->next = nullptr;
+-		ok = avfilter_graph_parse_ptr(r_graph, chain_text.c_str(), &inputs, &outputs, nullptr) >= 0;
++		if (outputs != nullptr && inputs != nullptr) {
++			outputs->name = av_strdup("in");
++			outputs->filter_ctx = r_source;
++			outputs->pad_idx = 0;
++			outputs->next = nullptr;
++			inputs->name = av_strdup("out");
++			inputs->filter_ctx = r_sink;
++			inputs->pad_idx = 0;
++			inputs->next = nullptr;
++			ok = outputs->name != nullptr && inputs->name != nullptr && avfilter_graph_parse_ptr(r_graph, chain_text.c_str(), &inputs, &outputs, nullptr) >= 0;
++		} else {
++			ok = false;
++		}
+ 		avfilter_inout_free(&inputs);
+ 		avfilter_inout_free(&outputs);
+ 	}
+@@ -286,5 +305,11 @@
+ 		return high_quality ? vpx_build_tempo_graph(r_graph, r_source, r_sink, r_frame, p_layout, p_rate, p_tempo, p_filter, p_quality, true) : -1;
+ 	}
+ 	r_frame = av_frame_alloc();
++	if (r_frame == nullptr) {
++		avfilter_graph_free(&r_graph);
++		r_source = nullptr;
++		r_sink = nullptr;
++		return -1;
++	}
+ 	return std::fabs(p_tempo - 1.0) > 0.001 ? (high_quality ? 2 : 1) : 0;
+ }
+diff --git a/vpx_gpu_upload.cpp b/vpx_gpu_upload.cpp
+--- a/vpx_gpu_upload.cpp
++++ b/vpx_gpu_upload.cpp
+@@ -48,8 +48,13 @@
+ 	if (!vk) {
+ 		return;
+ 	}
++	bool any_in_flight = false;
+ 	for (int set = 0; set < SET_COUNT; set++) {
+ 		wait(set);
++		if (in_flight[set]) {
++			any_in_flight = true;
++			continue;
++		}
+ 		for (int plane = 0; plane < PLANE_COUNT; plane++) {
+ 			_free_plane(planes[set][plane]);
+ 		}
+@@ -57,7 +62,7 @@
+ 			vk->vkDestroyFence(vk->device, fences[set], nullptr);
+ 		}
+ 	}
+-	if (command_pool != VK_NULL_HANDLE) {
++	if (!any_in_flight && command_pool != VK_NULL_HANDLE) {
+ 		vk->vkDestroyCommandPool(vk->device, command_pool, nullptr);
+ 	}
+ 	vpx_purge_retired_images(false);
+@@ -149,6 +154,9 @@
+ 		return false;
+ 	}
+ 	wait(p_set);
++	if (failed || in_flight[p_set]) {
++		return false;
++	}
+ 	for (int plane = 0; plane < PLANE_COUNT; plane++) {
+ 		if (!p_used[plane]) {
+ 			continue;
+@@ -280,10 +288,11 @@
+ 	if (res == VK_TIMEOUT) {
+ 		res = vk->vkWaitForFences(vk->device, 1, &fences[p_set], VK_TRUE, UINT64_MAX);
+ 	}
+-	if (res != VK_SUCCESS) {
+-		failed = true;
+-	}
+-	in_flight[p_set] = false;
++	if (res == VK_SUCCESS) {
++		in_flight[p_set] = false;
++	} else {
++		failed = true;
++	}
+ }
+ 
+ #endif // GDEXTENSION
+diff --git a/vpx_dmabuf.h b/vpx_dmabuf.h
+--- a/vpx_dmabuf.h
++++ b/vpx_dmabuf.h
+@@ -43,6 +43,7 @@
+ 
+ private:
+ 	struct CacheKey {
++		uint64_t dev[PLANE_COUNT] = {};
+ 		uint64_t ino[PLANE_COUNT] = {};
+ 		uint64_t offset[PLANE_COUNT] = {};
+ 		uint64_t pitch[PLANE_COUNT] = {};
+@@ -56,7 +57,7 @@
+ 				return false;
+ 			}
+ 			for (int i = 0; i < count; i++) {
+-				if (ino[i] != p_other.ino[i] || offset[i] != p_other.offset[i] || pitch[i] != p_other.pitch[i] ||
++				if (dev[i] != p_other.dev[i] || ino[i] != p_other.ino[i] || offset[i] != p_other.offset[i] || pitch[i] != p_other.pitch[i] ||
+ 						modifier[i] != p_other.modifier[i] || width[i] != p_other.width[i] ||
+ 						height[i] != p_other.height[i] || format[i] != p_other.format[i]) {
+ 					return false;
+@@ -69,6 +70,7 @@
+ 		size_t operator()(const CacheKey &p_key) const {
+ 			uint64_t h = (uint64_t)p_key.count * 0x9e3779b97f4a7c15ULL;
+ 			for (int i = 0; i < p_key.count; i++) {
++				h ^= p_key.dev[i] + 0x517cc1b727220a95ULL + (h << 6) + (h >> 2);
+ 				h ^= p_key.ino[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+ 				h ^= (p_key.offset[i] ^ (p_key.pitch[i] << 16)) + 0xbf58476d1ce4e5b9ULL + (h << 6) + (h >> 2);
+ 				h ^= p_key.modifier[i] + ((uint64_t)(uint32_t)p_key.width[i] << 32) + (uint64_t)(uint32_t)p_key.height[i] + (uint64_t)p_key.format[i];
+diff --git a/vpx_dmabuf.cpp b/vpx_dmabuf.cpp
+--- a/vpx_dmabuf.cpp
++++ b/vpx_dmabuf.cpp
+@@ -159,16 +159,21 @@
+ 	CacheKey key;
+ 	key.count = p_plane_count;
+ 	const int obj_count = MIN(p_desc->nb_objects, (int)PLANE_COUNT);
++	uint64_t obj_dev[PLANE_COUNT] = {};
+ 	uint64_t obj_ino[PLANE_COUNT] = {};
+ 	for (int i = 0; i < obj_count; i++) {
+ 		struct stat info = {};
+ 		if (fstat(p_desc->objects[i].fd, &info) != 0) {
+ 			return nullptr;
+ 		}
++		obj_dev[i] = (uint64_t)info.st_dev;
+ 		obj_ino[i] = (uint64_t)info.st_ino;
+ 	}
+ 	const AVDRMPlaneDescriptor *plane_descs[PLANE_COUNT] = {};
+ 	for (int i = 0; i < p_plane_count; i++) {
++		if (p_sizes[i].x <= 0 || p_sizes[i].y <= 0) {
++			return nullptr;
++		}
+ 		if (separate_layers) {
+ 			const AVDRMLayerDescriptor &layer = p_desc->layers[i];
+ 			if (layer.nb_planes != 1) {
+@@ -182,6 +187,7 @@
+ 		if (plane.object_index < 0 || plane.object_index >= obj_count) {
+ 			return nullptr;
+ 		}
++		key.dev[i] = obj_dev[plane.object_index];
+ 		key.ino[i] = obj_ino[plane.object_index];
+ 		key.offset[i] = (uint64_t)plane.offset;
+ 		key.pitch[i] = (uint64_t)plane.pitch;
+diff --git a/vpx_subtitles.cpp b/vpx_subtitles.cpp
+--- a/vpx_subtitles.cpp
++++ b/vpx_subtitles.cpp
+@@ -796,11 +796,15 @@
+ }
+ 
+ bool VPXSubtitles::load_file(const String &p_path) {
++	const auto set_error = [&](const String &p_msg) {
++		std::lock_guard<std::mutex> lock(mutex);
++		error = p_msg;
++	};
+ 	clear();
+-	error = String();
++	set_error(String());
+ 	PackedByteArray raw = FileAccess::get_file_as_bytes(p_path);
+ 	if (raw.is_empty()) {
+-		error = "cannot read file";
++		set_error("cannot read file");
+ 		return false;
+ 	}
+ 	const String extension = p_path.get_extension().to_lower();
+@@ -814,20 +818,20 @@
+ 	const int buffer_size = 64 * 1024;
+ 	uint8_t *buffer = (uint8_t *)av_malloc(buffer_size);
+ 	if (buffer == nullptr) {
+-		error = "out of memory";
++		set_error("out of memory");
+ 		return false;
+ 	}
+ 	AVIOContext *io = avio_alloc_context(buffer, buffer_size, 0, &reader, &memory_read, nullptr, &memory_seek);
+ 	if (io == nullptr) {
+ 		av_free(buffer);
+-		error = "out of memory";
++		set_error("out of memory");
+ 		return false;
+ 	}
+ 	AVFormatContext *format = avformat_alloc_context();
+ 	if (format == nullptr) {
+ 		av_freep(&io->buffer);
+ 		avio_context_free(&io);
+-		error = "out of memory";
++		set_error("out of memory");
+ 		return false;
+ 	}
+ 	format->pb = io;
+@@ -838,11 +842,11 @@
+ 	int stream_index = -1;
+ 	const AVCodec *codec = nullptr;
+ 	if (packet == nullptr) {
+-		error = "out of memory";
++		set_error("out of memory");
+ 		goto done;
+ 	}
+ 	if (avformat_open_input(&format, p_path.get_file().utf8().get_data(), nullptr, nullptr) < 0) {
+-		error = "unrecognised subtitle format";
++		set_error("unrecognised subtitle format");
+ 		format = nullptr;
+ 		goto done;
+ 	}
+@@ -854,29 +858,29 @@
+ 		}
+ 	}
+ 	if (stream_index < 0) {
+-		error = "no subtitle stream";
++		set_error("no subtitle stream");
+ 		goto done;
+ 	}
+ 	codec = avcodec_find_decoder(format->streams[stream_index]->codecpar->codec_id);
+ 	if (codec == nullptr) {
+-		error = "no decoder";
++		set_error("no decoder");
+ 		goto done;
+ 	}
+ 	codec_context = avcodec_alloc_context3(codec);
+ 	if (codec_context == nullptr) {
+-		error = "out of memory";
++		set_error("out of memory");
+ 		goto done;
+ 	}
+ 	avcodec_parameters_to_context(codec_context, format->streams[stream_index]->codecpar);
+ 	codec_context->pkt_timebase = format->streams[stream_index]->time_base;
+ 	if (avcodec_open2(codec_context, codec, nullptr) < 0) {
+-		error = "cannot open decoder";
++		set_error("cannot open decoder");
+ 		goto done;
+ 	}
+ 	set_codec_name(codec->name);
+ 	while (av_read_frame(format, packet) >= 0) {
+ 		if (packet->stream_index == stream_index) {
+-			AVSubtitle subtitle;
++			AVSubtitle subtitle = {};
+ 			int got = 0;
+ 			if (avcodec_decode_subtitle2(codec_context, &subtitle, &got, packet) >= 0 && got) {
+ 				const double tb_ms = av_q2d(format->streams[stream_index]->time_base) * 1000.0;
+diff --git a/vpx_seek_exec.cpp b/vpx_seek_exec.cpp
+--- a/vpx_seek_exec.cpp
++++ b/vpx_seek_exec.cpp
+@@ -151,7 +151,7 @@
+ 
+ int VideoDecoder::_seek_container(const VpxSeekPlan &p_plan) {
+ 	const int64_t start_ts = video_stream->start_time != AV_NOPTS_VALUE ? video_stream->start_time : 0;
+-	const int64_t target_ts = (int64_t)std::llround(p_plan.target_msec / (video_time_base_in_seconds * 1000.0)) + start_ts;
++	const int64_t target_ts = video_time_base_in_seconds > 0.0 ? (int64_t)std::llround(p_plan.target_msec / (video_time_base_in_seconds * 1000.0)) + start_ts : start_ts;
+ 	int64_t seek_ts = p_plan.seek_pts;
+ 	if (p_plan.has_index && p_plan.next_kf_pts > seek_ts + 2) {
+ 		seek_ts += 2;
+diff --git a/ffmpeg_video_stream.cpp b/ffmpeg_video_stream.cpp
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -135,6 +135,9 @@
+ 	available_audio_frames.clear();
+ 	audio_frame_offset = 0;
+ #ifdef GDEXTENSION
++	if (spatial_configured) {
++		spatial.note_seek();
++	}
+ 	spatial_frame_ready = false;
+ 	resonance_history.clear();
+ 	if (uploader.is_valid() && decoder.is_valid() && !decoder->is_audio_only()) {
+@@ -663,6 +666,9 @@
+ 
+ Error FFmpegVideoStreamPlayback::load(Ref<FileAccess> p_file_access, const String &p_path, Ref<VideoDecoder> p_prepared) {
+ 	decoder = p_prepared.is_valid() ? p_prepared : Ref<VideoDecoder>(memnew(VideoDecoder(p_file_access)));
++	if (decoder.is_null()) {
++		return FAILED;
++	}
+ 	if (!p_path.is_empty()) {
+ 		decoder->set_file_path(p_path);
+ 	}
+@@ -680,8 +686,12 @@
+ #ifdef GDEXTENSION
+ 	if (decoder->get_audio_channel_count() > 0) {
+ 		spatial_rate = decoder->get_audio_mix_rate();
+-		spatial.configure(decoder->get_output_layout(), spatial_rate);
+-		av_channel_layout_copy(&spatial_layout, &decoder->get_output_layout());
++		AVChannelLayout layout = {};
++		decoder->copy_output_layout(layout);
++		spatial.configure(layout, spatial_rate);
++		av_channel_layout_uninit(&spatial_layout);
++		av_channel_layout_copy(&spatial_layout, &layout);
++		av_channel_layout_uninit(&layout);
+ 		spatial_configured = true;
+ 	}
+ #endif
+@@ -725,11 +735,19 @@
+ }
+ 
+ void FFmpegVideoStreamPlayback::play_internal() {
+-	if (decoder->get_decoder_state() == VideoDecoder::FAULTED) {
++	if (decoder.is_null() || decoder->get_decoder_state() == VideoDecoder::FAULTED) {
+ 		playing = false;
+ 		return;
+ 	}
+ 	clear();
++#ifdef GDEXTENSION
++	if (spatial_configured) {
++		spatial.note_seek();
++	}
++#endif
++	if (uploader.is_valid()) {
++		uploader->request_flush();
++	}
+ 	playback_position = 0;
+ 	if (started || decoder->get_open_status() != 2) {
+ 		decoder->seek(0);
+@@ -765,6 +783,9 @@
+ }
+ 
+ double FFmpegVideoStreamPlayback::get_length_internal() const {
++	if (decoder.is_null()) {
++		return 0.0;
++	}
+ 	return decoder->get_duration() / 1000.0f;
+ }
+ 
+@@ -969,6 +990,9 @@
+ }
+ 
+ int FFmpegVideoStreamPlayback::get_mix_rate_internal() const {
++	if (decoder.is_null()) {
++		return 0;
++	}
+ 	return decoder->get_audio_mix_rate();
+ }
+ 
+@@ -978,7 +1002,7 @@
+ 		return spatial.get_output_channels();
+ 	}
+ #endif
+-	return decoder->get_audio_channel_count();
++	return decoder.is_valid() ? decoder->get_audio_channel_count() : 0;
+ }
+ 
+ void FFmpegVideoStreamPlayback::set_listener_orientation(const Basis &p_basis) {
+diff --git a/video_decoder.h b/video_decoder.h
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -604,6 +604,16 @@
+ 	bool is_audio_only() const { return audio_only; }
+ 	Dictionary get_stream_metadata() const;
+ 	const AVChannelLayout &get_output_layout() const { return output_ch_layout; }
++	void copy_output_layout(AVChannelLayout &r_out) const {
++		av_channel_layout_uninit(&r_out);
++		if (audio_buffer_mutex.is_valid()) {
++			audio_buffer_mutex->lock();
++			av_channel_layout_copy(&r_out, &output_ch_layout);
++			audio_buffer_mutex->unlock();
++		} else {
++			av_channel_layout_copy(&r_out, &output_ch_layout);
++		}
++	}
+ 	bool is_multiview() const { return multiview; }
+ #ifdef GDEXTENSION
+ 	void set_visualizer_enabled(bool p_enabled, const Vector<Ref<DecodedAudioFrame>> &p_pending);
+diff --git a/video_decoder.cpp b/video_decoder.cpp
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -58,6 +58,10 @@
+ 	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+ 
++static inline double vpx_tb_seconds(const AVRational &p_tb) {
++	return p_tb.den != 0 ? p_tb.num / (double)p_tb.den : 0.0;
++}
++
+ #include <cstdio>
+ #include <cstring>
+ #include <iterator>
+@@ -697,7 +701,7 @@
+ 		audio_only = true;
+ 		video_stream = nullptr;
+ 		audio_stream = format_context->streams[audio_stream_index];
+-		audio_time_base_in_seconds = audio_stream->time_base.num / (double)audio_stream->time_base.den;
++		audio_time_base_in_seconds = vpx_tb_seconds(audio_stream->time_base);
+ 		if (format_context->duration != AV_NOPTS_VALUE) {
+ 			duration = format_context->duration / (double)AV_TIME_BASE * 1000.0;
+ 		} else if (audio_stream->duration > 0) {
+@@ -747,7 +751,7 @@
+ 	}
+ 
+ 	video_stream = format_context->streams[stream_index];
+-	video_time_base_in_seconds = video_stream->time_base.num / (double)video_stream->time_base.den;
++	video_time_base_in_seconds = vpx_tb_seconds(video_stream->time_base);
+ 	if (video_stream->duration > 0) {
+ 		duration = video_stream->duration * video_time_base_in_seconds * 1000.0;
+ 	} else {
+@@ -768,7 +772,7 @@
+ 	int audio_stream_index = av_find_best_stream(format_context, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+ 	if (audio_stream_index >= 0) {
+ 		audio_stream = format_context->streams[audio_stream_index];
+-		audio_time_base_in_seconds = audio_stream->time_base.num / (double)audio_stream->time_base.den;
++		audio_time_base_in_seconds = vpx_tb_seconds(audio_stream->time_base);
+ 	}
+ 	_open_external_audio();
+ 	_collect_container_metadata();
+@@ -842,7 +846,7 @@
+ 		return;
+ 	}
+ 	audio_stream = audio_format_context->streams[index];
+-	audio_time_base_in_seconds = audio_stream->time_base.num / (double)audio_stream->time_base.den;
++	audio_time_base_in_seconds = vpx_tb_seconds(audio_stream->time_base);
+ 	print_line(vformat("External audio stream %s", avcodec_get_name(audio_stream->codecpar->codec_id)));
+ }
+ 
+@@ -1055,6 +1059,9 @@
+ 		uint8_t *d = dst->data[plane];
+ 		const uint8_t *l = left->data[plane];
+ 		const uint8_t *r = right->data[plane];
++		if (d == nullptr || l == nullptr || r == nullptr) {
++			return Ref<FFmpegFrame>();
++		}
+ 		for (int y = 0; y < rows; y++) {
+ 			memcpy(d, l, (size_t)bytes);
+ 			if (right_bytes > 0) {
+@@ -1206,7 +1213,7 @@
+ 	swr_in_format = -1;
+ 	swr_in_rate = 0;
+ 	audio_stream = stream;
+-	audio_time_base_in_seconds = stream->time_base.num / (double)stream->time_base.den;
++	audio_time_base_in_seconds = vpx_tb_seconds(stream->time_base);
+ 	has_audio = true;
+ 	audio_index.store(p_index);
+ 	return true;
+@@ -1260,7 +1267,7 @@
+ }
+ 
+ void VideoDecoder::_decode_subtitle_packet(AVPacket *p_packet) {
+-	AVSubtitle subtitle;
++	AVSubtitle subtitle = {};
+ 	int got = 0;
+ 	if (avcodec_decode_subtitle2(subtitle_codec_context, &subtitle, &got, p_packet) < 0 || !got) {
+ 		return;
+@@ -1301,11 +1308,11 @@
+ 	}
+ 	for (unsigned i = 0; i < format_context->nb_chapters; i++) {
+ 		const AVChapter *chapter = format_context->chapters[i];
+-		const double scale = chapter->time_base.num / (double)chapter->time_base.den;
+-		const int64_t origin = format_context->start_time != AV_NOPTS_VALUE ? av_rescale_q(format_context->start_time, AV_TIME_BASE_Q, chapter->time_base) : 0;
++		const double scale = vpx_tb_seconds(chapter->time_base);
++		const int64_t origin = (format_context->start_time != AV_NOPTS_VALUE && chapter->time_base.num != 0 && chapter->time_base.den != 0) ? av_rescale_q(format_context->start_time, AV_TIME_BASE_Q, chapter->time_base) : 0;
+ 		Dictionary entry;
+-		entry["start"] = (chapter->start - origin) * scale;
+-		entry["end"] = (chapter->end - origin) * scale;
++		entry["start"] = chapter->start != AV_NOPTS_VALUE ? (chapter->start - origin) * scale : 0.0;
++		entry["end"] = chapter->end != AV_NOPTS_VALUE ? (chapter->end - origin) * scale : 0.0;
+ 		const AVDictionaryEntry *title = av_dict_get(chapter->metadata, "title", nullptr, 0);
+ 		entry["title"] = title != nullptr ? String::utf8(title->value) : String();
+ 		result.push_back(entry);
+@@ -1328,7 +1335,7 @@
+ 	swr_in_rate = 0;
+ 	tempo_reset = true;
+ 	const int64_t start_ts = audio_stream != nullptr && audio_stream->start_time != AV_NOPTS_VALUE ? audio_stream->start_time : 0;
+-	const int64_t target_ts = audio_stream != nullptr ? (int64_t)(p_target_timestamp / audio_time_base_in_seconds / 1000.0) + start_ts : 0;
++	const int64_t target_ts = (audio_stream != nullptr && audio_time_base_in_seconds > 0.0) ? (int64_t)(p_target_timestamp / audio_time_base_in_seconds / 1000.0) + start_ts : 0;
+ 	playback_clock_msec.set(p_target_timestamp);
+ 	last_decoded_frame_time.set(p_target_timestamp);
+ 	audio_clock_msec = p_target_timestamp;
+@@ -3231,6 +3238,9 @@
+ 				const int src_ls = av_frame->linesize[plane_i];
+ 				uint8_t *dst_p = dst->data[plane_i];
+ 				const int dst_ls = dst->linesize[plane_i];
++				if (src == nullptr || dst_p == nullptr) {
++					continue;
++				}
+ 				if (src_ls == dst_ls && src_ls >= row_bytes) {
+ 					memcpy(dst_p, src, (size_t)dst_ls * plane_rows);
+ 				} else {
+@@ -3260,6 +3270,9 @@
+ 		const int strip_count = MAX(1, (int)(((int64_t)row_bytes * rows + UPLOAD_STRIP_BYTES - 1) / UPLOAD_STRIP_BYTES));
+ 		const int strip_rows = (rows + strip_count - 1) / strip_count;
+ 		const uint8_t *src = av_frame->data[plane_i];
++		if (src == nullptr) {
++			continue;
++		}
+ 		const int linesize = av_frame->linesize[plane_i];
+ 		Vector<PackedByteArray> strips;
+ 		for (int strip_i = 0; strip_i < strip_count; strip_i++) {
+@@ -3677,8 +3690,10 @@
+ 		retired_frames_mutex->unlock();
+ 	}
+ 	if (p_wait) {
+-		_wake_decoder();
+-		decoder_commands.push_and_sync(this, &VideoDecoder::_seek_command, p_time, gen);
++		if (thread != nullptr && decoding_active.load()) {
++			_wake_decoder();
++			decoder_commands.push_and_sync(this, &VideoDecoder::_seek_command, p_time, gen);
++		}
+ 	} else {
+ 		decoder_commands.push(this, &VideoDecoder::_seek_command, p_time, gen);
+ 		_wake_decoder();
+@@ -4033,6 +4048,10 @@
+ 	const int strip_bytes = 2 << 20;
+ 	const int chroma_w = chroma_size.x > 0 ? chroma_size.x : (frame_size.x + 1) / 2;
+ 	for (int plane_i = 0; plane_i < pinned_plane_count; plane_i++) {
++		const uint8_t *src = av_frame->data[plane_i];
++		if (src == nullptr) {
++			continue;
++		}
+ 		const int semiplanar_factor = (format == FFmpegFrameFormat::NV12 || format == FFmpegFrameFormat::P016) && plane_i == 1 ? 2 : 1;
+ 		const int row_bytes = (plane_i == 0 || plane_i == 3 ? frame_size.x : chroma_w) * bytes_per_sample * semiplanar_factor;
+ 		const int rows = pinned_rows[plane_i];
+@@ -4045,7 +4064,7 @@
+ 			const int first_row = strip_i * strip_rows;
+ 			const int strip_row_count = MIN(strip_rows, rows - first_row);
+ 			for (int y = 0; y < strip_row_count; y++) {
+-				memcpy(strip.ptrw() + (size_t)y * row_bytes, av_frame->data[plane_i] + (size_t)(first_row + y) * av_frame->linesize[plane_i], row_bytes);
++				memcpy(strip.ptrw() + (size_t)y * row_bytes, src + (size_t)(first_row + y) * av_frame->linesize[plane_i], row_bytes);
+ 			}
+ 			strips.push_back(strip);
+ 		}

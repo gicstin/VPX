@@ -331,7 +331,7 @@ func _start_hmd_capture_async() -> void:
 	if stopping:
 		return
 	var path := ProjectSettings.globalize_path(HMD_LOG_PATH)
-	var pid := OS.create_process("sh", ["-c", "exec adb -s '%s' logcat -T 1 -v time VrApi:I WiVRn:V *:S </dev/null > '%s' 2>/dev/null" % [serial, path]])
+	var pid := OS.create_process("sh", ["-c", "exec adb -s \"$1\" logcat -T 1 -v time VrApi:I WiVRn:V *:S </dev/null > \"$2\" 2>/dev/null", "_", serial, path])
 	file_mutex.lock()
 	if _exiting:
 		file_mutex.unlock()
@@ -385,8 +385,11 @@ func _exit_tree() -> void:
 	_flush_seek()
 	_flush_setting()
 	info("VPX exit")
+	file_mutex.lock()
 	if file != null:
 		file.close()
+		file = null
+	file_mutex.unlock()
 
 
 class _ProcessStartProbe extends Node:

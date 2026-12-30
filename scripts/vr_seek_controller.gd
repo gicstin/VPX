@@ -4,6 +4,7 @@ const WARM_DELAY_SECONDS := 0.45
 
 var pinned_press_controller: XRController3D
 var _warm_serial := 0
+var _last_available := false
 
 
 func bind(main: Node3D) -> void:
@@ -51,7 +52,10 @@ func _run_transport(main: Node3D, action: String) -> void:
 			else:
 				player.set_loop_point()
 				if bar != null:
-					bar.show_feedback("Loop B · %s" % _fmt(player.loop_b) if player.loop_b >= 0.0 else "Loop A · %s" % _fmt(player.loop_a))
+					if player.loop_b >= 0.0:
+						bar.show_feedback("Loop B · %s" % _fmt(player.loop_b))
+					elif player.loop_a >= 0.0:
+						bar.show_feedback("Loop A · %s" % _fmt(player.loop_a))
 		"menu":
 			if bar != null:
 				bar.close_bar()
@@ -128,7 +132,9 @@ func _active_controller(main: Node3D) -> XRController3D:
 			if c != null and c.get_is_active():
 				return c
 		return main.active_hand
-	return main.trigger_help_controller
+	if is_instance_valid(main.trigger_help_controller) and main.trigger_help_controller.get_is_active():
+		return main.trigger_help_controller
+	return null
 
 
 func on_trigger_held(main: Node3D, held: bool, controller: XRController3D) -> void:
@@ -199,13 +205,17 @@ func update(main: Node3D) -> void:
 	if bar.scenes_source == null and main.ui != null:
 		bar.scenes_source = main.ui.get("_scenes")
 	if not bar.active:
-		if available(main):
+		var is_avail := available(main)
+		if is_avail and not _last_available:
 			main._refresh_help()
+		_last_available = is_avail
 		return
 	if not available(main):
+		_last_available = false
 		pinned_press_controller = null
 		bar.close_bar()
 		return
+	_last_available = true
 	var ctrl := _active_controller(main)
 	if ctrl != null:
 		bar.update_hover(ctrl.global_position, ctrl.aim_direction())
@@ -218,19 +228,22 @@ func schedule_warm(main: Node3D) -> void:
 	if path.is_empty() or path.contains("://"):
 		return
 	_warm_serial += 1
-	var serial := _warm_serial
-	var open_serial: int = main.player.open_serial
-	main.get_tree().create_timer(WARM_DELAY_SECONDS).timeout.connect(func() -> void:
-		if serial != _warm_serial or not is_instance_valid(main) or not is_instance_valid(main.player):
-			return
-		if main.player.open_serial != open_serial or main.player.current_path != path:
-			return
-		if main.ui != null and main.ui.previews != null:
-			main.ui.previews.warm(main.player))
+	var main_ref: WeakRef = weakref(main)
+	main.get_tree().create_timer(WARM_DELAY_SECONDS).timeout.connect(_on_warm_timeout.bind(_warm_serial, main.player.open_serial, path, main_ref))
+
+
+func _on_warm_timeout(serial: int, open_serial: int, path: String, main_ref: WeakRef) -> void:
+	var target: Node3D = main_ref.get_ref() as Node3D
+	if serial != _warm_serial or target == null or not is_instance_valid(target.player):
+		return
+	if target.player.open_serial != open_serial or target.player.current_path != path:
+		return
+	if target.ui != null and target.ui.previews != null:
+		target.ui.previews.warm(target.player)
 
 
 static func _fmt(seconds: float) -> String:
-	var total := int(seconds)
+	var total := int(maxf(seconds, 0.0)) if is_finite(seconds) else 0
 	return "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]
 
 

@@ -4,7 +4,7 @@ extends RefCounted
 
 static var _audio_sigs := {}
 static var _network_cls: Script
-const WEB_DIRECT_EXTENSIONS := ["mp4", "mkv", "webm", "mov", "m4v", "ts", "m3u8", "mpd", "avi", "wmv", "flv", "mpg", "mpeg", "jpg", "jpeg", "png", "webp", "mp3", "flac", "wav", "ogg", "opus", "oga", "m4a", "aac", "mka", "ac3", "eac3", "dts", "wma", "aiff", "aif", "m4b", "aob", "dsf"]
+static var _web_video_cls: Script
 static var _config_save_task := -1
 static var _last_desktop_screen := -1
 static var _last_desktop_rate := 0.0
@@ -61,9 +61,10 @@ static func wait_config_save() -> void:
 static func start_config_save(window_session: Dictionary, persisted: Dictionary, placement_ver: int, depth_ver: int, config_path: String) -> void:
 	wait_config_save()
 	var ws := window_session.duplicate(true)
+	var ps := persisted.duplicate(true)
 	var log_node := _al(&"Log")
 	_config_save_task = WorkerThreadPool.add_task(func() -> void:
-		var err := save_config_snapshot(ws, persisted, placement_ver, depth_ver, config_path)
+		var err := save_config_snapshot(ws, ps, placement_ver, depth_ver, config_path)
 		if err != OK and log_node != null:
 			log_node.call_deferred("warn", "settings: cannot save: " + error_string(err)))
 
@@ -198,7 +199,9 @@ static func make_music_visualizer(main: Node) -> Node3D:
 	visualizer.player = main.player
 	visualizer.camera = main.camera
 	visualizer.menu = main.panel
-	visualizer.desktop_rect = main.photo_bar.root.spectrum_view if main.desktop_mode else main.music_panel.view.spectrum_view
+	var host: Object = main.photo_bar if main.desktop_mode else main.music_panel
+	var view: Object = host.get("root" if main.desktop_mode else "view") if is_instance_valid(host) else null
+	visualizer.desktop_rect = view.get("spectrum_view") if is_instance_valid(view) else null
 	main.add_child(visualizer)
 	return visualizer
 
@@ -601,15 +604,9 @@ static func clear_dir(target: String) -> void:
 
 
 static func web_needs_resolve(url: String) -> bool:
-	if not (url.begins_with("http://") or url.begins_with("https://")):
-		return false
-	var authority := url.get_slice("://", 1).get_slice("/", 0).get_slice("?", 0).get_slice("#", 0)
-	var host := authority.get_slice("@", authority.count("@")).get_slice(":", 0).to_lower()
-	if host == "localhost" or host.ends_with(".local") or host.begins_with("10.") or host.begins_with("192.168.") or host.begins_with("127."):
-		return false
-	if host.begins_with("172.") and int(host.get_slice(".", 1)) >= 16 and int(host.get_slice(".", 1)) <= 31:
-		return false
-	return url.get_slice("?", 0).get_slice("#", 0).get_file().get_extension().to_lower() not in WEB_DIRECT_EXTENSIONS
+	if _web_video_cls == null:
+		_web_video_cls = load("res://scripts/web_video.gd")
+	return _web_video_cls.needs_resolve(url)
 
 
 static func network_script() -> Script:

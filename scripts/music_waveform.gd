@@ -14,7 +14,8 @@ static func capture_frames(viz: Variant, frames: PackedVector2Array, rate: float
 	if frames.is_empty():
 		return
 	var power: Vector3 = viz.audio_power
-	var power_blend := 1.0 - exp(-48000.0 / (256.0 * maxf(rate, 1.0)))
+	var safe_rate := maxf(rate, 1.0)
+	var power_blend := 1.0 - exp(-48000.0 / (256.0 * safe_rate))
 	if not capture_scope and not capture_wave:
 		for frame: Vector2 in frames:
 			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
@@ -33,10 +34,10 @@ static func capture_frames(viz: Variant, frames: PackedVector2Array, rate: float
 	var wave_right: PackedFloat32Array = viz.wave_right
 	var scope_left: PackedFloat32Array = viz.scope_left
 	var scope_right: PackedFloat32Array = viz.scope_right
-	var wave_step := WAVE_RATE / rate
-	var low_blend := 1.0 - exp(-TAU * 180.0 / rate)
-	var dc_blend := 1.0 - exp(-TAU * 25.0 / rate)
-	var scope_blend := 1.0 - exp(-TAU * 1600.0 / rate)
+	var wave_step := WAVE_RATE / safe_rate
+	var low_blend := 1.0 - exp(-TAU * 180.0 / safe_rate)
+	var dc_blend := 1.0 - exp(-TAU * 25.0 / safe_rate)
+	var scope_blend := 1.0 - exp(-TAU * 1600.0 / safe_rate)
 	if capture_scope:
 		var trigger: float = viz.mono_low
 		var display: float = viz.mono_smooth
@@ -44,8 +45,8 @@ static func capture_frames(viz: Variant, frames: PackedVector2Array, rate: float
 		var mono_buf: PackedFloat32Array = viz.mono
 		var trig_buf: PackedFloat32Array = viz.mono_trigger
 		var mono_size := mono_buf.size()
-		var trigger_blend := 1.0 - exp(-TAU * 300.0 / rate)
-		var display_blend := 1.0 - exp(-TAU * 3000.0 / rate)
+		var trigger_blend := 1.0 - exp(-TAU * 300.0 / safe_rate)
+		var display_blend := 1.0 - exp(-TAU * 3000.0 / safe_rate)
 		for frame: Vector2 in frames:
 			power = power.lerp(Vector3(frame.x * frame.x, frame.y * frame.y, frame.x * frame.y), power_blend)
 			phase += wave_step
@@ -158,12 +159,14 @@ static func update_scope(viz: Variant, rate: float, delta: float) -> void:
 					cur = 0
 			wave[point] = total / (to - from)
 			peak = maxf(peak, absf(wave[point]))
-	var wanted_gain := clampf(0.8 / maxf(peak, 0.0001), 1.0, 10.0)
-	var gain: float = viz.scope_gain
-	gain = lerpf(gain, wanted_gain, 1.0 - exp(-delta * (12.0 if wanted_gain < gain else 2.0)))
-	viz.scope_gain = gain
+	if is_finite(peak):
+		var wanted_gain := clampf(0.8 / maxf(peak, 0.0001), 1.0, 10.0)
+		var gain: float = viz.scope_gain
+		gain = lerpf(gain, wanted_gain, 1.0 - exp(-delta * (12.0 if wanted_gain < gain else 2.0)))
+		viz.scope_gain = gain
+	var scope_gain: float = viz.scope_gain
 	for point in SCOPE_POINTS:
-		wave[point] = tanh(wave[point] * gain * 1.2)
+		wave[point] = tanh(wave[point] * scope_gain * 1.2)
 	viz.spectrum.wave = wave
 
 

@@ -19,7 +19,7 @@ const FILENAME_EXAMPLES := [
 const MEDIA_EXTENSIONS := {"mp4": true, "mkv": true, "mov": true, "webm": true, "avi": true, "m4v": true, "mpg": true, "mpeg": true, "ts": true, "m2ts": true, "mts": true, "ogv": true, "wmv": true, "flv": true, "jpg": true, "jpeg": true, "png": true, "webp": true, "exr": true, "hdr": true}
 const MEDIA_EXTENSIONS_UPPER := {"MP4": true, "MKV": true, "MOV": true, "WEBM": true, "AVI": true, "M4V": true, "MPG": true, "MPEG": true, "TS": true, "M2TS": true, "MTS": true, "OGV": true, "WMV": true, "FLV": true, "JPG": true, "JPEG": true, "PNG": true, "WEBP": true, "EXR": true, "HDR": true}
 
-const COMPOUND_SUFFIXES := {"": true, "LR": true, "RL": true, "SBS": true, "HSBS": true, "FSBS": true, "TB": true, "BT": true, "OU": true, "HOU": true, "HTB": true, "MONO": true, "3D": true, "3DH": true, "3DV": true}
+const COMPOUND_SUFFIXES := {"": true, "LR": true, "RL": true, "SBS": true, "HSBS": true, "FSBS": true, "TB": true, "BT": true, "OU": true, "HOU": true, "FOU": true, "HTB": true, "FTB": true, "MONO": true, "2D": true, "3D": true, "3DH": true, "3DV": true, "SIDEBYSIDE": true, "OVERUNDER": true, "TOPBOTTOM": true}
 const UNTAGGED := {"projection": -1, "stereo": -1, "fov": 0.0, "alpha": false, "swap": false, "half": false, "wants_3d": false, "projection_conflict": false, "stereo_conflict": false}
 
 static var token_regex := RegEx.create_from_string("[\\p{L}\\p{N}]+")
@@ -347,7 +347,7 @@ static func guess_format(path: String, aspect: float, metadata := {}, title := "
 			if title_tags[field] >= 0:
 				tags[field] = title_tags[field]
 				tags[field + "_conflict"] = false
-		if title_tags["fov"] > 0.0:
+		if title_tags["projection"] >= 0 or title_tags["fov"] > 0.0:
 			tags["fov"] = title_tags["fov"]
 		if title_tags["stereo"] >= 0:
 			tags["swap"] = title_tags["swap"]
@@ -369,7 +369,7 @@ static func guess_format(path: String, aspect: float, metadata := {}, title := "
 			projection = 0
 		elif stereo >= 0:
 			projection = guess_projection(stereo, aspect)
-		elif path.get_extension().to_lower() in ["jpg", "jpeg", "png", "webp", "exr", "hdr"] and is_finite(aspect) and absf(aspect - 2.0) < 0.05:
+		elif path.get_slice("?", 0).get_slice("#", 0).get_extension().to_lower() in ["jpg", "jpeg", "png", "webp", "exr", "hdr"] and is_finite(aspect) and absf(aspect - 2.0) < 0.05:
 			projection = 1
 		else:
 			projection = 0

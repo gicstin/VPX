@@ -69,8 +69,8 @@ void fragment()
 			vec2 px = TEXTURE_PIXEL_SIZE;
 			if (UV.y < px.y * 22.0 || UV.x < px.x * 16.0 || UV.x > 1.0 - px.x * 16.0)
 			{
-				float top_bevel = smoothstep(px.y * 22.0, 0.0, UV.y) * smoothstep(0.0, px.x * 16.0, UV.x) * smoothstep(1.0, 1.0 - px.x * 16.0, UV.x);
-				float edge_x = smoothstep(px.x * 16.0, 0.0, min(UV.x, 1.0 - UV.x));
+				float top_bevel = (1.0 - smoothstep(0.0, px.y * 22.0, UV.y)) * smoothstep(0.0, px.x * 16.0, UV.x) * (1.0 - smoothstep(1.0 - px.x * 16.0, 1.0, UV.x));
+				float edge_x = 1.0 - smoothstep(0.0, px.x * 16.0, min(UV.x, 1.0 - UV.x));
 				color += v_rim_tint * (top_bevel * rim_sheen + edge_x * rim_sheen * 0.25) * glass_strength * smoothstep(0.65, 0.98, mask);
 			}
 		}

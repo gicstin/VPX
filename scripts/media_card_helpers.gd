@@ -4,10 +4,15 @@ const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const FormatDetector := preload("res://scripts/format_detector.gd")
 
 static var _audio_ext_map := {}
+static var _image_ext_map := {}
+static var _ext_kind_map := {}
+static var _hdr_ext_map := {"exr": true, "hdr": true}
+static var _ext_icons := ["film", "photo", "audio"]
 static var _sheen_tex: GradientTexture2D
 static var _rating_styles: Dictionary = {}
 static var _scrub_bar_style: StyleBoxFlat
 static var _scrub_fill_style: StyleBoxFlat
+static var _scrub_fill_accent := Color(0, 0, 0, 0)
 static var _lib: Node
 static var _mi: Node
 static var _tips: Node
@@ -25,21 +30,92 @@ static func _ensure_als() -> void:
 	_tips = tree.root.get_node_or_null(^"Tooltips")
 
 
+static func _ext_lower(media: String) -> String:
+	var end := media.length()
+	var q := media.find("?")
+	if q >= 0 and q < end:
+		end = q
+	var h := media.find("#")
+	if h >= 0 and h < end:
+		end = h
+	if end <= 0:
+		return ""
+	var dot := media.rfind(".", end - 1)
+	var slash := media.rfind("/", end - 1)
+	if dot <= slash:
+		return ""
+	return media.substr(dot + 1, end - dot - 1).to_lower()
+
+
+static func _ensure_ext_maps() -> void:
+	if not _ext_kind_map.is_empty():
+		return
+	for ext: String in PanoramaFiles.IMAGE_EXTENSIONS:
+		_image_ext_map[ext] = true
+		_ext_kind_map[ext] = 1
+	for ext: String in VPXPlayer.AUDIO_EXTENSIONS:
+		_audio_ext_map[ext] = true
+		_ext_kind_map[ext] = 2
+
+
 static func is_audio_ext(media: String) -> bool:
-	if _audio_ext_map.is_empty():
-		for ext: String in VPXPlayer.AUDIO_EXTENSIONS:
-			_audio_ext_map[ext] = true
-	var cleaned := media
-	var q := cleaned.find("?")
-	if q >= 0:
-		cleaned = cleaned.substr(0, q)
-	var h := cleaned.find("#")
-	if h >= 0:
-		cleaned = cleaned.substr(0, h)
-	var dot := cleaned.rfind(".")
-	if dot < 0:
-		return false
-	return _audio_ext_map.has(cleaned.substr(dot + 1).to_lower())
+	_ensure_ext_maps()
+	var ext := _ext_lower(media)
+	return not ext.is_empty() and _audio_ext_map.has(ext)
+
+
+static func _format_text(media: String, info: Dictionary, image: bool, prefs: Variant) -> String:
+	if image and info.get("cube", false):
+		return "360°"
+	var has_prefs := prefs is Dictionary
+	var saved: Variant = (prefs as Dictionary).get("format") if has_prefs else null
+	var label := ""
+	var alpha := false
+	var has_saved_alpha := false
+	if saved is Dictionary:
+		label = VPXPlayer.format_label(int(saved.get("projection", 0)), int(saved.get("stereo", 0)))
+		has_saved_alpha = saved.has("alpha_mask")
+		alpha = int(saved["alpha_mask"]) != 0 if has_saved_alpha else VPXPlayer.tags_from_name(media)["alpha"]
+	else:
+		var height := float(info.get("height", 0))
+		var aspect := float(info.get("width", 0)) / height if height > 0.0 else 0.0
+		var guess := VPXPlayer.guess_format(media, aspect, info.get("meta", {}))
+		if guess["tagged"] or (image and guess["projection"] != Settings.ProjectionMode.FLAT):
+			label = VPXPlayer.format_label(guess["projection"], guess["stereo"])
+		alpha = int(guess.get("alpha", 0)) != 0
+	if not has_saved_alpha and has_prefs:
+		alpha = alpha or int((prefs as Dictionary).get(VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0
+	return ("Passthrough" if label.is_empty() else label + "  α") if alpha else label
+
+
+static func _sync_watched_badge(card: Variant, prefs: Variant, has_prefs: bool, image: bool, is_audio: bool) -> void:
+	var show_watched := false
+	var count := 0
+	var audio := is_audio
+	if has_prefs and not image:
+		var listens := int((prefs as Dictionary).get("listen_count", 0))
+		audio = listens > 0 or is_audio
+		count = listens if audio else int((prefs as Dictionary).get("view_count", 0))
+		show_watched = count > 0
+	if show_watched:
+		var wb := ensure_watched_badge(card)
+		if wb != null:
+			if wb.get_child_count() > 0 and wb.get_child(0).get_child_count() > 0:
+				var check_icon := wb.get_child(0).get_child(0) as TextureRect
+				if check_icon != null and not check_icon.modulate.is_equal_approx(VpxTheme.ACCENT_HOVER):
+					check_icon.modulate = VpxTheme.ACCENT_HOVER
+			if not wb.visible:
+				wb.visible = true
+			var wtxt := "%d %s%s" % [count, "listen" if audio else "view", "" if count == 1 else "s"]
+			if card.watched_label.text != wtxt:
+				card.watched_label.text = wtxt
+			var wtip := "%s — playback reached 90%% of the duration" % ("Listened" if audio else "Watched")
+			if wb.tooltip_text != wtip:
+				wb.tooltip_text = wtip
+			card._position_playing_badge()
+	elif card._watched_badge != null and card._watched_badge.visible:
+		card._watched_badge.visible = false
+		card._position_playing_badge()
 
 
 static func ensure_sheen(card: Variant) -> TextureRect:
@@ -87,7 +163,8 @@ static func ensure_scrub(card: Variant) -> void:
 	var sf := Panel.new()
 	sf.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	sf.anchor_left = 0.0; sf.anchor_top = 0.0; sf.anchor_bottom = 1.0; sf.anchor_right = 0.0
-	if _scrub_fill_style == null:
+	if _scrub_fill_style == null or not _scrub_fill_accent.is_equal_approx(VpxTheme.ACCENT_HOVER):
+		_scrub_fill_accent = VpxTheme.ACCENT_HOVER
 		_scrub_fill_style = VpxTheme.accent_flat(3, 0, 0, &"hover")
 	sf.add_theme_stylebox_override("panel", _scrub_fill_style)
 	sb.add_child(sf)
@@ -244,6 +321,9 @@ static func refresh(card: Variant) -> void:
 	if r > 0:
 		var rb := ensure_rating_badge(card)
 		if rb != null:
+			var rfont := VpxTheme.font_caption()
+			if rb.get_theme_font_size("font_size") != rfont:
+				rb.add_theme_font_size_override("font_size", rfont)
 			if not rb.visible:
 				rb.visible = true
 			var rtxt := "★ %d" % r
@@ -266,8 +346,13 @@ static func refresh(card: Variant) -> void:
 	var has_info: bool = mi.entries.has(media)
 	var info: Dictionary = mi.info(media) if has_info else _empty_dict
 	var texture: Texture2D = mi.textures.get(media) if mi.textures.has(media) else (mi.thumbnail(media) if has_info else null)
-	card._apply_thumbnail(texture, media)
-	var image: bool = PanoramaFiles.is_image(media)
+	if texture != null or card.base_thumbnail != null or card.scrubbing_preview or card.thumb == null or card.thumb.texture != null or card.thumb.visible or (card.placeholder != null and not card.placeholder.visible):
+		card._apply_thumbnail(texture, media)
+	_ensure_ext_maps()
+	var ext := _ext_lower(media)
+	var kind: int = int(_ext_kind_map.get(ext, 0))
+	var image: bool = kind == 1
+	var is_audio: bool = kind == 2
 	var width := int(info.get("width", 0)) if not info.is_empty() else 0
 	var height := int(info.get("height", 0)) if not info.is_empty() else 0
 	var duration := float(info.get("duration", 0.0)) if not info.is_empty() else 0.0
@@ -278,53 +363,31 @@ static func refresh(card: Variant) -> void:
 	var format := ""
 	if dir_folder:
 		format = "%d items" % card.cover_count
-	elif not has_prefs and info.is_empty() and not image:
+	elif not (has_prefs and (prefs as Dictionary).get("format") is Dictionary) and info.is_empty() and not image:
 		var tags := FormatDetector.tags_from_name(media)
 		var proj: int = tags["projection"]
 		var st: int = tags["stereo"]
-		if proj >= 0 or st >= 0:
-			if proj < 0:
-				proj = 0 if (tags["projection_conflict"] or tags["half"]) else FormatDetector.guess_projection(st, 0.0)
-			if st < 0:
-				st = 0
+		if proj >= 0 and st >= 0:
 			format = VPXPlayer.format_label(proj, st)
-		if bool(tags["alpha"]):
+		elif proj >= 0:
+			format = VPXPlayer.format_label(proj, 0)
+		elif st >= 0 and (tags["projection_conflict"] or tags["half"]):
+			format = VPXPlayer.format_label(0, st)
+		if bool(tags["alpha"]) or (has_prefs and int((prefs as Dictionary).get(VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0):
 			format = "Passthrough" if format.is_empty() else format + "  α"
 	else:
-		format = card._format_text(media, info, image)
+		format = _format_text(media, info, image, prefs)
 	var resolution := VPXPlayer.resolution_label(width, height) if width > 0 and not dir_folder else ""
 	var length := ""
 	if not dir_folder:
 		if duration > 0.0:
 			length = mi.duration_text(duration)
-		elif image:
-			var ext := media.get_extension().to_lower()
-			if ext in PanoramaFiles.HDR_EXTENSIONS:
-				length = ext.to_upper()
+		elif image and _hdr_ext_map.has(ext):
+			length = ext.to_upper()
 	var status := "%s left" % mi.duration_text(maxf(duration - resume_at, 0.0)) if (not dir_folder and resume_at > 0.0 and duration > 0.0) else ""
 	if not card.is_dir:
-		var show_watched := false
-		var count := 0
-		var audio := false
-		if has_prefs and not image:
-			var listens := int((prefs as Dictionary).get("listen_count", 0))
-			audio = listens > 0 or is_audio_ext(media)
-			count = listens if audio else int((prefs as Dictionary).get("view_count", 0))
-			show_watched = count > 0
-		if show_watched:
-			var wb := ensure_watched_badge(card)
-			if wb != null:
-				if not wb.visible:
-					wb.visible = true
-				var wtxt := "%d %s%s" % [count, "listen" if audio else "view", "" if count == 1 else "s"]
-				if card.watched_label.text != wtxt:
-					card.watched_label.text = wtxt
-				wb.tooltip_text = "%s — playback reached 90%% of the duration" % ("Listened" if audio else "Watched")
-				card._position_playing_badge()
-		elif card._watched_badge != null and card._watched_badge.visible:
-			card._watched_badge.visible = false
-			card._position_playing_badge()
-	var quality: String = card._quality_text(media)
+		_sync_watched_badge(card, prefs, has_prefs, image, is_audio)
+	var quality: String = card._quality_text(media) if media.begins_with("http") else ""
 	if int(card.layout) == 0:
 		if not format.is_empty():
 			var fb := ensure_format_badge(card)
@@ -367,7 +430,9 @@ static func refresh(card: Variant) -> void:
 		if bar != null:
 			if not bar.visible:
 				bar.visible = true
-			bar.value = clampf(resume_at / maxf(duration, 1.0), 0.0, 1.0)
+			var prog_val := clampf(resume_at / maxf(duration, 1.0), 0.0, 1.0)
+			if not is_equal_approx(bar.value, prog_val):
+				bar.value = prog_val
 	elif card._progress != null and card._progress.visible:
 		card._progress.visible = false
 	if card.placeholder != null:
@@ -382,7 +447,8 @@ static func rebind(card: Variant, p_path: String, p_title: String, p_context: St
 	var had_hover: bool = card.is_hovered or card.hover_amount > 0.0
 	card.is_hovered = false
 	card.hover_amount = 0.0
-	card.set_process(false)
+	if card.is_processing():
+		card.set_process(false)
 	if card.playing_badge != null and card.playing_badge.visible:
 		card.set_playing(false)
 	card.base_thumbnail = null
@@ -390,9 +456,10 @@ static func rebind(card: Variant, p_path: String, p_title: String, p_context: St
 	card.cover = ""
 	card.cover_count = 0
 	card.single = false
-	if card.toggle_mode:
-		card.toggle_mode = false
 	var is_dir: bool = card.is_dir
+	var want_toggle := not is_dir
+	if card.toggle_mode != want_toggle:
+		card.toggle_mode = want_toggle
 	var t: String = p_title if not p_title.is_empty() else (p_path.get_file() if is_dir else card.pretty_name(p_path))
 	card.title = p_path if t.is_empty() else t
 	card.context = p_context
@@ -413,7 +480,10 @@ static func rebind(card: Variant, p_path: String, p_title: String, p_context: St
 	if card.placeholder != null:
 		var is_card: bool = int(card.layout) == 0
 		var icon_sz := (52 if VpxTheme.is_vr() else 40) if is_card else (30 if VpxTheme.is_vr() else 24)
-		var ph_icon: String = icon_name if icon_name != "folder" else ("folder" if is_dir else card._media_icon(p_path))
+		var ph_icon := icon_name
+		if icon_name == "folder" and not is_dir:
+			_ensure_ext_maps()
+			ph_icon = _ext_icons[int(_ext_kind_map.get(_ext_lower(p_path), 0))]
 		var ph_key := "%s:%d" % [ph_icon, icon_sz]
 		if card._last_ph_key != ph_key:
 			card._last_ph_key = ph_key

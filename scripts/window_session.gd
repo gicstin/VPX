@@ -168,6 +168,8 @@ func capture(include_bounds := true) -> void:
 			_save_state()
 		return
 	var raw_mode := DisplayServer.window_get_mode()
+	_mode_cache = raw_mode
+	_mode_cache_msec = Time.get_ticks_msec()
 	if raw_mode == DisplayServer.WINDOW_MODE_MINIMIZED:
 		return
 	if uses_usable_maximize() and borderless_maximized:
@@ -273,7 +275,8 @@ func toggle_fullscreen() -> void:
 	invalidate_mode_cache()
 	capture(false)
 	if fullscreen and active:
-		var bounds: Rect2i = state["bounds"]
+		var usable := DisplayServer.screen_get_usable_rect(DisplayServer.window_get_current_screen())
+		var bounds := fit_bounds(state["bounds"], usable)
 		for frame in 3:
 			if not is_inside_tree():
 				return
@@ -299,7 +302,8 @@ func mini_target_screen() -> int:
 		return DisplayServer.window_get_current_screen()
 	var saved_bounds: Variant = state.get("mini_bounds")
 	var saved_screen: Variant = state.get("mini_screen")
-	return select_screen(saved_screen if saved_screen is Rect2i else Rect2i(), saved_bounds if saved_bounds is Rect2i else Rect2i(), screens, DisplayServer.window_get_current_screen())
+	var valid_bounds: Rect2i = saved_bounds if saved_bounds is Rect2i and saved_bounds.size.x > 0 and saved_bounds.size.y > 0 else Rect2i()
+	return select_screen(saved_screen if saved_screen is Rect2i else Rect2i(), valid_bounds, screens, DisplayServer.window_get_current_screen())
 
 
 func enter_mini(ui_scale := 1.0, logical_size := Vector2(480, 344)) -> bool:
@@ -316,25 +320,47 @@ func enter_mini(ui_scale := 1.0, logical_size := Vector2(480, 344)) -> bool:
 	_save_state(true)
 	get_window().mode = Window.MODE_WINDOWED
 	if not is_inside_tree():
+		mini_active = false
 		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
 		return false
 	await get_tree().process_frame
 	if not is_inside_tree():
+		mini_active = false
 		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
 		return false
 	await get_tree().process_frame
 	if not is_inside_tree():
+		mini_active = false
 		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
+		return false
+	var screen_count := DisplayServer.get_screen_count()
+	var screen := mini_target_screen() if screen_count > 0 else -1
+	var usable := DisplayServer.screen_get_usable_rect(screen) if screen >= 0 else Rect2i()
+	if screen < 0 or usable.size.x <= 0 or usable.size.y <= 0:
+		var restore_mode := restored_mode(mini_restore["mode"])
+		if screen_count > 0 and restore_mode == DisplayServer.WINDOW_MODE_MAXIMIZED and uses_usable_maximize():
+			_apply_usable_maximize(clampi(int(mini_restore["screen"]), 0, screen_count - 1))
+		else:
+			get_window().mode = restore_mode as Window.Mode
+		last_mode = restore_mode
+		mini_active = false
+		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
 		return false
 	get_window().borderless = true
 	get_window().always_on_top = bool(state.get("mini_pinned", true))
-	var screen := mini_target_screen()
 	DisplayServer.window_set_current_screen(screen)
-	var usable := DisplayServer.screen_get_usable_rect(screen)
 	var target := Vector2i((logical_size * ui_scale).round()).min(usable.size)
 	var saved: Variant = state.get("mini_bounds")
 	var margin := Vector2i((Vector2(24, 24) * ui_scale).round())
-	var position: Vector2i = saved.position if saved is Rect2i else usable.end - target - margin
+	var position: Vector2i = saved.position if saved is Rect2i and saved.size.x > 0 and saved.size.y > 0 else usable.end - target - margin
 	get_window().min_size = Vector2i.ZERO
 	get_window().max_size = Vector2i.ZERO
 	get_window().size = target
@@ -364,6 +390,8 @@ func leave_mini() -> void:
 	if screen_count <= 0:
 		mini_active = false
 		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
 		return
 	var screen := clampi(int(mini_restore["screen"]), 0, screen_count - 1)
 	DisplayServer.window_set_current_screen(screen)
@@ -379,6 +407,8 @@ func leave_mini() -> void:
 	if not is_inside_tree():
 		mini_active = false
 		mini_transition = false
+		state["mini_active"] = false
+		_save_state(true)
 		return
 	get_window().max_size = mini_restore["maximum"]
 	var target_mode := restored_mode(mini_restore["mode"])

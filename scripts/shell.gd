@@ -36,7 +36,7 @@ static func arguments(script: String, positional: Array = []) -> PackedStringArr
 		args.append("sh")
 		var folder := OS.get_executable_path().get_base_dir()
 		script = RegEx.create_from_string("nice -n [0-9]+ ").sub(script, "", true)
-		var setup := "export PATH=\"%s:$PATH\"; " % folder
+		var setup := "export PATH='%s':\"$PATH\"; " % folder.replace("'", "'\\''")
 		if not positional.is_empty():
 			var values := PackedStringArray()
 			for value: Variant in positional:

@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+### Added
+
+- Customizable **Custom** tab in the Quick Panel where you can pin and reorder up to 19 favourite controls (defaulting to live filename with Copy and Rename, Lying down mode, Environment/Passthrough, Rotate/spin, and Playback speed), reset to defaults, and include your layout in settings backups.
+- Clearer **Format** details in the Quick Panel showing both what the filename suggests and what VPX detected, with a one-click **Apply detected** button when they differ.
+- Collapsible visual **Format Guide** in the Quick Panel Format tab with live diagrams showing how each video layout looks in the raw frame versus in your headset, hover previews, and a 12-format clickable gallery (including separate 360° EAC and 360° Cube diagrams).
+- **Reverse wrist twist rotation** option in VR Controls settings to flip the direction a wrist twist rotates the screen.
+
+### Changed
+
+- Renamed the 2D panning option to **Pan zoomed 2D videos with grip** with a clearer tooltip explaining the difference between panning inside a zoomed video and moving the screen.
+- Tidied up the Desktop Quick Panel header, library Sort/Filter/Rating menus, and Custom tab checkboxes so labels stay readable without clipping even at larger text sizes.
+- Faster visualizer gallery opening, cubemap photo grouping, and library card updates, plus less background work when menus or hover popups aren't moving.
+
+### Fixed
+
+- Made VR wrist-twist rotation smoother and more natural: twisting right now rotates 2D videos and photos right (matching 180° and 360° views), Lock Horizon is respected consistently, and jitter or sudden jumps while twisting are gone.
+- Fixed VR 2D video panning so **Pan zoomed 2D videos with grip** pans smoothly inside the zoomed picture instead of working backwards, while normal screen dragging moves the screen cleanly around you.
+- Kept the VR quick seek bar and overlays visible in front of rotated 2D videos.
+- Fixed visual glitches with rotated 2D videos, tiled photos, Cinema room depth and horizon lighting, HDR brightness, and Chroma key colour picking.
+- Eliminated audio static and distortion on tracks with different sample rates (such as 44.1 kHz and 96 kHz), fixed very slow playback speeds (down to 0.25×), and improved handling when audio format or speed changes mid-stream.
+- Fixed bright highlights clipping in 8 music visualizers, improved visualizer timing and recovery, and fixed spatial audio preset picker sizing and automatic reloading when editing preset files.
+- Fixed video format labels and quick-select buttons: 3D badges now show exact layouts (such as `180° SBS`, `360° OU`, and `Fisheye SBS`), the Quick Wheel shows real format names instead of "Custom", Swap Eyes is disabled in 2D/Mono mode, active preset buttons stay highlighted when clicked again, and ambiguous filenames no longer get guessed as 3D too early.
+- Kept format shortcuts and badges working on photos while music plays, updated library card badges immediately when changing format, and respected saved transparency choices.
+- Polished menus and controls across Desktop and VR: fixed clipped focus and hover outlines, brightened the favourite star on currently playing library cards, stopped sliders, switches, steppers, and drag controls from getting stuck when a window loses focus, and hid VR-only options from Desktop settings search.
+- Improved the on-screen keyboard and Quick Panel controls: added missing symbol keys (`'`, `>`, `^`), fixed Backspace on selected text, improved narrow-window layout, and protected file renaming if the active file changes mid-edit.
+- Fixed Mini Player and Desktop window issues: switching tracks cleanly resets open menus and drag states, toggling the Mini Player oscilloscope no longer changes the main visualizer setting, and restoring window size or fullscreen works more reliably.
+- Fixed VR pointer, grabbing, and shortcut glitches, including two-hand resize handoffs, grabbing the floating music panel, closing the Quick Wheel on Desktop, and launching VPX with a specific file without it being replaced by your last played file.
+- Fixed playback, subtitle, and bookmark reliability: cleaner resets when stopping music, cancelling opens, or looping A–B sections; fixed subtitle picker folder navigation, Hindi (`.hi.srt`) subtitle detection, and close-up 3D subtitle sizing; and fixed seek-bar bookmark hover sticking.
+- Improved library, renaming, and media source reliability: safer file rename and undo with ratings preserved, cleaner handling of disc images, internet radio, DLNA, and web videos, safer library and settings backups (hiding passwords in saved links), and more reliable thumbnail and panorama caching.
+- Fixed memory leaks, rare crashes, and freezes during seeking, fast panorama loading, hardware video decoding, and app shutdown, and lowered idle CPU usage while viewing videos.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

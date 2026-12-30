@@ -124,24 +124,48 @@ func sync_label(player: VPXPlayer, label_time: float) -> bool:
 func refresh(previews: SeekPreviews, player: VPXPlayer, query_time: float, label_time: float, center_x: float, requester: Object) -> bool:
 	if previews.path != player.current_path and previews.unavailable_reason.is_empty():
 		previews.prepare(player)
+	var changed := false
 	if not previews.unavailable_reason.is_empty() and previews.path != player.current_path:
+		if not compact:
+			changed = true
 		set_compact(true, center_x)
-		preview_status = previews.status(query_time)
-		sync_label(player, label_time)
-		return true
+		var next_status := previews.status(query_time)
+		if preview_status != next_status:
+			preview_status = next_status
+			changed = true
+		if sync_label(player, label_time):
+			changed = true
+		return changed
+	if compact:
+		changed = true
 	set_compact(false, center_x)
 	var frame: Texture2D = previews.frame(query_time, requester) if previews.path == player.current_path else null
 	if frame == null:
 		var st := previews.status(query_time)
-		preview_status = st if preview_image.texture == null or st != "Loading preview…" else ""
-		loading_icon.visible = preview_image.texture == null and st == "Loading preview…"
-		sync_label(player, label_time)
-		sync_delta(label_time, player.stream_position)
-		return true
-	preview_status = ""
-	sync_label(player, label_time)
-	var changed := apply_frame(frame)
-	sync_delta(label_time, player.stream_position)
+		var next_status := st if preview_image.texture == null or st != "Loading preview…" else ""
+		if preview_status != next_status:
+			preview_status = next_status
+			changed = true
+		var next_loading := preview_image.texture == null and st == "Loading preview…"
+		if loading_icon.visible != next_loading:
+			loading_icon.visible = next_loading
+			changed = true
+		if sync_label(player, label_time):
+			changed = true
+		if sync_delta(label_time, player.stream_position):
+			changed = true
+		return changed
+	if preview_status != "":
+		preview_status = ""
+		changed = true
+	if loading_icon.visible:
+		changed = true
+	if apply_frame(frame):
+		changed = true
+	if sync_label(player, label_time):
+		changed = true
+	if sync_delta(label_time, player.stream_position):
+		changed = true
 	return changed
 
 
@@ -153,14 +177,16 @@ func apply_frame(frame: Texture2D) -> bool:
 	return true
 
 
-func sync_delta(target_time: float, current_time: float) -> void:
+func sync_delta(target_time: float, current_time: float) -> bool:
 	if target_time < 0.0 or compact or preview_image.texture == null:
+		var was_visible := delta_badge.visible
 		delta_badge.visible = false
-		return
+		return was_visible
 	var diff := target_time - current_time
 	if absf(diff) < 1.0:
+		var was_visible := delta_badge.visible
 		delta_badge.visible = false
-		return
+		return was_visible
 	var sign_ch := "+" if diff >= 0.0 else "−"
 	var abs_sec := int(roundf(absf(diff)))
 	var text := "%s%d:%02d:%02d" % [sign_ch, abs_sec / 3600, (abs_sec / 60) % 60, abs_sec % 60] if abs_sec >= 3600 else "%s%d:%02d" % [sign_ch, abs_sec / 60, abs_sec % 60]
@@ -169,6 +195,8 @@ func sync_delta(target_time: float, current_time: float) -> void:
 		delta_badge.visible = true
 		delta_badge.reset_size()
 		delta_badge.position = Vector2(image_back.position.x + image_back.size.x - delta_badge.size.x - 10.0, image_back.position.y + 10.0)
+		return true
+	return false
 
 
 func step(delta: float) -> bool:

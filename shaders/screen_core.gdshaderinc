@@ -242,8 +242,26 @@ vec2 project(vec3 d, vec2 mesh_uv, out float out_theta, out float out_inv_half_f
 
 float coverage(vec2 uv, float theta, float inv_half_fov)
 {
-	if (projection == 0 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0))
-		return 0.0;
+	if (projection == 0)
+	{
+		bool rotated_single = abs(flat_rotation) > 0.001 && flat_repeat <= 1;
+		vec2 fw = vec2(1.0);
+		if (rotated_single)
+			fw = max(fwidth(uv), vec2(1e-5));
+		if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+			return 0.0;
+		float aa = 1.0;
+		if (rotated_single)
+		{
+			vec2 d = min(uv, 1.0 - uv) / fw;
+			aa = clamp(min(d.x, d.y), 0.0, 1.0);
+		}
+		if (edge_fade < 0.0001)
+			return aa;
+		float f = edge_fade;
+		return aa * smoothstep(0.0, f, uv.x) * smoothstep(0.0, f, uv.y)
+			* smoothstep(0.0, f, 1.0 - uv.x) * smoothstep(0.0, f, 1.0 - uv.y);
+	}
 	if (projection == 2 && (uv.x < 0.0 || uv.x > 1.0))
 		return 0.0;
 	if (projection == 3)
@@ -287,7 +305,7 @@ vec3 grade(vec3 linear_color)
 		c = max(mix(vec3(luma), c, saturation), vec3(0.0));
 	}
 	if (abs(gamma - 1.0) > 0.001)
-		c = pow(max(c, vec3(0.0)), vec3(1.0 / max(gamma, 0.01)));
+		c = pow(max(c, vec3(1e-7)), vec3(1.0 / max(gamma, 0.01))) * step(vec3(1e-7), c);
 	c *= menu_dim * brightness;
 	float excess = max(brightness - 1.0, saturation - 1.0);
 	if (excess > 0.001)
@@ -750,10 +768,9 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 	float fisheye_theta = 0.0;
 	float fisheye_inv_half = 0.0;
 	vec2 uv = projection == 0 ? adjust_flat((mesh_uv - 0.5) * float(flat_repeat) + 0.5, eye_sign) : project(direction, mesh_uv, fisheye_theta, fisheye_inv_half);
-	bool explicit_grad = has_mipmaps && (projection == 1 || projection >= 4 || (projection == 0 && flat_repeat > 1) || deband.x > 0.0 || alpha_mask != 0);
 	vec2 gx = vec2(0.0);
 	vec2 gy = vec2(0.0);
-	if (picture_source != 0 || explicit_grad)
+	if (picture_source != 0 || has_mipmaps)
 	{
 		if (projection == 4 || projection == 5)
 			cube_face_grad(direction, cube_face(direction), projection == 4, gx, gy);
@@ -813,6 +830,7 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 		{
 			vec2 mask_lo = vec2(eye_lo.x, 0.5 + (eye_lo.y - texel_guard.y) * 0.5 + texel_guard.y);
 			vec2 mask_hi = vec2(eye_hi.x, 0.5 + (eye_hi.y + texel_guard.y) * 0.5 - texel_guard.y);
+			mask_lo.y = min(mask_lo.y, mask_hi.y);
 			mask = mask_alpha(vec2(packed_uv.x, 0.5 + packed_uv.y * 0.5), grad_x * vec2(1.0, 0.5), grad_y * vec2(1.0, 0.5), tex_size, inv_tex_size, mask_lo, mask_hi);
 			packed_uv.y *= 0.5;
 			pack.y *= 0.5;
@@ -826,7 +844,7 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 			video_alpha = 0.0;
 		else
 		{
-			vec4 yuva = has_mipmaps ? (explicit_grad ? sample_yuva_grad(packed_uv, grad_x, grad_y) : sample_yuva(packed_uv)) : sample_yuva_lod(packed_uv, 0.0);
+			vec4 yuva = has_mipmaps ? sample_yuva_grad(packed_uv, grad_x, grad_y) : sample_yuva_lod(packed_uv, 0.0);
 			if (!packed_rgb && deband.x > 0.0)
 				yuva = deband_yuva(yuva, packed_uv, frag_xy, grad_x, grad_y, inv_tex_size, eye_lo, eye_hi);
 			if (sharpness > 0.001)
@@ -834,8 +852,8 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 				float cas_lod = 0.0;
 				if (has_mipmaps)
 				{
-					vec2 sx = (explicit_grad ? grad_x : dFdx(packed_uv)) * tex_size;
-					vec2 sy = (explicit_grad ? grad_y : dFdy(packed_uv)) * tex_size;
+					vec2 sx = grad_x * tex_size;
+					vec2 sy = grad_y * tex_size;
 					cas_lod = 0.5 * log2(max(max(dot(sx, sx), dot(sy, sy)), 1.0));
 				}
 				if (!packed_rgb)
@@ -861,7 +879,7 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 			raw = video_to_linear(packed_rgb ? yuva.xyz : yuv_to_rgb_gamma(yuva.xyz));
 			video_alpha = yuva.w * mask;
 			color = grade(raw);
-			if (alpha_mask != 0 && background_mode != 0 && mask < 0.9999)
+			if (alpha_mask != 0 && background_mode != 0 && mask < 0.9999 && mask_darken > 0.0)
 				color *= abs(mask_darken - 2.0) < 0.001 ? (mask * mask) : pow(mask, mask_darken);
 		}
 	}
@@ -872,7 +890,7 @@ vec4 screen_shade(vec2 mesh_uv, vec2 frag_xy, bool view_right)
 		color *= visualizer_media_dim;
 		alpha *= key_alpha(raw);
 	}
-	if (background_mode == 1)
+	if (background_mode == 1 || (background_mode >= 3 && projection == 0))
 		return vec4(color, alpha);
 	if (background_mode == 0)
 		return vec4(mix(cut_color, color, alpha), 1.0);

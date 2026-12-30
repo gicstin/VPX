@@ -129,7 +129,7 @@ static func apply_to_theme(theme: Theme, accent: Color, accent_hover: Color, acc
 	theme.set_color(&"font_selected_color", &"LineEdit", on_accent)
 	theme.set_color(&"clear_button_color_pressed", &"LineEdit", accent_hover)
 
-	_sb(theme, &"hover", &"PopupMenu", accent_soft, Color(accent, 0.48))
+	_sb(theme, &"hover", &"PopupMenu", accent_soft, VpxTheme._solid_border(accent_soft, Color(accent, 0.48)))
 
 	for stype: StringName in [&"VScrollBar", &"HScrollBar"]:
 		_sb(theme, &"grabber_highlight", stype, accent_hover)
@@ -157,9 +157,9 @@ static func apply_to_theme(theme: Theme, accent: Color, accent_hover: Color, acc
 
 	theme.set_color(&"font_color", &"SectionTitle", accent_hover)
 	var bar_border := rim_border.lerp(Color(accent.r, accent.g, accent.b, 0.24), 0.35)
-	_sb(theme, &"panel", &"PlayerBar", null, bar_border)
+	_sb(theme, &"panel", &"PlayerBar", null, VpxTheme._solid_border(Color(VpxTheme.SURFACE_1, 0.92), bar_border))
 	var bubble_border := rim_border.lerp(Color(accent.r, accent.g, accent.b, 0.45), 0.35)
-	_sb(theme, &"panel", &"Bubble", null, bubble_border)
+	_sb(theme, &"panel", &"Bubble", null, VpxTheme._solid_border(Color(VpxTheme.SURFACE_1, 0.96), bubble_border))
 
 	for state: StringName in [&"selected", &"selected_focus"]:
 		_sb(theme, state, &"ItemList", accent_soft, accent)
@@ -244,11 +244,26 @@ static func scale_control_fast(node: Variant, text_size: float, font_keys: Array
 		var metadata := "vpx_font_" + font_key
 		if not node.has_meta(metadata) and not node.has_theme_font_size_override(font_key):
 			continue
+		var last_base_meta := "vpx_font_base_" + font_key
+		var last_out_meta := "vpx_font_out_" + font_key
+		var current: int = node.get_theme_font_size(font_key)
 		if not node.has_meta(metadata):
-			node.set_meta(metadata, node.get_theme_font_size(font_key))
-		var target := roundi(float(node.get_meta(metadata)) * text_size)
-		if node.get_theme_font_size(font_key) != target:
+			node.set_meta(metadata, current)
+		elif node.has_meta(last_base_meta) and node.has_meta(last_out_meta) and int(node.get_meta(metadata)) == int(node.get_meta(last_base_meta)) and current != int(node.get_meta(last_out_meta)):
+			node.set_meta(metadata, current)
+		var base := int(node.get_meta(metadata))
+		var target := roundi(float(base) * text_size)
+		if current != target:
 			node.add_theme_font_size_override(font_key, target)
+		if default_scale:
+			node.remove_meta(metadata)
+			if node.has_meta(last_base_meta):
+				node.remove_meta(last_base_meta)
+			if node.has_meta(last_out_meta):
+				node.remove_meta(last_out_meta)
+		else:
+			node.set_meta(last_base_meta, base)
+			node.set_meta(last_out_meta, target)
 		scaled_any = true
 	if scaled_any:
 		if default_scale:

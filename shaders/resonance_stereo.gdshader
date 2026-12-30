@@ -163,7 +163,10 @@ Pulse constellation(vec3 v, float id, float count, vec4 c) {
 			return make(star(a.x, band, 18.0) + v * (0.03 + level * 0.08), mix(band_colour(band), vec3(1.0), 0.3), level * level * (1.0 - k / 20.0) * 1.2 * intensity, 0.0);
 		}
 		vec3 d = sphere_dir(c.z, c.w);
-		float twinkle = pow(max(0.0, sin(c.x * 50.0 + mt * 2.0)), 8.0);
+		float tw0 = max(0.0, sin(c.x * 50.0 + mt * 2.0));
+		float tw2 = tw0 * tw0;
+		float tw4 = tw2 * tw2;
+		float twinkle = tw4 * tw4;
 		return make(d * 40.0 + v * 0.05, vec3(0.8, 0.85, 1.0), (0.03 + twinkle * treble * 0.4) * intensity, 0.0);
 	} else if (shape == 3) {
 		if (id > 7.5) {
@@ -317,13 +320,16 @@ Pulse aurora(vec3 v, float id, float count, vec4 c) {
 		vec3 point = dome(az + sin(v.x * 3.0 + mt * 0.2 + u * 9.0) * 0.03, el) * radius;
 		vec3 across = vec3(cos(az), 0.0, sin(az)) * v.y * 0.22;
 		vec3 tint = mix(mix(band_colour(f.y), vec3(0.2, 1.0, 0.5), 0.35), vec3(0.6, 0.2, 1.0), v.x * 0.7);
-		return make(point + across, tint, h * pow(1.0 - v.x, 0.6) * 0.32 * intensity, v.y);
+		float inv_vx = 1.0 - v.x;
+		return make(point + across, tint, h * (inv_vx > 1e-6 ? pow(inv_vx, 0.6) : 0.0) * 0.32 * intensity, v.y);
 	} else if (shape == 1) {
 		float z = c.z * 0.9 + 0.1;
 		float a = c.w * TAU;
 		float r = sqrt(max(0.0, 1.0 - z * z));
 		vec3 d = vec3(r * cos(a), z, r * sin(a));
-		float twinkle = pow(max(0.0, sin(c.x * 40.0 + mt * 1.5)), 6.0);
+		float tw0 = max(0.0, sin(c.x * 40.0 + mt * 1.5));
+		float tw2 = tw0 * tw0;
+		float twinkle = tw2 * tw2 * tw2;
 		return make(d * 38.0 + v * 0.05, vec3(0.85, 0.9, 1.0), (0.03 + twinkle * 0.08 + treble * twinkle * 0.2) * intensity, 0.0);
 	} else if (shape == 2) {
 		float u = (id + 0.5) / count;
@@ -405,7 +411,9 @@ Pulse harp(vec3 v, float id, float count, vec4 c) {
 		float a = energy(f.x);
 		float mode = 1.0 + floor(f.y * 5.0);
 		float az = (c.x * 2.0 - 1.0) * 1.2;
-		float node = pow(abs(sin(c.z * PI * mode)), 6.0);
+		float n0 = abs(sin(c.z * PI * mode));
+		float n2 = n0 * n0;
+		float node = n2 * n2 * n2;
 		vec3 point = dir_az(az) * 5.9 + vec3(0.0, mix(FLOOR, 4.4, c.z), 0.0) + (vec3(cos(az), 0.0, sin(az)) * (c.w - 0.5) * a * 0.6);
 		return make(point + v * 0.015, mix(band_colour(f.y), vec3(1.0), 0.5), a * a * node * 0.6 * intensity, 0.0);
 	} else if (shape == 2) {
@@ -532,7 +540,8 @@ Pulse comets(vec3 v, float id, float count, vec4 c) {
 		vec3 point = comet_point(t, delay) + offset;
 		vec3 next = comet_point(n, delay + 0.03) + offset;
 		float level = gate(t.z);
-		return make(ribbon(point, next, v.y * (0.04 + level * 0.1) * (1.0 - v.x * 0.6)), hue(t.w), level * pow(1.0 - v.x, 1.3) * (k < 0.5 ? 1.2 : 0.45) * intensity, v.y);
+		float inv_vx = 1.0 - v.x;
+		return make(ribbon(point, next, v.y * (0.04 + level * 0.1) * (1.0 - v.x * 0.6)), hue(t.w), level * (inv_vx > 0.0001 ? pow(inv_vx, 1.3) : 0.0) * (k < 0.5 ? 1.2 : 0.45) * intensity, v.y);
 	} else if (shape == 1) {
 		if (id >= 2400.0) {
 			return hidden();
@@ -593,7 +602,9 @@ Pulse bloom(vec3 v, float id, float count, vec4 c) {
 		}
 		float age = fract(c.z + mt * 0.12);
 		vec4 b = band_at(c.y, 0.0);
-		vec3 d = normalize(sphere_dir(c.x, c.w) + vec3(b.x * 1.6, 0.0, 0.0));
+		vec3 dv = sphere_dir(c.x, c.w) + vec3(b.x * 1.6, 0.0, 0.0);
+		float dv_len = length(dv);
+		vec3 d = dv_len > 1e-4 ? dv / dv_len : vec3(0.0, 0.0, -1.0);
 		vec3 point = vec3(0.0, 0.6, -5.5) + d * age * 5.0;
 		return make(point + v * 0.02, band_colour(c.y), gate(b.y) * (1.0 - age) * 0.5 * intensity, 0.0);
 	}

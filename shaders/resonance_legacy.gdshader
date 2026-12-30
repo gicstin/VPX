@@ -33,7 +33,7 @@ varying float spark;
 
 float energy_at(float band, vec3 direction) {
 	direction = audio_basis * direction;
-	float azimuth = mod(atan(direction.x, -direction.z) / TAU + 1.0, 1.0);
+	float azimuth = mod((dot(direction.xz, direction.xz) > 1e-8 ? atan(direction.x, -direction.z) : 0.0) / TAU + 1.0, 1.0);
 	float elevation = clamp(asin(clamp(direction.y, -1.0, 1.0)) / (PI * 0.25) + 1.0, 0.0, 2.0);
 	float row_a = floor(elevation);
 	float row_b = min(2.0, row_a + 1.0);
@@ -59,7 +59,10 @@ void vertex() {
 		vec3 direction = vec3(sin(az) * sqrt(1.0 - height * height), height, -cos(az) * sqrt(1.0 - height * height));
 		response = energy_at(band, direction);
 		float radius = 4.5 + seed * 23.0 + sin(t * 0.12 + phase) * 0.25 + sub * 0.65 * intensity + drop_pulse * 1.4;
-		float flash = pow(max(0.0, sin(clock * (0.4 + seed) + phase)), 14.0);
+		float f0 = max(0.0, sin(clock * (0.4 + seed) + phase));
+		float f2 = f0 * f0;
+		float f4 = f2 * f2;
+		float flash = f4 * f4 * f4 * f2;
 		float size = (0.035 + seed * 0.04 + response * 0.08 * intensity) * (1.0 + hit * 0.65 + hat * 0.45);
 		point = direction * radius + VERTEX * size;
 		spark = 0.5 + flash * (treble + hat * 0.6) + hit * 0.22;

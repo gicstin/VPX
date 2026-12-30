@@ -51,9 +51,9 @@ vec3 depth_point(float frequency, float progress, float side, float height) {
 		return vec3(side * sin(frequency * PI) * radius, cos(frequency * PI) * radius, z);
 	} else if (depth_style == 4) {
 		float bank = 7.5 + sin(progress * PI) * 1.5;
-		return vec3(side * frequency * bank, -2.3 + pow(frequency, 2.4) * 5.0 + height * 0.9, z);
+		return vec3(side * frequency * bank, -2.3 + (frequency > 0.0001 ? pow(frequency, 2.4) : 0.0) * 5.0 + height * 0.9, z);
 	} else if (depth_style == 5) {
-		return vec3(side * sin(frequency * PI * 0.5) * 9.0, 3.4 - pow(frequency, 1.5) * 2.8 - height * 0.8, z);
+		return vec3(side * sin(frequency * PI * 0.5) * 9.0, 3.4 - (frequency > 0.0001 ? pow(frequency, 1.5) : 0.0) * 2.8 - height * 0.8, z);
 	} else if (depth_style == 6) {
 		float weave = sin(progress * TAU * 1.25);
 		float bank = 5.8 - sin(progress * PI) * 2.0;
@@ -66,8 +66,10 @@ vec3 depth_point(float frequency, float progress, float side, float height) {
 		return vec3(side * frequency * bank, -0.7 + frequency * lift + height * 0.7, z);
 	}
 	float angle = frequency * PI;
-	float x = side * pow(max(0.0, sin(angle)), 0.35) * (3.2 + height * 0.5);
-	float y = sign(cos(angle)) * pow(abs(cos(angle)), 0.35) * (2.5 + height * 0.4);
+	float sx = max(0.0, sin(angle));
+	float cy = abs(cos(angle));
+	float x = side * (sx > 1e-6 ? pow(sx, 0.35) : 0.0) * (3.2 + height * 0.5);
+	float y = sign(cos(angle)) * (cy > 1e-6 ? pow(cy, 0.35) : 0.0) * (2.5 + height * 0.4);
 	return vec3(x, y, z);
 }
 
@@ -89,7 +91,7 @@ void vertex() {
 		merge = 1.0 - smoothstep(0.0, 0.2, sin(frequency * PI));
 	}
 	value = mix(value, (left + right) * 0.5, merge);
-	response = 1.0 - exp(-pow(max(0.0, value), 1.35) * sensitivity * 1.5);
+	response = value > 0.0001 ? 1.0 - exp(-pow(value, 1.35) * sensitivity * 1.5) : 0.0;
 	float pulse = max(beat_pulse, transients.x * 0.85);
 	float height = response * (0.9 + motion * 1.7) * intensity + sub * 0.25 * (1.0 - frequency) * intensity + pulse * 0.18 * (1.0 - progress) * intensity;
 	vec3 point = depth_point(frequency, progress, side, height);

@@ -23,6 +23,7 @@ var download: HTTPRequest
 var install_message := ""
 var link_probe: HTTPRequest
 var probe_serial := 0
+var job_serial := 0
 var _runtime_probe_task := -1
 var _tool_probe_result := ""
 var _runtime_probe_result := ""
@@ -106,14 +107,77 @@ func find_tool() -> String:
 	return _which(_tool_name())
 
 
+static func _is_private_ipv4(host: String) -> bool:
+	var octets := _ipv4_octets(host)
+	if octets.size() != 4:
+		return false
+	if octets[0] == 10 or octets[0] == 127:
+		return true
+	if octets[0] == 0 and octets[1] == 0 and octets[2] == 0 and octets[3] == 0:
+		return true
+	if octets[0] == 192 and octets[1] == 168:
+		return true
+	if octets[0] == 169 and octets[1] == 254:
+		return true
+	if octets[0] == 172 and octets[1] >= 16 and octets[1] <= 31:
+		return true
+	return octets[0] == 100 and octets[1] >= 64 and octets[1] <= 127
+
+
+static func _is_private_ipv6(host: String) -> bool:
+	var ip := host.get_slice("%", 0).to_lower()
+	if ip.begins_with("::ffff:"):
+		return _is_private_ipv4(ip.substr(7))
+	if ip == "::1" or ip == "::":
+		return true
+	var groups := ip.split(":")
+	if groups.size() == 8:
+		var all_zero := true
+		for idx in 7:
+			if groups[idx].is_empty() or not groups[idx].is_valid_hex_number(false) or groups[idx].hex_to_int() != 0:
+				all_zero = false
+				break
+		if all_zero and not groups[7].is_empty() and groups[7].is_valid_hex_number(false) and groups[7].hex_to_int() <= 1:
+			return true
+	var first := ip.get_slice(":", 0)
+	if first.is_empty() or not first.is_valid_hex_number(false):
+		return false
+	var group := first.hex_to_int()
+	return (group & 0xfe00) == 0xfc00 or (group & 0xffc0) == 0xfe80
+
+
+static func _ipv4_octets(host: String) -> PackedInt32Array:
+	var parts := host.split(".")
+	if parts.size() != 4:
+		return PackedInt32Array()
+	var octets := PackedInt32Array()
+	for part: String in parts:
+		if part.is_empty() or part.begins_with("+") or not part.is_valid_int():
+			return PackedInt32Array()
+		var value := part.to_int()
+		if value < 0 or value > 255:
+			return PackedInt32Array()
+		octets.append(value)
+	return octets
+
+
 static func needs_resolve(url: String) -> bool:
 	if not (url.begins_with("http://") or url.begins_with("https://")):
 		return false
 	var authority := url.get_slice("://", 1).get_slice("/", 0).get_slice("?", 0).get_slice("#", 0)
-	var host := authority.get_slice("@", authority.count("@")).get_slice(":", 0).to_lower()
-	if host == "localhost" or host.ends_with(".local") or host.begins_with("10.") or host.begins_with("192.168.") or host.begins_with("127."):
+	var user_host := authority.get_slice("@", authority.count("@"))
+	var host := ""
+	if user_host.begins_with("["):
+		var close := user_host.find("]")
+		if close > 1:
+			host = user_host.substr(1, close - 1).to_lower()
+			if _is_private_ipv6(host):
+				return false
+	else:
+		host = user_host.get_slice(":", 0).to_lower()
+	if host == "localhost" or host.ends_with(".local") or host == "0.0.0.0" or host.begins_with("10.") or host.begins_with("192.168.") or host.begins_with("127."):
 		return false
-	if host.begins_with("172.") and int(host.get_slice(".", 1)) >= 16 and int(host.get_slice(".", 1)) <= 31:
+	if _is_private_ipv4(host):
 		return false
 	var name := url.get_slice("?", 0).get_slice("#", 0).get_file()
 	return name.get_extension().to_lower() not in DIRECT_EXTENSIONS
@@ -210,8 +274,8 @@ func resolve(url: String, done: Callable) -> void:
 			done.call({"ok": false, "error": "YouTube needs a JavaScript runtime. Install / update web tools in System → Apps & web."})
 			return
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("user://cache"))
-	probe_serial += 1
-	var base := ProjectSettings.globalize_path("user://cache/web_%s_%d" % [url.md5_text(), probe_serial])
+	job_serial += 1
+	var base := ProjectSettings.globalize_path("user://cache/web_%s_%d" % [url.md5_text(), job_serial])
 	var pid := Shell.spawn(RESOLVE_SCRIPT, [tool_path, FORMAT, url, base + ".json", base + ".err", runtime_path])
 	if pid <= 0:
 		done.call({"ok": false, "error": "cannot start yt-dlp"})
@@ -260,13 +324,19 @@ static func parse(text: String) -> Dictionary:
 	var info := data as Dictionary
 	var stream := ""
 	var audio := ""
-	var headers: Dictionary = info.get("http_headers", {})
-	var requested: Array = info.get("requested_formats", [])
+	var raw_headers: Variant = info.get("http_headers")
+	var headers: Dictionary = raw_headers if raw_headers is Dictionary else {}
+	var raw_requested: Variant = info.get("requested_formats")
+	var requested: Array = raw_requested if raw_requested is Array else []
 	if requested.size() >= 2:
-		for format: Dictionary in requested:
+		for format: Variant in requested:
+			if not format is Dictionary:
+				continue
 			if str(format.get("vcodec", "none")) != "none" and stream.is_empty():
 				stream = str(format.get("url", ""))
-				headers = format.get("http_headers", headers)
+				var format_headers: Variant = format.get("http_headers")
+				if format_headers is Dictionary:
+					headers = format_headers
 			elif str(format.get("acodec", "none")) != "none" and audio.is_empty():
 				audio = str(format.get("url", ""))
 	if stream.is_empty():
@@ -321,12 +391,14 @@ func _on_download_completed(result: int, code: int, _headers: PackedStringArray,
 		_finish_install(false, "Could not download yt-dlp: %s" % reason)
 		return
 	if DirAccess.rename_absolute(part, target) != OK:
+		DirAccess.remove_absolute(part)
 		_finish_install(false, "Could not install yt-dlp")
 		return
 	if not Shell.is_windows():
 		OS.execute("chmod", ["+x", target])
 	var output := []
 	if OS.execute(target, ["--version"], output) != 0:
+		DirAccess.remove_absolute(target)
 		_finish_install(false, "downloaded yt-dlp does not run")
 		return
 	tool_path = target
@@ -416,11 +488,13 @@ func _finish_runtime_download(result: int, code: int) -> void:
 	file.store_buffer(bytes)
 	file.close()
 	if DirAccess.rename_absolute(target + ".part", target) != OK:
+		DirAccess.remove_absolute(target + ".part")
 		_finish_install(false, "Could not install JavaScript runtime")
 		return
 	if not Shell.is_windows():
 		OS.execute("chmod", ["+x", target])
 	if OS.execute(target, ["--version"]) != 0:
+		DirAccess.remove_absolute(target)
 		_finish_install(false, "JavaScript runtime does not run")
 		return
 	runtime_path = "deno:" + target

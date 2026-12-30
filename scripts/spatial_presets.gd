@@ -30,7 +30,6 @@ const BUILTIN := {
 
 static var _user: Dictionary = {}
 static var _user_stamp := -1
-static var _user_checked_msec := -1000
 
 
 static func spec(key: String) -> Dictionary:
@@ -78,7 +77,7 @@ static func builtin_names() -> PackedStringArray:
 
 
 static func is_builtin(name: String) -> bool:
-	return BUILTIN.has(name)
+	return BUILTIN.has(name) or BUILTIN.keys().any(func(builtin: String) -> bool: return builtin.nocasecmp_to(name) == 0)
 
 
 static func user_names() -> PackedStringArray:
@@ -134,7 +133,7 @@ static func name_error(raw: String, allow_existing: bool) -> String:
 	if name.is_empty():
 		return "Use 1 to %d characters, without [ ] = ; \" / \\ #" % MAX_NAME
 	_load_user()
-	if BUILTIN.has(name) or BUILTIN.keys().any(func(builtin: String) -> bool: return builtin.nocasecmp_to(name) == 0):
+	if is_builtin(name):
 		return "That name belongs to a built-in preset"
 	if not allow_existing and _user.size() >= MAX_USER:
 		return "Too many saved presets. Delete one first"
@@ -155,7 +154,7 @@ static func file_stamp() -> int:
 
 static func save(name: String, values: Dictionary) -> Error:
 	var clean := valid_name(name)
-	if clean.is_empty() or BUILTIN.has(clean):
+	if clean.is_empty() or is_builtin(clean):
 		return ERR_INVALID_PARAMETER
 	_load_user(true)
 	var config := ConfigFile.new()
@@ -186,20 +185,18 @@ static func _write_section(config: ConfigFile, section: String, values: Dictiona
 
 
 static func _commit(config: ConfigFile) -> Error:
-	var error := config.save(PATH + ".tmp")
+	var tmp_path := PATH + ".tmp"
+	var error := config.save(tmp_path)
 	if error == OK:
-		error = DirAccess.rename_absolute(ProjectSettings.globalize_path(PATH + ".tmp"), ProjectSettings.globalize_path(PATH))
+		error = DirAccess.rename_absolute(ProjectSettings.globalize_path(tmp_path), ProjectSettings.globalize_path(PATH))
+		if error != OK:
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
 	_user_stamp = -1
-	_user_checked_msec = -1000
 	_load_user(true)
 	return error
 
 
 static func _load_user(force := false) -> void:
-	var now := Time.get_ticks_msec()
-	if not force and _user_stamp >= 0 and now - _user_checked_msec < 500:
-		return
-	_user_checked_msec = now
 	var stamp := FileAccess.get_modified_time(PATH) if FileAccess.file_exists(PATH) else 0
 	if not force and stamp == _user_stamp:
 		return
@@ -209,7 +206,7 @@ static func _load_user(force := false) -> void:
 	if stamp == 0 or config.load(PATH) != OK:
 		return
 	for section in config.get_sections():
-		if _user.size() >= MAX_USER or valid_name(section) != section or BUILTIN.has(section):
+		if _user.size() >= MAX_USER or valid_name(section) != section or is_builtin(section):
 			continue
 		var values := {}
 		for key in config.get_section_keys(section):

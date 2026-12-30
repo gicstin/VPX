@@ -240,6 +240,8 @@ else
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-fast-browse.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-opt.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-static-fix.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/audit-hardening.patch"
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_release \
 		ffmpeg_path="$FFMPEG_PREFIX" dsd_path="$DSD_PREFIX" debug_symbols=no)
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_debug \

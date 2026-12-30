@@ -73,6 +73,7 @@ var _shown_fine_active := false
 var _shown_fine_scale := -1.0
 var _last_snapped_time := -1.0
 var _last_haptic_bucket := -1
+var _last_live_seek_time := -1.0
 var _in_cancel_zone := false
 
 
@@ -86,6 +87,8 @@ func _init() -> void:
 
 func _ready() -> void:
 	super()
+	material.render_priority = 16
+	quad.sorting_offset = 100.0
 	previews.ready_for.connect(_on_preview_ready)
 	previews.cleared.connect(func() -> void:
 		preview_card.clear_images()
@@ -95,6 +98,11 @@ func _ready() -> void:
 		if active and hover_time >= 0.0:
 			_show_preview_frame())
 	Settings.changed.connect(_on_settings_changed)
+
+
+func _exit_tree() -> void:
+	if Settings.changed.is_connected(_on_settings_changed):
+		Settings.changed.disconnect(_on_settings_changed)
 
 
 func _surface_box(radius: int) -> StyleBoxFlat:
@@ -161,6 +169,7 @@ func _reset_scrub_state() -> void:
 	fine_scrub_scale = 1.0
 	snapped_time = -1.0
 	snapped_is_bookmark = false
+	_last_live_seek_time = -1.0
 	_sync_fine_gauge()
 
 
@@ -235,7 +244,8 @@ func _process(delta: float) -> void:
 	super(delta)
 	if not active:
 		return
-	var dirty := _update_cursor(delta) or preview_card.step(delta)
+	var dirty := _update_cursor(delta)
+	dirty = preview_card.step(delta) or dirty
 	dirty = _step_weight(&"hover_weight", 1.0 if hover_time >= 0.0 else 0.0, 18.0, delta) or dirty
 	dirty = _step_weight(&"fine_weight", 1.0 if fine_scrub_active else 0.0, 16.0, delta) or dirty
 	if feedback_timer > 0.0:
@@ -396,6 +406,7 @@ func press_pinned(origin: Vector3, direction: Vector3) -> String:
 	fine_scrub_active = false
 	fine_scrub_scale = 1.0
 	last_live_seek_msec = 0
+	_last_live_seek_time = -1.0
 	update_hover(origin, direction)
 	haptic_requested.emit(0.14)
 	return "timeline"
@@ -480,24 +491,20 @@ func update_hover(origin: Vector3, direction: Vector3) -> void:
 	var shown_fraction := clampf((cursor_target_x + cursor.size.x * 0.5 - BAR_RECT.position.x) / BAR_RECT.size.x, 0.0, 1.0)
 	preview_label_time = snapped if snapped >= 0.0 else shown_fraction * length
 	hover_time = preview_label_time
-	if dragging and now - last_live_seek_msec >= LIVE_DRAG_SEEK_MSEC:
+	if dragging and now - last_live_seek_msec >= LIVE_DRAG_SEEK_MSEC and not is_equal_approx(hover_time, _last_live_seek_time):
 		last_live_seek_msec = now
+		_last_live_seek_time = hover_time
 		live_seek_requested.emit(hover_time)
 	var bucket := int(shown_fraction * 40.0)
 	if _last_haptic_bucket >= 0 and bucket != _last_haptic_bucket and fine_scrub_active:
 		haptic_requested.emit(0.03)
 	_last_haptic_bucket = bucket
-	canvas.hover_time = hover_time
-	canvas.cursor_x = cursor.position.x + cursor.size.x * 0.5
-	canvas.snapped = snapped >= 0.0
-	canvas.snapped_bookmark = is_bm
-	canvas.caret_visible = preview_panel.visible
-	canvas.caret_x = canvas.cursor_x
-	canvas.caret_top_y = preview_card.caret_top_y
-	canvas.queue_redraw()
+	if canvas.sync_hover(hover_time, cursor.position.x + cursor.size.x * 0.5, snapped >= 0.0, is_bm, preview_panel.visible, preview_card.caret_top_y):
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if preview_card.sync_label(player, preview_label_time):
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
-	preview_card.sync_delta(preview_label_time, player.stream_position)
+	if preview_card.sync_delta(preview_label_time, player.stream_position):
+		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if preview_request_x < 0.0 or ((absf(raw_x - preview_request_x) >= PREVIEW_MOVE_PIXELS or (snapped >= 0.0 and not is_equal_approx(preview_request_time, snapped))) and now - preview_requested_at >= PREVIEW_REQUEST_MSEC):
 		preview_request_x = raw_x
 		preview_request_time = hover_time

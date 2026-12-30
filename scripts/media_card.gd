@@ -181,6 +181,12 @@ func setup(p_path: String, p_is_dir: bool, p_layout: Layout, p_guard: Callable, 
 
 
 func set_cover(p_cover: Dictionary) -> void:
+	_clear_hover_scrub()
+	_star_state = -1
+	is_hovered = false
+	hover_amount = 0.0
+	base_thumbnail = null
+	set_process(false)
 	cover = p_cover.get("cover", "")
 	cover_count = p_cover.get("count", 0)
 	single = p_cover.get("single", false)
@@ -318,6 +324,8 @@ func set_playing(active: bool) -> void:
 	if active:
 		_position_playing_badge()
 	playing_badge.visible = active
+	if star != null:
+		_show_star()
 
 
 func _position_playing_badge() -> void:
@@ -386,7 +394,7 @@ func _update_hover_scrub(local_pos: Vector2) -> void:
 		if scrubbing_preview:
 			_clear_hover_scrub()
 		return
-	var frame_rect := Rect2(frame.position, frame.size)
+	var frame_rect := Rect2(Vector2(INSET, INSET), frame.size)
 	if not frame_rect.has_point(local_pos) or frame_rect.size.x < 10.0:
 		if scrubbing_preview:
 			_clear_hover_scrub()
@@ -633,9 +641,11 @@ func _format_text(media: String, info: Dictionary, image: bool) -> String:
 	var saved: Variant = Library.get_pref(media, "format")
 	var label := ""
 	var alpha := false
+	var has_saved_alpha := false
 	if saved is Dictionary:
 		label = VPXPlayer.format_label(int(saved.get("projection", 0)), int(saved.get("stereo", 0)))
-		alpha = int(saved.get("alpha_mask", 0)) != 0 or VPXPlayer.tags_from_name(media)["alpha"]
+		has_saved_alpha = saved.has("alpha_mask")
+		alpha = int(saved["alpha_mask"]) != 0 if has_saved_alpha else VPXPlayer.tags_from_name(media)["alpha"]
 	else:
 		var height := float(info.get("height", 0))
 		var aspect := float(info.get("width", 0)) / height if height > 0.0 else 0.0
@@ -643,7 +653,8 @@ func _format_text(media: String, info: Dictionary, image: bool) -> String:
 		if guess["tagged"] or (image and guess["projection"] != Settings.ProjectionMode.FLAT):
 			label = VPXPlayer.format_label(guess["projection"], guess["stereo"])
 		alpha = int(guess.get("alpha", 0)) != 0
-	alpha = alpha or int(Library.get_pref(media, VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0
+	if not has_saved_alpha:
+		alpha = alpha or int(Library.get_pref(media, VPXPlayer.ALPHA_PROBE_KEY, 0)) != 0
 	return ("Passthrough" if label.is_empty() else label + "  α") if alpha else label
 
 
@@ -893,13 +904,14 @@ func _style_star(button: Button) -> void:
 
 func _show_star() -> void:
 	var icon_sz := 24 if VpxTheme.is_vr() else 20
-	var state := (1 if star.button_pressed else 0) | (icon_sz << 1)
+	var active_card := playing_badge != null and playing_badge.visible
+	var state := (1 if star.button_pressed else 0) | (2 if active_card else 0) | (icon_sz << 2)
 	if state == _star_state:
 		return
 	_star_state = state
 	star.icon = VpxTheme.icon("star" if star.button_pressed else "star_outline", icon_sz)
 	Tooltips.set_text(star, "Remove from favourites" if star.button_pressed else "Add to favourites")
-	var color := VpxTheme.FAVORITE if star.button_pressed else VpxTheme.FAINT
+	var color := VpxTheme.FAVORITE if star.button_pressed else (VpxTheme.MUTED if active_card else VpxTheme.FAINT)
 	for role in ["icon_normal_color", "icon_pressed_color", "icon_hover_pressed_color", "icon_focus_color"]:
 		star.add_theme_color_override(role, color)
 	star.add_theme_color_override("icon_hover_color", VpxTheme.FAVORITE)
@@ -964,6 +976,12 @@ func refresh_profile() -> void:
 		playing_badge.custom_minimum_size = Vector2(hit, hit)
 		playing_badge.add_theme_stylebox_override("panel", VpxTheme.outlined(VpxTheme.SCRIM, VpxTheme.ACCENT, 1, VpxTheme.radius_sm(), 0, 0))
 		_position_playing_badge()
+	if _watched_badge != null and _watched_badge.get_child_count() > 0 and _watched_badge.get_child(0).get_child_count() > 0:
+		var check_icon := _watched_badge.get_child(0).get_child(0) as TextureRect
+		if check_icon != null:
+			check_icon.modulate = VpxTheme.ACCENT_HOVER
+	if _rating_badge != null:
+		_rating_badge.add_theme_font_size_override("font_size", VpxTheme.font_caption())
 	if layout == Layout.ROW and title_label != null:
 		if row_inset != null:
 			var pad := _row_inset()
@@ -981,6 +999,7 @@ func refresh_profile() -> void:
 			var icon_sz := 36 if VpxTheme.is_vr() else 28
 			row_folder_icon.texture = VpxTheme.icon(icon_name, icon_sz)
 			row_folder_icon.custom_minimum_size = Vector2(icon_sz, icon_sz)
+			row_folder_icon.modulate = VpxTheme.ACCENT_HOVER
 		title_label.add_theme_font_size_override("font_size", VpxTheme.font_body())
 	elif layout == Layout.CHIP and title_label != null:
 		if chip_inset != null:
@@ -995,6 +1014,7 @@ func refresh_profile() -> void:
 			var icon_sz := 26 if VpxTheme.is_vr() else 20
 			chip_icon.texture = VpxTheme.icon(icon_name, icon_sz)
 			chip_icon.custom_minimum_size = Vector2(icon_sz, icon_sz)
+			chip_icon.modulate = VpxTheme.ACCENT_HOVER
 		title_label.add_theme_font_size_override("font_size", VpxTheme.font_small())
 		if meta_label != null:
 			meta_label.add_theme_font_size_override("font_size", VpxTheme.font_caption())

@@ -11,6 +11,9 @@ const SSDP_PORT := 1900
 const SEARCH_TARGET := "urn:schemas-upnp-org:service:ContentDirectory:1"
 const SEARCH_SECONDS := 3.0
 const BROWSE_LIMIT := 500
+const MAX_SSDP_LOCATIONS := 64
+const DESCRIPTION_SIZE_LIMIT := 262144
+const BROWSE_SIZE_LIMIT := 2097152
 const DIRECT_SCHEMES := ["http", "https", "ftp", "rtsp", "rtmp", "rtmps", "srt", "udp", "rtp"]
 const SOAP_BROWSE := """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><ObjectID>%s</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>0</StartingIndex><RequestedCount>%d</RequestedCount><SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>"""
@@ -268,7 +271,7 @@ static func _windows_share_path(url: String) -> String:
 
 
 func _has_command(command: String) -> bool:
-	for folder in OS.get_environment("PATH").split(":"):
+	for folder in OS.get_environment("PATH").split(":", false):
 		if FileAccess.file_exists(folder.path_join(command)):
 			return true
 	return false
@@ -298,14 +301,23 @@ func _read_ssdp(text: String) -> void:
 	for line in text.split("\r\n"):
 		if line.to_lower().begins_with("location:"):
 			var location := line.substr(9).strip_edges()
+			if scheme(location) not in ["http", "https"]:
+				continue
+			if locations.size() >= MAX_SSDP_LOCATIONS and not locations.has(location):
+				continue
 			if not locations.has(location):
 				locations[location] = true
 				_fetch_description(location)
 
 
 func _fetch_description(location: String) -> void:
+	if scheme(location) not in ["http", "https"]:
+		locations.erase(location)
+		return
 	var request := HTTPRequest.new()
 	request.timeout = 5.0
+	request.max_redirects = 0
+	request.body_size_limit = DESCRIPTION_SIZE_LIMIT
 	add_child(request)
 	request.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 		request.queue_free()
@@ -372,17 +384,29 @@ static func parse_description(body: PackedByteArray, location: String) -> Dictio
 static func resolve(base: String, relative: String) -> String:
 	if relative.contains("://"):
 		return relative
-	var host_end := base.find("/", base.find("://") + 3)
-	var origin := base if host_end < 0 else base.substr(0, host_end)
+	var scheme_end := base.find("://")
+	if scheme_end < 0:
+		return relative
+	if relative.begins_with("//"):
+		return base.substr(0, scheme_end + 1) + relative
+	var clean_base := base.get_slice("#", 0).get_slice("?", 0)
+	var host_end := clean_base.find("/", scheme_end + 3)
+	var origin := clean_base if host_end < 0 else clean_base.substr(0, host_end)
 	if relative.begins_with("/"):
 		return origin + relative
-	var folder := base.substr(0, base.rfind("/") + 1) if host_end >= 0 else origin + "/"
+	var folder := clean_base.substr(0, clean_base.rfind("/") + 1) if host_end >= 0 else origin + "/"
 	return folder + relative
 
 
 func browse(control: String, object_id: String, done: Callable) -> void:
+	if scheme(control) not in ["http", "https"]:
+		if done.is_valid():
+			done.call({"error": "Could not reach the media server"})
+		return
 	var request := HTTPRequest.new()
 	request.timeout = 10.0
+	request.max_redirects = 0
+	request.body_size_limit = BROWSE_SIZE_LIMIT
 	add_child(request)
 	request.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 		request.queue_free()

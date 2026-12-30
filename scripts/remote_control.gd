@@ -24,6 +24,8 @@ var sent_time := 0.0
 var sent_msec := 0
 var port := Settings.REMOTE_PORT
 var error := ""
+var _bind_failed := false
+var _failed_port := -1
 
 
 func _ready() -> void:
@@ -45,19 +47,28 @@ func client_count() -> int:
 
 func _sync_enabled() -> void:
 	if Settings.remote_control and server == null:
+		if _bind_failed and _failed_port == port:
+			return
 		_start()
-	elif not Settings.remote_control and server != null:
-		_stop()
+	elif not Settings.remote_control:
+		_bind_failed = false
+		_failed_port = -1
+		if server != null:
+			_stop()
 
 
 func _start() -> void:
 	server = TCPServer.new()
 	var result := server.listen(port)
 	if result != OK:
+		_bind_failed = true
+		_failed_port = port
 		error = "Port %d is busy (%s)" % [port, error_string(result)]
 		Log.warn("remote control: cannot listen on %d: %s" % [port, error_string(result)])
 		server = null
 		return
+	_bind_failed = false
+	_failed_port = -1
 	error = ""
 	Log.info("remote control: DeoVR-compatible API on TCP port %d" % port)
 
@@ -80,6 +91,8 @@ func _process(delta: float) -> void:
 		return
 	while server.is_connection_available():
 		var client := server.take_connection()
+		if client == null:
+			continue
 		client.set_no_delay(true)
 		clients.append(client)
 		buffers.append(PackedByteArray())
@@ -98,7 +111,12 @@ func _process(delta: float) -> void:
 			continue
 		var available := client.get_available_bytes()
 		if available > 0:
-			var chunk := client.get_data(available)
+			var limit := MAX_MESSAGE + 4
+			if buffers[i].size() >= limit:
+				client.disconnect_from_host()
+				buffers[i] = PackedByteArray()
+				continue
+			var chunk := client.get_data(mini(available, limit - buffers[i].size()))
 			if chunk[0] == OK:
 				buffers[i].append_array(chunk[1])
 				_drain(i)
@@ -138,19 +156,32 @@ func _drain(index: int) -> void:
 	buffers[index] = buffer
 
 
+static func _valid_number(value: Variant) -> bool:
+	return (value is int or value is float) and is_finite(float(value))
+
+
 func _handle(text: String) -> void:
 	var data: Variant = JSON.parse_string(text)
 	if not data is Dictionary:
 		return
 	var command := data as Dictionary
-	var path := str(command.get("path", ""))
-	if command.has("playbackSpeed"):
+	var raw_path: Variant = command.get("path", "")
+	if not raw_path is String:
+		return
+	var path: String = raw_path
+	if command.has("playbackSpeed") and _valid_number(command["playbackSpeed"]):
 		Settings.apply("playback_speed", clampf(float(command["playbackSpeed"]), 0.5, 2.0))
 	var options := {}
-	if command.has("currentTime"):
-		options["start_time"] = maxf(0.0, float(command["currentTime"]))
-	if command.has("playerState"):
-		options["paused"] = int(command["playerState"]) == STATE_PAUSED
+	var has_time := command.has("currentTime") and _valid_number(command["currentTime"])
+	var target_time := 0.0
+	if has_time:
+		target_time = maxf(0.0, float(command["currentTime"]))
+		options["start_time"] = target_time
+	var has_state := command.has("playerState") and _valid_number(command["playerState"])
+	var paused_state := false
+	if has_state:
+		paused_state = int(command["playerState"]) == STATE_PAUSED
+		options["paused"] = paused_state
 	var opening := str(opening_path.call()) if opening_path.is_valid() else (str(player.load_state.get("path", "")) if player.load_state.get("status") == "opening" else "")
 	if not opening.is_empty() and (path.is_empty() or path == opening):
 		if pending_path == opening:
@@ -165,10 +196,10 @@ func _handle(text: String) -> void:
 		pending_options = options
 		open_path.call(path, pending_options)
 		return
-	if command.has("currentTime") and not active_path.is_empty():
-		player.seek_to(float(command["currentTime"]))
-	if command.has("playerState") and not active_path.is_empty():
-		player.paused = int(command["playerState"]) == STATE_PAUSED
+	if has_time and not active_path.is_empty():
+		player.seek_to(target_time)
+	if has_state and not active_path.is_empty():
+		player.paused = paused_state
 
 
 func _playback_path() -> String:

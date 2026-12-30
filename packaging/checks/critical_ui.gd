@@ -91,6 +91,10 @@ func _test_stepper_hold() -> void:
 	var stepper = main.ui.key_shade
 	var settings := root.get_node("Settings")
 	var original: Color = settings.chroma_key_color
+	var prev_bg: int = settings.background
+	settings.apply("background", settings.Background.CHROMA_KEY)
+	main.ui.show_page(main.ui.pages.get_node("Passthrough"))
+	await process_frame
 	var plus: Button
 	for child in stepper.get_children():
 		if child is Button and child.text == "+":
@@ -109,6 +113,7 @@ func _test_stepper_hold() -> void:
 	await process_frame
 	check(not stepper.is_processing(), "released stepper stops processing")
 	settings.apply("chroma_key_color", original)
+	settings.apply("background", prev_bg)
 
 
 func _test_time_entry() -> void:
@@ -573,6 +578,9 @@ func _test_backup_roundtrip() -> void:
 	DirAccess.remove_absolute(directory.path_join("roundtrip.cfg"))
 	var ui: Control = main.ui
 	ui.show_page(ui.pages.get_node("System"))
+	for node: Button in ui.find_children("*", "Button", true, false):
+		if node.text == "SETTINGS BACKUP":
+			node.button_pressed = true
 	var buttons := {}
 	for node: Button in ui.find_children("*", "Button", true, false):
 		if node.text in ["Export settings", "Import settings"]:

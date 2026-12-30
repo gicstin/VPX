@@ -118,11 +118,16 @@ static func _build_controls(mp: Control) -> void:
 		button.visible = false
 	MiniStyle.style_play_button(play_button)
 	var progress: HSlider = mp._slider("Seek")
-	progress.drag_started.connect(func() -> void: mp.seeking = true)
+	progress.drag_started.connect(func() -> void:
+		mp.seeking = true
+		mp._seek_canceled = false
+		mp.set_meta("seek_via_mouse", Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)))
 	progress.drag_ended.connect(func(changed: bool) -> void:
-		if changed:
+		if changed and not mp._seek_canceled:
 			mp.desktop.player.seek_to(progress.value)
-		mp.seeking = false)
+		mp.seeking = false
+		mp._seek_canceled = false
+		mp.set_meta("seek_via_mouse", false))
 	mp.progress = progress
 	var volume: HSlider = mp._slider("Volume · mouse wheel adjusts 5%")
 	volume.max_value = 100
@@ -206,17 +211,196 @@ static func _build_menus(mp: Control) -> void:
 	mp.appearance_material = appearance_material
 
 
+static func cancel_drag(mp: Control) -> void:
+	if mp.seeking:
+		mp._seek_canceled = true
+	mp.seeking = false
+	mp.adjusting_volume = false
+	mp.set_meta("seek_via_mouse", false)
+
+
+static func clear_stuck_drag(mp: Control) -> void:
+	if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		return
+	if mp.seeking and bool(mp.get_meta("seek_via_mouse", false)):
+		mp._seek_canceled = true
+		mp.seeking = false
+		mp.set_meta("seek_via_mouse", false)
+	mp.adjusting_volume = false
+
+
 static func _connect_window(mp: Control) -> void:
-	mp.get_window().focus_exited.connect(func() -> void:
+	var window := mp.get_window()
+	mp._window = window
+	mp._on_window_focus_exited = func() -> void:
 		mp.keyboard_mode = false
+		cancel_drag(mp)
 		mp._release_focus()
 		mp._close_menus()
-		mp._update_transport())
-	mp.get_window().mouse_entered.connect(func() -> void:
+		mp._update_transport()
+	mp._on_window_mouse_entered = func() -> void:
 		mp.pointer_inside = true
-		mp.pointer_position = mp.get_local_mouse_position())
-	mp.get_window().mouse_exited.connect(func() -> void:
+		mp.pointer_position = mp.get_local_mouse_position()
+	mp._on_window_mouse_exited = func() -> void:
 		mp.pointer_inside = false
-		mp._update_transport())
+		mp._update_transport()
+	window.focus_exited.connect(mp._on_window_focus_exited)
+	window.mouse_entered.connect(mp._on_window_mouse_entered)
+	window.mouse_exited.connect(mp._on_window_mouse_exited)
 	mp.gui_input.connect(mp._drag)
 	mp.resized.connect(mp.queue_redraw)
+
+
+static func disconnect_window(mp: Control) -> void:
+	if is_instance_valid(mp._window):
+		if mp._on_window_focus_exited.is_valid() and mp._window.focus_exited.is_connected(mp._on_window_focus_exited):
+			mp._window.focus_exited.disconnect(mp._on_window_focus_exited)
+		if mp._on_window_mouse_entered.is_valid() and mp._window.mouse_entered.is_connected(mp._on_window_mouse_entered):
+			mp._window.mouse_entered.disconnect(mp._on_window_mouse_entered)
+		if mp._on_window_mouse_exited.is_valid() and mp._window.mouse_exited.is_connected(mp._on_window_mouse_exited):
+			mp._window.mouse_exited.disconnect(mp._on_window_mouse_exited)
+	mp._window = null
+
+
+static func desired_size(mp: Control, picture_on: bool, cover_on: bool) -> Vector2:
+	if cover_on and picture_on:
+		var aspect := clampf(mp._picture_aspect(), 0.4, 2.5)
+		return (Vector2(mp.COVER_SIZE * sqrt(aspect), mp.COVER_SIZE / sqrt(aspect))).round()
+	return Vector2.ONE * mp.COVER_SIZE if cover_on else Vector2(mp.WIDTH, mp.VIDEO_HEIGHT if picture_on else mp.MUSIC_HEIGHT)
+
+
+static func suspend_visuals(mp: Control, value: bool) -> void:
+	if mp.suspended == value:
+		return
+	mp.suspended = value
+	var field: Node = mp.desktop.main.get("_resonance_field")
+	var visualizer: Node = mp.desktop.main.get("_music_visualizer")
+	if value:
+		if field != null:
+			mp.field_was_active = field.active
+			mp.field_transform = field.transform
+			field.set_active(false)
+			mp.field_processing = field.is_processing()
+			field.set_process(false)
+		else:
+			mp.field_was_active = false
+		if visualizer == null and not mp.picture and not mp.cover_mode and mp.visualizer_mode != 0:
+			visualizer = mp.desktop.main.music_visualizer
+		if visualizer != null:
+			mp.visualizer_processing = visualizer.is_processing()
+			visualizer.mini_active = true
+			visualizer.mini_enabled = not mp.picture and not mp.cover_mode and mp.visualizer_mode != 0
+			visualizer.mini_oscilloscope = mp.visualizer_mode == 2
+			visualizer.set_process(true)
+	else:
+		if field != null:
+			field.set_active(mp.desktop.player.is_immersive_visualizer_active())
+			if mp.field_was_active and field.active:
+				field.transform = mp.field_transform
+			field.set_process(mp.field_processing)
+		if visualizer != null:
+			visualizer.set_process(mp.visualizer_processing)
+			visualizer.mini_active = false
+			visualizer.mini_enabled = false
+			visualizer.mini_oscilloscope = false
+
+
+static func sync_visualizer(mp: Control) -> void:
+	var active_vis: bool = not mp.picture and not mp.cover_mode and mp.visualizer_mode != 0
+	var visualizer: Node = mp.desktop.main.get("_music_visualizer")
+	if visualizer == null and active_vis:
+		visualizer = mp.desktop.main.music_visualizer
+		mp.visualizer_processing = visualizer.is_processing()
+		visualizer.mini_active = true
+		visualizer.set_process(true)
+	if visualizer != null:
+		visualizer.mini_enabled = active_vis
+		visualizer.mini_oscilloscope = mp.visualizer_mode == 2
+		mp.spectrum.levels = visualizer.spectrum.levels
+		mp.spectrum.wave = visualizer.spectrum.wave
+
+
+static func subtitle_menu_track_sig(tracks: Node) -> Array:
+	var sig: Array = []
+	for i in tracks.subtitle_tracks.size():
+		var track: Dictionary = tracks.subtitle_tracks[i]
+		sig.append([track.get("kind", ""), track.get("index", -1), track.get("path", ""), tracks.subtitle_label(i)])
+	return sig
+
+
+static func rebuild_subtitle_menu(mp: Control) -> void:
+	for option in mp.subtitle_options:
+		if is_instance_valid(option):
+			if option.get_parent() != null:
+				option.get_parent().remove_child(option)
+			option.queue_free()
+	mp.subtitle_options.clear()
+	var tracks: Node = mp.desktop.player.tracks
+	mp._subtitle_track_sig = subtitle_menu_track_sig(tracks)
+	mp._subtitle_choice_sig = tracks.subtitle_choice
+	var labels := PackedStringArray()
+	for choice in range(-1, tracks.subtitle_tracks.size()):
+		labels.append(tracks.subtitle_label(choice))
+	for choice in range(-1, tracks.subtitle_tracks.size()):
+		var label := labels[choice + 1]
+		if choice >= 0 and labels.count(label) > 1:
+			var track: Dictionary = tracks.subtitle_tracks[choice]
+			label += " · " + (str(track["path"]).get_file() if track["kind"] == "external" else "Stream %d" % track["index"])
+		var selected: bool = choice == tracks.subtitle_choice
+		var option: Button = mp._button("check" if selected else "radio_unchecked", label, mp._select_subtitle.bind(choice))
+		option.icon = VpxTheme.icon(str(option.get_meta("mini_icon")), ceili(16 * mp.ui_factor))
+		mp._style_menu_button(option, label, minf(mp.size.x - 72, 280))
+		mp._set_menu_option_selected(option, selected)
+		option.reparent(mp.subtitle_choices)
+		mp.subtitle_options.append(option)
+	var reveal_index := clampi(tracks.subtitle_choice + 1, 0, maxi(0, mp.subtitle_options.size() - 1))
+	mp.subtitle_reveal = mp.subtitle_options[reveal_index] if not mp.subtitle_options.is_empty() else null
+
+
+static func close_menus_releasing_focus(mp: Control) -> void:
+	var focused := mp.get_viewport().gui_get_focus_owner()
+	for menu in [mp.visualizer_menu, mp.window_menu, mp.subtitle_menu]:
+		if menu != null and menu.visible and focused != null and menu.is_ancestor_of(focused):
+			mp._release_focus()
+			break
+	mp._close_menus()
+
+
+static func _auto_close_menu(mp: Control, menu: Control, return_button: Control) -> void:
+	if not menu.visible:
+		return
+	var focused := mp.get_viewport().gui_get_focus_owner()
+	if focused != null and menu.is_ancestor_of(focused):
+		if return_button != null and return_button.is_visible_in_tree() and (return_button is not BaseButton or not return_button.disabled):
+			mp._close_menus(return_button)
+		else:
+			mp._release_focus()
+			mp._close_menus()
+	else:
+		menu.hide()
+		if menu == mp.subtitle_menu:
+			mp.subtitle_reveal = null
+
+
+static func sync_subtitle_menu(mp: Control, tracks: Node) -> void:
+	if mp.subtitle_menu.visible and (not mp.picture or tracks.subtitle_tracks.is_empty()):
+		_auto_close_menu(mp, mp.subtitle_menu, mp.subtitle_button if mp.picture else null)
+	if mp.visualizer_menu.visible and mp.picture:
+		_auto_close_menu(mp, mp.visualizer_menu, null)
+	if not mp.subtitle_menu.visible:
+		return
+	var next_track_sig := subtitle_menu_track_sig(tracks)
+	if next_track_sig != mp._subtitle_track_sig or mp.subtitle_options.size() != tracks.subtitle_tracks.size() + 1:
+		var focused := mp.get_viewport().gui_get_focus_owner()
+		var had_focus: bool = mp.keyboard_mode and focused != null and mp.subtitle_menu.is_ancestor_of(focused)
+		rebuild_subtitle_menu(mp)
+		if had_focus and mp.subtitle_reveal != null:
+			mp.subtitle_reveal.grab_focus()
+	elif tracks.subtitle_choice != mp._subtitle_choice_sig:
+		mp._subtitle_choice_sig = tracks.subtitle_choice
+		for i in mp.subtitle_options.size():
+			var option: Button = mp.subtitle_options[i]
+			if is_instance_valid(option):
+				MiniStyle.sync_subtitle_option(option, i - 1 == tracks.subtitle_choice, mp.ui_factor, mp.BUTTON_RADIUS)
+		var reveal_index := clampi(tracks.subtitle_choice + 1, 0, maxi(0, mp.subtitle_options.size() - 1))
+		mp.subtitle_reveal = mp.subtitle_options[reveal_index] if not mp.subtitle_options.is_empty() else null

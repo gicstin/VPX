@@ -55,7 +55,7 @@ func _process(delta: float) -> void:
 			grab_controller = null
 	view.grabbed = grab_controller != null
 	super._process(delta)
-	if not visible:
+	if not visible or target_opacity <= 0.0:
 		return
 	var prev_ver := view._layout_ver
 	var prev_time := view._last_time_sec
@@ -121,5 +121,6 @@ func _follow_grab() -> void:
 	global_position = target.origin
 	var away := global_position - camera.global_position
 	if away.length_squared() > 0.0001:
-		look_at(global_position + away, frame.y)
+		var up := frame.z if absf(away.normalized().dot(frame.y)) > 0.99 else frame.y
+		look_at(global_position + away, up)
 	scale = saved_scale

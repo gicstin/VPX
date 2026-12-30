@@ -41,6 +41,7 @@ var _pill_accent := Color(0, 0, 0, 0)
 var _pill_style_cache: Dictionary = {}
 var _icon_name := ""
 var _icon_px_loaded := 0
+var _last_camera: Camera3D
 
 
 func _init() -> void:
@@ -224,6 +225,7 @@ func _reset_loading_visuals() -> void:
 
 
 func show_loading(label: String, camera: Camera3D) -> void:
+	_last_camera = camera
 	holding = false
 	loading_active = true
 	sticky = true
@@ -261,6 +263,7 @@ func clear_loading() -> void:
 
 
 func show_status(title: String, camera: Camera3D, hold := false) -> void:
+	_last_camera = camera
 	_reset_loading_visuals()
 	if not hold:
 		holding = false
@@ -289,9 +292,14 @@ func show_status(title: String, camera: Camera3D, hold := false) -> void:
 
 
 func show_hold(title: String, fraction: float, camera: Camera3D) -> void:
+	_last_camera = camera
 	if not holding:
 		holding = true
 		show_status(title, camera, true)
+	elif title_label != null and title_label.text != title:
+		title_label.text = title
+		_sync_layout()
+		mark_dirty()
 	_set_timeline_visible(true)
 	progress.max_value = 1.0
 	var clamped := clampf(fraction, 0.0, 1.0)
@@ -388,10 +396,13 @@ func _refresh() -> void:
 
 func _set_timeline_visible(shown: bool) -> void:
 	var changed := progress.visible != shown
+	var prev_drop := drop
 	progress.visible = shown
 	_sync_placement_params(shown)
 	if changed or panel_size == Vector2.ZERO:
 		_sync_layout()
+	if not is_equal_approx(prev_drop, drop) and visible and is_instance_valid(_last_camera):
+		place(_last_camera)
 
 
 func _sync_layout() -> void:
@@ -465,5 +476,5 @@ func _sync_layout() -> void:
 
 
 static func format_time(seconds: float) -> String:
-	var total := int(seconds)
+	var total := maxi(int(seconds), 0) if is_finite(seconds) else 0
 	return "%d:%02d:%02d" % [total / 3600, (total / 60) % 60, total % 60]

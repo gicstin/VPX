@@ -29,7 +29,7 @@ float stars(vec3 d, float scale) {
 		return 0.0;
 	}
 	vec3 local = fract(p) - 0.5;
-	return smoothstep(0.32, 0.0, length(local)) * (0.4 + 0.6 * hash(cell + 7.0));
+	return (1.0 - smoothstep(0.0, 0.32, length(local))) * (0.4 + 0.6 * hash(cell + 7.0));
 }
 
 vec3 mood(float height) {
@@ -56,7 +56,7 @@ void fragment() {
 		float galaxy = exp(-abs(d.y - 0.35 - sin_az * 0.15) * 7.0);
 		sky += mix(vec3(0.012, 0.008, 0.03), vec3(0.03, 0.014, 0.008), warmth) * 0.12 * galaxy * (0.4 + mids * 0.6 + release);
 	} else if (psyche_style == 3) {
-		float az = atan(d.x, -d.z);
+		float az = dot(d.xz, d.xz) > 1e-8 ? atan(d.x, -d.z) : 0.0;
 		sky += vec3(0.002, 0.003, 0.005) * exp(-length(vec2(az, d.y - 0.1)) * 3.0) * (0.4 + breath * 0.4);
 	} else if (psyche_style == 4 && d.y > 0.0) {
 		sky += vec3(0.85, 0.9, 1.0) * stars(d, 140.0) * 0.05 * smoothstep(0.0, 0.3, d.y);

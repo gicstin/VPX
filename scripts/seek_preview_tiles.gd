@@ -24,6 +24,8 @@ var tile_probe_times: Array[float] = []
 var tile_step := 1
 var _mutex := Mutex.new()
 var _pending := {}
+var _failed_indices := {}
+var _pending_ensure := {}
 var _decoded: Array[Dictionary] = []
 var _decode_tasks: Array[int] = []
 var _build_task := -1
@@ -77,6 +79,7 @@ func clear() -> void:
 	_stream_times.clear()
 	_stream_files = PackedStringArray()
 	_stream_textures.clear()
+	_failed_indices.clear()
 	_mutex.lock()
 	_pending.clear()
 	_decoded.clear()
@@ -97,6 +100,7 @@ func shutdown() -> void:
 
 
 func cancel() -> void:
+	_pending_ensure.clear()
 	_mutex.lock()
 	_build_cancelled = true
 	_mutex.unlock()
@@ -114,7 +118,7 @@ func has_work() -> bool:
 	_mutex.lock()
 	var pending_non_empty := not _pending.is_empty() or not _decoded.is_empty() or _build_finished
 	_mutex.unlock()
-	return tile_stage > 0 or tile_pid > 0 or _build_task >= 0 or not _decode_tasks.is_empty() or pending_non_empty
+	return tile_stage > 0 or tile_pid > 0 or _build_task >= 0 or not _decode_tasks.is_empty() or not _pending_ensure.is_empty() or pending_non_empty
 
 
 func ensure(video_path: String, duration: float, filter: String, dir_path: String, gen: int) -> bool:
@@ -131,7 +135,9 @@ func ensure(video_path: String, duration: float, filter: String, dir_path: Strin
 			WorkerThreadPool.wait_for_task_completion(_build_task)
 			_build_task = -1
 		else:
+			_pending_ensure = {"path": video_path, "duration": duration, "filter": filter, "dir": dir_path, "gen": gen}
 			return false
+	_pending_ensure.clear()
 	PerfHelpers.clear_dir(tile_dir)
 	tile_started = Time.get_ticks_msec()
 	if MediaProbeNative.available():
@@ -285,6 +291,7 @@ func poll(video_path: String, filter: String, gen: int) -> bool:
 		_pending.erase(idx)
 		var img: Image = item["image"]
 		if img == null or img.is_empty():
+			_failed_indices[idx] = true
 			if bool(item["primary"]):
 				tile_ready = false
 				tile_failed = true
@@ -321,6 +328,12 @@ func poll(video_path: String, filter: String, gen: int) -> bool:
 	if tile_stage > 0 and tile_pid > 0:
 		if _poll_shell(video_path, filter):
 			updated = true
+	if _build_task < 0 and not _pending_ensure.is_empty():
+		var req := _pending_ensure
+		_pending_ensure = {}
+		if int(req["gen"]) == gen:
+			if ensure(str(req["path"]), float(req["duration"]), str(req["filter"]), str(req["dir"]), gen):
+				updated = true
 	return updated
 
 
@@ -354,7 +367,11 @@ func _start_shell_extract(video_path: String, filter: String) -> void:
 		for line in FileAccess.get_file_as_string(probe_file).split("\n"):
 			var stripped := line.strip_edges()
 			if not stripped.is_empty():
-				tile_probe_times.append(float(stripped))
+				var tok := stripped.get_slice(",", 0)
+				if tok.is_valid_float():
+					var val := tok.to_float()
+					if is_finite(val):
+						tile_probe_times.append(val)
 		DirAccess.remove_absolute(probe_file)
 	DirAccess.remove_absolute(tile_dir.path_join("probe.log"))
 	if tile_probe_times.size() < 2:
@@ -426,11 +443,23 @@ func _read_manifest(manifest: String) -> bool:
 	var files: Variant = parsed.get("files", [])
 	if not times is Array or not files is Array or times.is_empty() or times.size() != files.size():
 		return false
-	tile_times.clear()
-	tile_files = PackedStringArray()
+	var next_times: Array[float] = []
+	var next_files := PackedStringArray()
+	var prev := -INF
 	for index in times.size():
-		tile_times.append(float(times[index]))
-		tile_files.append(str(files[index]))
+		var raw_t: Variant = times[index]
+		var raw_f: Variant = files[index]
+		if not (raw_t is float or raw_t is int) or not (raw_f is String):
+			return false
+		var t := float(raw_t)
+		var f: String = raw_f
+		if not is_finite(t) or t < prev or f.is_empty() or f.get_file() != f or f in [".", ".."] or "\\" in f or "/" in f:
+			return false
+		prev = t
+		next_times.append(t)
+		next_files.append(f)
+	tile_times = next_times
+	tile_files = next_files
 	tile_ready = true
 	return true
 
@@ -500,7 +529,7 @@ func nearest_any_gap(time: float) -> float:
 
 
 func _queue_decode(index: int, primary: bool, gen: int, start_process: Callable) -> void:
-	if index < 0 or index >= tile_files.size() or tile_textures.has(index) or _pending.has(index):
+	if index < 0 or index >= tile_files.size() or tile_textures.has(index) or _pending.has(index) or _failed_indices.has(index):
 		return
 	var file_path := tile_dir.path_join(tile_files[index])
 	_pending[index] = true

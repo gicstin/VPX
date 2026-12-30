@@ -42,7 +42,7 @@ varying float depth_fade;
 
 float energy_at(float band, vec3 direction) {
 	direction = audio_basis * direction;
-	float azimuth = mod(atan(direction.x, -direction.z) / TAU + 1.0, 1.0);
+	float azimuth = mod((dot(direction.xz, direction.xz) > 1e-8 ? atan(direction.x, -direction.z) : 0.0) / TAU + 1.0, 1.0);
 	float elevation = clamp(asin(clamp(direction.y, -1.0, 1.0)) / (PI * 0.25) + 1.0, 0.0, 2.0);
 	float row_a = floor(elevation);
 	float row_b = min(2.0, row_a + 1.0);
@@ -87,8 +87,6 @@ SourceVertex source_vertex(vec3 vertex, float instance_id, float seed, float ban
 	vec3 up = vec3(0.0, 1.0, 0.0);
 	float travel = fract(index / count + clock / 1.8);
 	float distance = travel * 6.0 * motion;
-	float delay = travel * 1.8;
-	vec4 history = source_history(channel, delay);
 	float az = result.along * TAU;
 	vec3 point;
 	result.colour_phase = channel == 0.0 ? 0.10 : 0.54;
@@ -118,6 +116,8 @@ SourceVertex source_vertex(vec3 vertex, float instance_id, float seed, float ban
 		result.spark = result.response * smoothstep(0.0, 0.12, travel) * (1.0 - smoothstep(0.65, 1.0, travel)) * 0.18;
 		result.along = 0.5;
 	} else {
+		float delay = travel * 1.8;
+		vec4 history = source_history(channel, delay);
 		result.response = min(shape == 0 ? history.r : history.g, 1.5);
 		float radius = 0.26 + distance * (shape == 0 ? 0.5 : 0.38);
 		float tilt = shape == 0 ? 0.0 : (lane - 0.5) * 0.65;

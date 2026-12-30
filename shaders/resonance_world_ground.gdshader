@@ -59,7 +59,7 @@ float line(float coordinate, float spacing, float width) {
 void fragment() {
 	vec2 p = ground_point.xz;
 	float r = length(p);
-	float a = atan(p.x, -p.y);
+	float a = dot(p, p) > 1e-8 ? atan(p.x, -p.y) : 0.0;
 	float fade = exp2(-r * (world_style == 2 ? (1.442695 / 22.0) : (1.442695 / 34.0)));
 	float grid_strength = (world_style == 1 ? 0.07 : (world_style == 2 ? 0.018 : 0.055)) * mix(0.35, 1.0, smoothstep(2.0, 12.0, r));
 	float rings = line(r, world_style == 1 ? 1.5 : 2.0, 0.025);

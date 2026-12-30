@@ -14,8 +14,8 @@ const MIN_MASK := 0.02
 const MAX_MASK := 0.6
 const MAX_OTHER := 0.02
 const MIN_OVERLAP := 0.6
-const RGBA8_FORMATS := [RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB]
-const BGRA8_FORMATS := [RenderingDevice.DATA_FORMAT_B8G8R8A8_UNORM, RenderingDevice.DATA_FORMAT_B8G8R8A8_SRGB]
+const RGBA8_FORMATS := [RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM]
+const BGRA8_FORMATS := [RenderingDevice.DATA_FORMAT_B8G8R8A8_UNORM]
 
 static var _rd_cache := {}
 static var _negative_paths := {}
@@ -66,7 +66,7 @@ func tick(delta: float, frame_bound: bool) -> void:
 		player.probe_wanted = false
 		return
 	var aspect := player.aspect_ratio()
-	if aspect < 1.8 or aspect > 2.2:
+	if not is_finite(aspect) or aspect < 1.8 or aspect > 2.2:
 		player.probe_wanted = false
 		return
 	elapsed += delta
@@ -185,7 +185,7 @@ func _judge(columns: Array[Color]) -> int:
 	var right := columns[1]
 	var overlap := columns[2]
 	var aspect := player.aspect_ratio()
-	if aspect < 1.8 or aspect > 2.2:
+	if not is_finite(aspect) or aspect < 1.8 or aspect > 2.2:
 		return Settings.AlphaMask.NONE
 	if left.b > MAX_OTHER or right.b > MAX_OTHER:
 		return Settings.AlphaMask.NONE

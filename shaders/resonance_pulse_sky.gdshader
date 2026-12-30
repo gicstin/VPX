@@ -55,7 +55,7 @@ float stars(vec3 d, float scale) {
 		return 0.0;
 	}
 	vec3 local = fract(p) - 0.5;
-	return smoothstep(0.32, 0.0, length(local)) * (0.4 + 0.6 * hash(cell + 7.0));
+	return (1.0 - smoothstep(0.0, 0.32, length(local))) * (0.4 + 0.6 * hash(cell + 7.0));
 }
 
 void vertex() {
@@ -75,10 +75,10 @@ void fragment() {
 	if (pulse_style == 0) {
 		float axis = length(d.xy);
 		if (-d.z > 0.0 && axis < 0.6) {
-			float ahead = smoothstep(0.35, 0.0, axis);
+			float ahead = 1.0 - smoothstep(0.0, 0.35, axis);
 			float r = max(0.0, sin((axis > 0.0001 ? atan(d.y, d.x) : 0.0) * 24.0 + clock * 0.2));
 			float r2 = r * r;
-			float rays = (r2 * r2 * r2) * smoothstep(0.6, 0.05, axis) * smoothstep(0.0, 0.05, axis);
+			float rays = (r2 * r2 * r2) * (1.0 - smoothstep(0.05, 0.6, axis)) * smoothstep(0.0, 0.05, axis);
 			sky += vec3(0.5, 0.2, 1.0) * (ahead * (0.04 + bass * 0.12 + kick * 0.08));
 			sky += vec3(0.2, 0.4, 1.0) * (rays * (0.01 + mids * 0.05));
 		}

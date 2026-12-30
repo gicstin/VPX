@@ -30,7 +30,7 @@ class Picker:
 	func _build() -> void:
 		button = OptionButton.new()
 		Tooltips.set_text(button, "Choose a spatial sound preset")
-		button.custom_minimum_size = Vector2(Dropdown.MENU_WIDTH, ROW_HEIGHT)
+		button.custom_minimum_size = Vector2(Dropdown.MENU_WIDTH if VpxTheme.is_vr() else 340, _hit_size())
 		button.focus_mode = FOCUS_NONE
 		button.action_mode = BaseButton.ACTION_MODE_BUTTON_RELEASE
 		button.fit_to_longest_item = false
@@ -38,6 +38,10 @@ class Picker:
 		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		button.item_selected.connect(func(index: int) -> void: Settings.select_spatial_preset(names[index]))
 		add_child(button)
+
+	func _on_profile_changed() -> void:
+		if button != null:
+			button.custom_minimum_size = Vector2(Dropdown.MENU_WIDTH if VpxTheme.is_vr() else 340, _hit_size())
 
 	func _pull() -> void:
 		if not SpatialPresets.exists(Settings.spatial_preset):
@@ -182,6 +186,8 @@ func _button(row: HBoxContainer, text: String, tip: String) -> Button:
 
 func _report(error: String, done: String) -> void:
 	notice = error if not error.is_empty() else done
+	if error.is_empty():
+		file_stamp = SpatialPresets.file_stamp()
 	_sync()
 
 

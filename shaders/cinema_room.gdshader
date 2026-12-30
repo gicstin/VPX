@@ -72,7 +72,8 @@ float curved_ground_shadow(vec3 p, vec3 n, vec3 screen_normal)
 	{
 		float radius = 1.0 / screen_curve;
 		float half_angle = min(screen_half.x * screen_curve, PI);
-		float ang = clamp(atan(lx, radius - lz), -half_angle, half_angle);
+		float denom = radius - lz;
+		float ang = (abs(lx) < 1e-5 && abs(denom) < 1e-5) ? 0.0 : clamp(atan(lx, denom), -half_angle, half_angle);
 		float s = sin(ang);
 		float c = cos(ang);
 		arc_x = radius * s;
@@ -104,29 +105,29 @@ void surface_material(vec3 lp, vec3 n, vec4 data, out vec3 albedo, out float spe
 	if (mat_id == 0)
 	{
 		float weave = smooth_noise(lp.xz * 22.0) * 0.016;
-		float front_darken = smoothstep(-1.5, -5.0, lp.z);
+		float front_darken = 1.0 - smoothstep(-5.0, -1.5, lp.z);
 		vec3 carpet = mix(vec3(0.055, 0.052, 0.062), vec3(0.028, 0.027, 0.033), front_darken);
 		float aisle_edge = abs(abs(lp.x) - 3.6);
-		float aisle_runner = smoothstep(0.45, 0.38, aisle_edge);
+		float aisle_runner = 1.0 - smoothstep(0.38, 0.45, aisle_edge);
 		carpet = mix(carpet, vec3(0.036, 0.034, 0.042), aisle_runner * 0.55);
 		albedo = (carpet + weave) * ao;
 		spec_strength = 0.06;
 		roughness = 0.82;
 		float guide_z = step(-4.2, lp.z) * step(lp.z, 5.2);
-		float strip = smoothstep(0.028, 0.008, aisle_edge) * guide_z;
+		float strip = (1.0 - smoothstep(0.008, 0.028, aisle_edge)) * guide_z;
 		if (strip > 0.0)
 		{
 			float fz = fract(lp.z * 0.65);
-			float dash = smoothstep(0.15, 0.45, fz) * smoothstep(0.95, 0.65, fz);
+			float dash = smoothstep(0.15, 0.45, fz) * (1.0 - smoothstep(0.65, 0.95, fz));
 			emissive = vec3(1.0, 0.62, 0.24) * strip * (0.28 + 0.72 * dash) * mix(0.16, 0.55, house_lights);
 		}
 	}
 	else if (mat_id == 1)
 	{
 		float fabric = smooth_noise(vec2((lp.z + lp.x) * 18.0, lp.y * 18.0)) * 0.01;
-		float front_darken = smoothstep(-2.0, -6.5, lp.z);
+		float front_darken = 1.0 - smoothstep(-6.5, -2.0, lp.z);
 		vec3 base = mix(vec3(0.045, 0.044, 0.052), vec3(0.020, 0.020, 0.024), front_darken);
-		float panel_seam = smoothstep(0.02, 0.0, abs(fract(lp.z * 0.5) - 0.5) - 0.485);
+		float panel_seam = 1.0 - smoothstep(0.0, 0.02, abs(fract(lp.z * 0.5) - 0.5) - 0.485);
 		albedo = (base * (1.0 - panel_seam * 0.4) + fabric) * ao;
 		spec_strength = 0.03;
 		roughness = 0.92;
@@ -247,7 +248,9 @@ void fragment()
 	}
 	else
 	{
-		vec3 view_dir = normalize(CAMERA_POSITION_WORLD - p);
+		vec3 to_cam = CAMERA_POSITION_WORLD - p;
+		float cam_sq = dot(to_cam, to_cam);
+		vec3 view_dir = cam_sq > 1e-8 ? to_cam * inversesqrt(cam_sq) : vec3(0.0, 0.0, 1.0);
 		float spec_exp = mix(48.0, 6.0, roughness);
 		for (int idx = 0; idx < 8; idx++)
 		{
@@ -261,7 +264,9 @@ void fragment()
 				float w = (r_dot * e_dot) * (inv_dist * inv_dist) / (dist_sq + 1.15);
 				vec3 emitted = glow_em[idx];
 				diffuse_light += emitted * w;
-				vec3 half_vec = normalize(to_source * inv_dist + view_dir);
+				vec3 half_raw = to_source * inv_dist + view_dir;
+				float half_sq = dot(half_raw, half_raw);
+				vec3 half_vec = half_sq > 1e-8 ? half_raw * inversesqrt(half_sq) : vec3(0.0);
 				float ndoth = max(dot(n, half_vec), 0.0);
 				float spec = ndoth / (spec_exp - spec_exp * ndoth + ndoth + 0.00001);
 				spec_light += emitted * (spec * w);
