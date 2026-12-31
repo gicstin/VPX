@@ -281,9 +281,13 @@ func _apply_axis(axis: int, target: float) -> void:
 	var view := Basis(Vector3.UP, float(view_yaw_raw) if view_yaw_raw != null else 0.0)
 	var world := Basis.from_euler(Vector3(deg_to_rad(next_pitch), world_yaw, deg_to_rad(next_roll)))
 	var euler := (view.inverse() * anchor.inverse() * world).orthonormalized().get_euler()
+	var keep_pivot := _is_flat_tilt_axis() and not _is_desktop_flat() and (not is_zero_approx(float(cfg.get("flat_offset_x"))) or not is_zero_approx(float(cfg.get("flat_offset_y"))) or not is_zero_approx(float(cfg.get("flat_offset_z"))))
+	var prev_pos: Vector3 = screen.position
 	cfg.set("angle_yaw", wrapf(rad_to_deg(euler.y), -180.0, 180.0))
 	cfg.set("angle_pitch", clampf(rad_to_deg(euler.x), -90.0, 90.0))
 	cfg.set("angle_roll", wrapf(rad_to_deg(euler.z), -180.0, 180.0))
+	if keep_pivot:
+		load("res://scripts/vr_flat_grab.gd").preserve_flat_pivot(cfg, view, prev_pos)
 	if screen.has_method("apply_angles"):
 		screen.call("apply_angles")
 	cfg.emit_signal("changed")

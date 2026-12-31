@@ -2,6 +2,10 @@ class_name VRFlatGrab
 extends RefCounted
 
 const GRAB_DEADZONE_ROT := 0.05
+const RELEASE_OFFSET_SNAP := 0.04
+const FLAT_MODE_ORBIT := 0
+const FLAT_MODE_SLIDE := 1
+const FLAT_MODE_PAN := 2
 
 
 static func flat_quad_size(base_w: float, source_aspect: float, rotation_deg: float) -> Vector2:
@@ -29,6 +33,66 @@ static func can_pan_uv() -> bool:
 	return Settings.flat_pan_limit(Settings.pan_tiled) > 0.0001
 
 
+static func reset_flat_offset() -> bool:
+	var changed := has_flat_offset()
+	Settings.flat_offset_x = 0.0
+	Settings.flat_offset_y = 0.0
+	Settings.flat_offset_z = 0.0
+	return changed
+
+
+static func has_flat_offset() -> bool:
+	return not is_zero_approx(Settings.flat_offset_x) or not is_zero_approx(Settings.flat_offset_y) or not is_zero_approx(Settings.flat_offset_z)
+
+
+static func preserve_flat_pivot(cfg: Node, view_basis: Basis, pivot_pos: Vector3) -> void:
+	var rot := view_basis * Basis.from_euler(Vector3(deg_to_rad(float(cfg.get("angle_pitch"))), deg_to_rad(float(cfg.get("angle_yaw"))), deg_to_rad(float(cfg.get("angle_roll")))))
+	var orbit_pos := rot * Vector3(0.0, 0.0, -Settings.SCREEN_DISTANCE)
+	var limit := Settings.FLAT_OFFSET_LIMIT
+	var off := (view_basis.inverse() * (pivot_pos - orbit_pos)).clamp(Vector3(-limit, -limit, -limit), Vector3(limit, limit, limit))
+	cfg.set("flat_offset_x", off.x)
+	cfg.set("flat_offset_y", off.y)
+	cfg.set("flat_offset_z", off.z)
+
+
+static func angles_hint_text(flat_photo: bool, is_flat: bool, is_vr: bool) -> String:
+	if flat_photo:
+		return "At 100% zoom, grip slides the photo flat (add Trigger to angle) or orbits depending on 2D screen drag. Above 100% zoom or tiled, grip pans inside the photo." if is_vr else "Drag with the mouse to pan the flat photo."
+	if is_flat and is_vr:
+		if Settings.flat_move_mode == Settings.FlatMoveMode.SLIDE:
+			return "Grip and drag slides the 2D screen flat without angling. Add Trigger to angle in place or twist 2D tilt. Hold stick click to recenter."
+		return "Grip and drag orbits the 2D screen around you with the horizon locked. Add Trigger and twist to tilt 2D. Hold stick click to recenter."
+	return "Grip and move to drag the picture with the horizon locked. Add the trigger, then twist your wrist to tilt the horizon. Set Roll (tilt) here too. Near-level angles snap flat on release. Grip while pointing at this menu moves the menu. In bed, hold B / Y while looking where you want the picture."
+
+
+static func flat_drag_mode(main: Node, controller: XRController3D, flat_video: bool) -> int:
+	if not flat_video:
+		return FLAT_MODE_ORBIT
+	if main._flat_pan_active() and can_pan_uv():
+		return FLAT_MODE_PAN
+	if Settings.flat_move_mode == Settings.FlatMoveMode.SLIDE and not controller.trigger_held:
+		return FLAT_MODE_SLIDE
+	return FLAT_MODE_ORBIT
+
+
+static func help_move_label(main: Node, trigger_held: bool) -> String:
+	if Settings.projection != Settings.ProjectionMode.FLAT:
+		return "Free drag" if trigger_held else "Turn, stays level"
+	if main._flat_pan_active() and can_pan_uv():
+		return "Pan photo" if main.player.is_image() else "Pan zoomed video"
+	if Settings.flat_move_mode == Settings.FlatMoveMode.SLIDE:
+		return "Angle / orbit screen" if trigger_held else "Slide screen flat"
+	return "Move screen" if trigger_held else "Orbit screen, level"
+
+
+static func help_chord_label(main: Node = null) -> String:
+	if Settings.projection == Settings.ProjectionMode.FLAT:
+		if main != null and main._flat_pan_active() and can_pan_uv():
+			return "2D tilt, prev / next"
+		return "Angle screen, 2D tilt, prev / next" if Settings.flat_move_mode == Settings.FlatMoveMode.SLIDE else "2D tilt, prev / next"
+	return "Free rotate, prev / next"
+
+
 static func sphere_angles(direction: Vector3) -> Vector2:
 	var v := direction.normalized()
 	return Vector2(atan2(v.x, -v.z), asin(clampf(v.y, -1.0, 1.0)))
@@ -51,7 +115,25 @@ static func heading(direction: Vector3, fallback: float, min_horizontal: float) 
 	return atan2(-direction.x, -direction.z)
 
 
-static func local_plane_point(main: Node, controller: XRController3D, grab_picture: Basis) -> Dictionary:
+static func _surface_plane_origin(main: Node, controller: XRController3D) -> Vector3:
+	if main.screen != null and Settings.projection == Settings.ProjectionMode.FLAT:
+		var hit: Dictionary = main.screen.hit_from_ray(controller.global_position, controller.aim_direction())
+		if bool(hit.get("ok", false)):
+			return main.screen_anchor.to_local(hit["point"])
+		return main.screen.position
+	return main.grab_picture * Vector3(0.0, 0.0, -Settings.SCREEN_DISTANCE)
+
+
+static func _anchor_plane(main: Node, controller: XRController3D) -> void:
+	var plane_origin := _surface_plane_origin(main, controller)
+	main.set_meta("grab_plane_origin", plane_origin)
+	var plane_hit := local_plane_point(main, controller, main.grab_picture, plane_origin)
+	main.grab_plane_ok = bool(plane_hit["ok"])
+	main.grab_local = plane_hit["local"]
+	main.grab_last_delta = Vector2.ZERO
+
+
+static func local_plane_point(main: Node, controller: XRController3D, grab_picture: Basis, plane_origin: Variant = null) -> Dictionary:
 	var anchor: Node3D = main.screen_anchor
 	var origin := anchor.to_local(controller.global_position)
 	var dir: Vector3 = (anchor.global_basis.inverse() * controller.aim_direction()).normalized()
@@ -59,7 +141,7 @@ static func local_plane_point(main: Node, controller: XRController3D, grab_pictu
 	var denom: float = dir.dot(normal)
 	if absf(denom) < 0.05:
 		return {"ok": false, "local": Vector2.ZERO}
-	var center: Vector3 = grab_picture * Vector3(0.0, 0.0, -Settings.SCREEN_DISTANCE)
+	var center: Vector3 = (plane_origin as Vector3) if plane_origin is Vector3 else (main.screen.position if main.screen != null else grab_picture * Vector3(0.0, 0.0, -Settings.SCREEN_DISTANCE))
 	var t: float = (center - origin).dot(normal) / denom
 	if t <= 0.0:
 		return {"ok": false, "local": Vector2.ZERO}
@@ -74,18 +156,48 @@ static func begin_drag(main: Node, controller: XRController3D) -> void:
 	main.grab_flat_rotation = Settings.flat_rotation
 	main.grab_view = Basis(Vector3.UP, main.screen.view_yaw)
 	main.grab_picture = main.grab_view * Basis.from_euler(Vector3(deg_to_rad(main.grab_angles.y), deg_to_rad(main.grab_angles.x), deg_to_rad(main.grab_angles.z)))
+	var mode := flat_drag_mode(main, controller, is_flat_video(main))
 	main.grab_free = controller.trigger_held and not Settings.lock_horizon
-	main.grab_pan_mode = is_flat_video(main) and main._flat_pan_active() and can_pan_uv()
-	main.grab_last_delta = Vector2.ZERO
+	if not main.grab_free:
+		main.screen.flat_rotating = false
+	main.grab_pan_mode = mode == FLAT_MODE_PAN
+	main.set_meta("grab_flat_mode", mode)
+	main.set_meta("grab_flat_offset", Vector3(Settings.flat_offset_x, Settings.flat_offset_y, Settings.flat_offset_z))
+	main.set_meta("grab_pivot", main.screen.position)
 	main.set_meta("grab_pan_zoom", Settings.picture_zoom)
 	main.grab_content = main.grab_picture.inverse() * main.grab_point
-	var plane_hit := local_plane_point(main, controller, main.grab_picture)
-	main.grab_plane_ok = bool(plane_hit["ok"])
-	main.grab_local = plane_hit["local"]
+	_anchor_plane(main, controller)
 	main.level_yaw = main.grab_angles.x
 	main.level_roll = main.grab_angles.z
 	main.level_heading = heading(main.grab_view.inverse() * main.grab_point, 0.0, main.TURN_MIN_HORIZONTAL)
 	main.grab_rotation.reset(main._controller_basis(controller))
+
+
+static func begin_screen_grab(main: Node, controller: XRController3D) -> void:
+	main.vr_seek_ctrl.suppress(main)
+	main.seek_bar_suppressed = true
+	if main.trigger_help_controller == controller:
+		main.trigger_help_controller = null
+	begin_drag(main, controller)
+	main.drag_active = false
+	main._refresh_help()
+
+
+static func recenter_flat(main: Node) -> void:
+	var changed := reset_flat_offset()
+	if Settings.projection == Settings.ProjectionMode.FLAT and (not is_zero_approx(Settings.angle_yaw) or not is_zero_approx(Settings.angle_pitch)):
+		Settings.angle_yaw = 0.0
+		Settings.angle_pitch = 0.0
+		changed = true
+	if changed:
+		main.screen.apply_angles()
+		Settings.commit()
+
+
+static func screen_off_axis(main: Node) -> float:
+	var gaze: Vector3 = -main.camera.global_basis.z
+	var direction: Vector3 = (-main.screen_anchor.global_basis.z if has_flat_offset() else main.screen.global_position - main.camera.global_position) if Settings.projection == Settings.ProjectionMode.FLAT else -main.screen.global_basis.z
+	return rad_to_deg(FloatPanel.level(direction).angle_to(FloatPanel.level(gaze)))
 
 
 static func _twist_step(main: Node, controller: XRController3D, delta: float) -> float:
@@ -106,21 +218,25 @@ static func _snap_flat_rotation(main: Node) -> void:
 		main.screen.apply_flat_rotation()
 
 
-static func _reanchor_pan_mode(main: Node, controller: XRController3D, want_pan: bool) -> void:
-	main.grab_pan_mode = want_pan
+static func _reanchor_pan_mode(main: Node, controller: XRController3D, mode: int) -> void:
+	if mode == FLAT_MODE_SLIDE:
+		main.screen.flat_rotating = false
+	main.grab_pan_mode = mode == FLAT_MODE_PAN
 	main.drag_active = false
 	main.grab_point = main._grab_point(controller)
 	main.grab_angles = Vector3(Settings.angle_yaw, Settings.angle_pitch, Settings.angle_roll)
 	main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
 	main.grab_flat_rotation = Settings.flat_rotation
 	main.grab_free = controller.trigger_held and not Settings.lock_horizon
+	if not main.grab_free:
+		main.screen.flat_rotating = false
 	main.grab_view = Basis(Vector3.UP, main.screen.view_yaw)
 	main.grab_picture = main.grab_view * Basis.from_euler(Vector3(deg_to_rad(main.grab_angles.y), deg_to_rad(main.grab_angles.x), deg_to_rad(main.grab_angles.z)))
 	main.grab_content = main.grab_picture.inverse() * main.grab_point
-	var plane_hit := local_plane_point(main, controller, main.grab_picture)
-	main.grab_plane_ok = bool(plane_hit["ok"])
-	main.grab_local = plane_hit["local"]
-	main.grab_last_delta = Vector2.ZERO
+	_anchor_plane(main, controller)
+	main.set_meta("grab_flat_mode", mode)
+	main.set_meta("grab_flat_offset", Vector3(Settings.flat_offset_x, Settings.flat_offset_y, Settings.flat_offset_z))
+	main.set_meta("grab_pivot", main.screen.position)
 	main.set_meta("grab_pan_zoom", Settings.picture_zoom)
 	main.level_yaw = main.grab_angles.x
 	main.level_roll = main.grab_angles.z
@@ -128,71 +244,110 @@ static func _reanchor_pan_mode(main: Node, controller: XRController3D, want_pan:
 	main.grab_rotation.reset(main._controller_basis(controller))
 
 
+static func _update_flat_pan(main: Node, controller: XRController3D, point: Vector3, free_rotate: bool, speed: float, delta: float) -> void:
+	if free_rotate != main.grab_free:
+		begin_drag(main, controller)
+		main.drag_active = false
+		point = main.grab_point
+	if free_rotate:
+		var twist := _twist_step(main, controller, delta)
+		if main.grab_rotation.active:
+			_apply_twist_to_flat(main, twist, speed)
+			return
+	if not main.drag_active:
+		if rad_to_deg(main.grab_point.angle_to(point)) <= main.DRAG_DEADZONE:
+			return
+		main.drag_active = true
+		main.grab_point = point
+		main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
+		_anchor_plane(main, controller)
+		main.set_meta("grab_pan_zoom", Settings.picture_zoom)
+		return
+	var prev_zoom := float(main.get_meta("grab_pan_zoom", Settings.picture_zoom))
+	if not is_equal_approx(prev_zoom, Settings.picture_zoom):
+		main.set_meta("grab_pan_zoom", Settings.picture_zoom)
+		main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
+		_anchor_plane(main, controller)
+		return
+	var hit := local_plane_point(main, controller, main.grab_picture, main.get_meta("grab_plane_origin", main.screen.position))
+	if bool(hit["ok"]):
+		if main.grab_plane_ok:
+			main.grab_last_delta = hit["local"] - main.grab_local
+		else:
+			main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
+			_anchor_plane(main, controller)
+	var delta_local: Vector2 = main.grab_last_delta
+	var quad := main.screen.mesh as QuadMesh
+	var quad_size := quad.size if quad != null else flat_quad_size(Settings.flat_screen_width(), main.screen.flat_source_aspect(), Settings.flat_rotation)
+	var tiles := float(main.screen._flat_tiles())
+	var uv_delta := Vector2(-delta_local.x / maxf(quad_size.x, 0.05), delta_local.y / maxf(quad_size.y, 0.05)) * (tiles * speed / maxf(Settings.picture_zoom, 0.01))
+	var target: Vector2 = main.grab_pan + uv_delta
+	Settings.pan_photo(target - Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
+
+
+static func _clamp_ray(p: Vector3, step: Vector3, limit: float) -> Vector3:
+	var t := 1.0
+	for i in 3:
+		if step[i] > 1e-6:
+			t = minf(t, (limit - p[i]) / step[i])
+		elif step[i] < -1e-6:
+			t = minf(t, (-limit - p[i]) / step[i])
+	return (p + step * clampf(t, 0.0, 1.0)).clamp(Vector3(-limit, -limit, -limit), Vector3(limit, limit, limit))
+
+
+static func _update_flat_slide(main: Node, controller: XRController3D, point: Vector3, speed: float) -> void:
+	if not main.drag_active:
+		if rad_to_deg(main.grab_point.angle_to(point)) <= main.DRAG_DEADZONE:
+			return
+		main.drag_active = true
+		main.grab_point = point
+		main.set_meta("grab_flat_offset", Vector3(Settings.flat_offset_x, Settings.flat_offset_y, Settings.flat_offset_z))
+		_anchor_plane(main, controller)
+		return
+	var hit := local_plane_point(main, controller, main.grab_picture, main.get_meta("grab_plane_origin", main.screen.position))
+	if bool(hit["ok"]):
+		if main.grab_plane_ok:
+			main.grab_last_delta = hit["local"] - main.grab_local
+		else:
+			main.set_meta("grab_flat_offset", Vector3(Settings.flat_offset_x, Settings.flat_offset_y, Settings.flat_offset_z))
+			_anchor_plane(main, controller)
+	var base_offset: Vector3 = main.get_meta("grab_flat_offset", Vector3.ZERO)
+	var limit := Settings.FLAT_OFFSET_LIMIT
+	var base := base_offset.clamp(Vector3(-limit, -limit, -limit), Vector3(limit, limit, limit))
+	var inv_view: Basis = main.grab_view.inverse()
+	var u: Vector3 = inv_view * main.grab_picture.x
+	var v: Vector3 = inv_view * main.grab_picture.y
+	var p1 := _clamp_ray(base, u * (main.grab_last_delta.x * speed), limit)
+	var next := _clamp_ray(p1, v * (main.grab_last_delta.y * speed), limit)
+	if not is_equal_approx(next.x, Settings.flat_offset_x) or not is_equal_approx(next.y, Settings.flat_offset_y) or not is_equal_approx(next.z, Settings.flat_offset_z):
+		Settings.flat_offset_x = next.x
+		Settings.flat_offset_y = next.y
+		Settings.flat_offset_z = next.z
+		main.screen._place()
+
+
 static func update_picture_grab(main: Node, controller: XRController3D, delta: float) -> void:
 	var speed: float = Settings.drag_speed
 	var free_rotate: bool = controller.trigger_held and not Settings.lock_horizon
 	var point: Vector3 = main._grab_point(controller)
 	var flat_video := is_flat_video(main)
-	var want_pan: bool = flat_video and main._flat_pan_active() and can_pan_uv()
-	if want_pan != main.grab_pan_mode:
-		_reanchor_pan_mode(main, controller, want_pan)
+	var mode := flat_drag_mode(main, controller, flat_video)
+	var prev_mode := int(main.get_meta("grab_flat_mode", FLAT_MODE_ORBIT))
+	if mode != prev_mode:
+		_reanchor_pan_mode(main, controller, mode)
 		point = main.grab_point
-	if want_pan:
-		if free_rotate != main.grab_free:
-			begin_drag(main, controller)
-			main.drag_active = false
-			point = main.grab_point
-		if free_rotate:
-			var twist := _twist_step(main, controller, delta)
-			if main.grab_rotation.active:
-				_apply_twist_to_flat(main, twist, speed)
-				return
-		if not main.drag_active:
-			if rad_to_deg(main.grab_point.angle_to(point)) <= main.DRAG_DEADZONE:
-				return
-			main.drag_active = true
-			main.grab_point = point
-			main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
-			var start_hit := local_plane_point(main, controller, main.grab_picture)
-			main.grab_plane_ok = bool(start_hit["ok"])
-			main.grab_local = start_hit["local"]
-			main.grab_last_delta = Vector2.ZERO
-			main.set_meta("grab_pan_zoom", Settings.picture_zoom)
-			return
-		var prev_zoom := float(main.get_meta("grab_pan_zoom", Settings.picture_zoom))
-		if not is_equal_approx(prev_zoom, Settings.picture_zoom):
-			main.set_meta("grab_pan_zoom", Settings.picture_zoom)
-			main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
-			var zoom_hit := local_plane_point(main, controller, main.grab_picture)
-			main.grab_plane_ok = bool(zoom_hit["ok"])
-			main.grab_local = zoom_hit["local"]
-			main.grab_last_delta = Vector2.ZERO
-			return
-		var hit := local_plane_point(main, controller, main.grab_picture)
-		if bool(hit["ok"]):
-			if main.grab_plane_ok:
-				main.grab_last_delta = hit["local"] - main.grab_local
-			else:
-				main.grab_plane_ok = true
-				main.grab_local = hit["local"]
-				main.grab_pan = Vector2(Settings.photo_pan_x, Settings.photo_pan_y)
-				main.grab_last_delta = Vector2.ZERO
-		var delta_local: Vector2 = main.grab_last_delta
-		var quad := main.screen.mesh as QuadMesh
-		var quad_size := quad.size if quad != null else flat_quad_size(Settings.flat_screen_width(), main.screen.flat_source_aspect(), Settings.flat_rotation)
-		var tiles := float(main.screen._flat_tiles())
-		var uv_delta := Vector2(-delta_local.x / maxf(quad_size.x, 0.05), delta_local.y / maxf(quad_size.y, 0.05)) * (tiles * speed / maxf(Settings.picture_zoom, 0.01))
-		var target: Vector2 = main.grab_pan + uv_delta
-		Settings.pan_photo(target - Vector2(Settings.photo_pan_x, Settings.photo_pan_y))
+	if mode == FLAT_MODE_PAN:
+		_update_flat_pan(main, controller, point, free_rotate, speed, delta)
+		return
+	if mode == FLAT_MODE_SLIDE:
+		_update_flat_slide(main, controller, point, speed)
 		return
 	if not main.drag_active and rad_to_deg(main.grab_point.angle_to(point)) > main.DRAG_DEADZONE:
 		main.drag_active = true
 		if main.grab_rotation.active:
 			main.grab_point = point
 			main.grab_content = main.grab_picture.inverse() * point
-			var plane_hit := local_plane_point(main, controller, main.grab_picture)
-			main.grab_plane_ok = bool(plane_hit["ok"])
-			main.grab_local = plane_hit["local"]
+			_anchor_plane(main, controller)
 			main.level_heading = heading(main.grab_view.inverse() * point, 0.0, main.TURN_MIN_HORIZONTAL)
 		else:
 			begin_drag(main, controller)
@@ -230,6 +385,8 @@ static func update_picture_grab(main: Node, controller: XRController3D, delta: f
 	Settings.angle_yaw = next_yaw
 	Settings.angle_pitch = angles.y
 	Settings.angle_roll = next_roll
+	if flat_video and Settings.flat_move_mode == Settings.FlatMoveMode.SLIDE and controller.trigger_held and angles_changed:
+		preserve_flat_pivot(Settings, main.grab_view, main.get_meta("grab_pivot", main.screen.position))
 	if rotated_flat:
 		if angles_changed:
 			main.screen._place()
@@ -240,6 +397,9 @@ static func update_picture_grab(main: Node, controller: XRController3D, delta: f
 static func end_picture_grab(main: Node, controller: XRController3D) -> void:
 	main.screen.flat_rotating = false
 	var flat_video := is_flat_video(main)
+	var prev_pos: Vector3 = main.screen.position
+	var view_basis := Basis(Vector3.UP, main.screen.view_yaw)
+	var had_offset := has_flat_offset()
 	if flat_video and main._flat_pan_active() and can_pan_uv():
 		_snap_flat_rotation(main)
 		var snapped_angles := false
@@ -249,6 +409,8 @@ static func end_picture_grab(main: Node, controller: XRController3D) -> void:
 		if absf(Settings.angle_pitch) < main.RELEASE_PITCH_SNAP and not is_zero_approx(Settings.angle_pitch):
 			Settings.angle_pitch = 0.0
 			snapped_angles = true
+		if snapped_angles and had_offset:
+			preserve_flat_pivot(Settings, view_basis, prev_pos)
 		if snapped_angles or not main.grab_angles.is_equal_approx(Vector3(Settings.angle_yaw, Settings.angle_pitch, Settings.angle_roll)):
 			main._apply_grab_angles()
 		controller.pulse(0.15)
@@ -256,10 +418,22 @@ static func end_picture_grab(main: Node, controller: XRController3D) -> void:
 		return
 	if flat_video:
 		_snap_flat_rotation(main)
+	var snapped_default := false
 	if absf(Settings.angle_roll) < main.RELEASE_ROLL_SNAP:
+		if not is_zero_approx(Settings.angle_roll): snapped_default = true
 		Settings.angle_roll = 0.0
 	if absf(Settings.angle_pitch) < main.RELEASE_PITCH_SNAP:
+		if not is_zero_approx(Settings.angle_pitch): snapped_default = true
 		Settings.angle_pitch = 0.0
+	if flat_video and had_offset and snapped_default:
+		preserve_flat_pivot(Settings, view_basis, prev_pos)
+	if flat_video and is_zero_approx(Settings.angle_yaw) and is_zero_approx(Settings.angle_pitch):
+		if absf(Settings.flat_offset_x) < RELEASE_OFFSET_SNAP:
+			Settings.flat_offset_x = 0.0
+		if absf(Settings.flat_offset_y) < RELEASE_OFFSET_SNAP:
+			Settings.flat_offset_y = 0.0
+		if absf(Settings.flat_offset_z) < RELEASE_OFFSET_SNAP:
+			Settings.flat_offset_z = 0.0
 	main._apply_grab_angles()
 	if flat_video and not Settings.format_path.is_empty():
 		Settings.remember_format()
@@ -270,12 +444,16 @@ static func end_picture_grab(main: Node, controller: XRController3D) -> void:
 static func level_picture(main: Node, turn_degrees: float) -> void:
 	var anchor: Basis = main.screen_anchor.global_basis.orthonormalized()
 	var view := Basis(Vector3.UP, main.screen.view_yaw)
+	var prev_pos: Vector3 = main.screen.position
+	var keep_pivot := Settings.projection == Settings.ProjectionMode.FLAT and has_flat_offset()
 	var world := anchor * view * Basis.from_euler(Vector3(deg_to_rad(Settings.angle_pitch), deg_to_rad(Settings.angle_yaw), deg_to_rad(Settings.angle_roll)))
 	var level := Basis(Vector3.UP, deg_to_rad(turn_degrees)) * Basis.looking_at(SpiritLevel.heading(world), Vector3.UP)
 	var euler := (view.inverse() * anchor.inverse() * level).orthonormalized().get_euler()
 	Settings.angle_yaw = wrapf(rad_to_deg(euler.y), -180.0, 180.0)
 	Settings.angle_pitch = rad_to_deg(euler.x)
 	Settings.angle_roll = rad_to_deg(euler.z)
+	if keep_pivot:
+		preserve_flat_pivot(Settings, view, prev_pos)
 	if is_zero_approx(turn_degrees) and Settings.projection == Settings.ProjectionMode.FLAT and not is_zero_approx(Settings.flat_rotation):
 		Settings.flat_rotation = 0.0
 		if not Settings.format_path.is_empty():

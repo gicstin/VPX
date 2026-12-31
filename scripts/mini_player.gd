@@ -597,7 +597,7 @@ func _clear_captions() -> void:
 func _update_captions() -> void:
 	desktop.main.subtitle_view.suppressed = true
 	var cues: Array = desktop.player.tracks.active_cues() if picture and not cover_mode and desktop.screen.visible else []
-	var frame := _picture_frame()
+	var frame := Rect2(Vector2.ZERO, size) if (desktop._is_flat() and absf(Settings.flat_rotation) > 0.001) else _picture_frame()
 	var font_size := int(round(clampf(frame.size.x * CAPTION_OF_WIDTH, 12.0, 30.0) * Settings.subtitle_size))
 	var ids := PackedStringArray()
 	for cue in cues:

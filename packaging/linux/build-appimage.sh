@@ -171,6 +171,7 @@ SCons.Environment.Base.__init__ = _init_with_glibc_compat
 EOF
 
 python3 "$ROOT/packaging/build-rubberband.py" --work "$BUILD" --prefix "$FFMPEG_PREFIX" --meson "$VENV/bin/meson" --compat-header "$GLIBC_COMPAT" --jobs "$JOBS"
+python3 "$ROOT/packaging/build-jxl.py" --work "$BUILD" --prefix "$FFMPEG_PREFIX" --compat-header "$GLIBC_COMPAT" --jobs "$JOBS"
 
 export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
@@ -242,6 +243,8 @@ else
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-static-fix.patch"
 	git -C "$EXT" apply "$ROOT/addons/ffmpeg/audit-hardening.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/hw-fallback.patch"
+	git -C "$EXT" apply "$ROOT/addons/ffmpeg/jxl-image.patch"
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_release \
 		ffmpeg_path="$FFMPEG_PREFIX" dsd_path="$DSD_PREFIX" debug_symbols=no)
 	(cd "$EXT/gdextension_build" && scons --site-dir="$BUILD/site_scons" -j"$JOBS" platform=linux target=template_debug \
@@ -378,6 +381,8 @@ cp /usr/share/licenses/spdx/MPL-2.0.txt "$APPDIR/usr/share/licenses/VPX/SRT-MPL-
 cp "$DSD_SRC/LICENSE" "$APPDIR/usr/share/licenses/VPX/DSD-Nexus-LGPL-2.1.txt"
 cp /usr/share/doc/libdvdread/COPYING "$APPDIR/usr/share/licenses/VPX/libdvdread-COPYING.txt"
 cp /usr/share/licenses/openexr/LICENSE.md "$APPDIR/usr/share/licenses/VPX/OpenEXR-BSD-3-Clause.txt"
+cp "$BUILD/libjxl/LICENSE" "$APPDIR/usr/share/licenses/VPX/libjxl-BSD-3-Clause.txt"
+[ -f "$BUILD/libjxl/PATENTS" ] && cp "$BUILD/libjxl/PATENTS" "$APPDIR/usr/share/licenses/VPX/libjxl-PATENTS.txt"
 cp /usr/share/doc/libdvdnav/COPYING "$APPDIR/usr/share/licenses/VPX/libdvdnav-COPYING.txt"
 if [ ! -x "$TOOLS/appimagetool" ]; then
 	curl -fL --retry 3 -o "$TOOLS/appimagetool" "$APPIMAGETOOL_URL"

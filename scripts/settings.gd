@@ -6,6 +6,7 @@ signal screen_size_changed
 signal vr_panel_size_changed
 
 enum ProjectionMode { FLAT, EQUIRECT_360, EQUIRECT_180, FISHEYE, EAC, CUBEMAP }
+enum FlatMoveMode { SLIDE, ORBIT }
 enum VisualizerGrab { DEFAULT, SCENE_AND_AUDIO, AUDIO_ONLY }
 enum Stereo { MONO, SIDE_BY_SIDE, OVER_UNDER }
 enum AlphaMask { NONE, PACKED_CORNERS, STACKED_BELOW }
@@ -142,6 +143,7 @@ const STEREO_LIMITS := {
 const SCREEN_PLACEMENT_VERSION := 1
 const SUBTITLE_DEPTH_VERSION := 1
 const SCREEN_DISTANCE := 3.0
+const FLAT_OFFSET_LIMIT := 8.0
 const ZOOM_MIN := 0.5
 const ZOOM_MAX := 8.0
 const ZOOM_RATE := 0.8
@@ -191,6 +193,10 @@ var flat_flip_v := false
 var single_eye := false
 var flat_image_repeat := 0
 var flat_video_pan := false
+var flat_move_mode := FlatMoveMode.SLIDE
+var flat_offset_x := 0.0
+var flat_offset_y := 0.0
+var flat_offset_z := 0.0
 var photo_pan_x := 0.0
 var photo_pan_y := 0.0
 var pan_tiled := false
@@ -367,6 +373,8 @@ func _ready() -> void:
 		defaults[property] = get(property)
 	load_config()
 	picture_zoom = clampf(picture_zoom, ZOOM_MIN, ZOOM_MAX) if is_finite(picture_zoom) else 1.0
+	flat_move_mode = clampi(int(flat_move_mode), FlatMoveMode.SLIDE, FlatMoveMode.ORBIT)
+	for k in [&"flat_offset_x", &"flat_offset_y", &"flat_offset_z"]: set(k, clampf(get(k), -FLAT_OFFSET_LIMIT, FLAT_OFFSET_LIMIT) if is_finite(get(k)) else 0.0)
 	_validate_visualizer()
 	ui_size = clampf(ui_size, 0.8, 1.25) if is_finite(ui_size) else 1.0
 	vr_panel_width = clampf(vr_panel_width, VR_PANEL_SIZE_MIN, VR_PANEL_SIZE_MAX) if is_finite(vr_panel_width) else 1.0
@@ -617,6 +625,12 @@ func apply(property: StringName, value: Variant) -> void:
 		value = clampf(float(value), ZOOM_MIN, ZOOM_MAX) if property == &"picture_zoom" else clampf(float(value), 0.5, 2.5)
 	if property == &"quick_custom_slots":
 		value = preload("res://scripts/quick_panel_custom.gd").sanitize_slots(value)
+	if property == &"flat_move_mode":
+		if not (value is int or value is float) or not is_finite(float(value)): return
+		value = clampi(int(value), FlatMoveMode.SLIDE, FlatMoveMode.ORBIT)
+	if property in [&"flat_offset_x", &"flat_offset_y", &"flat_offset_z"]:
+		if not (value is float or value is int) or not is_finite(float(value)): return
+		value = clampf(float(value), -FLAT_OFFSET_LIMIT, FLAT_OFFSET_LIMIT)
 	if property in [&"photo_pan_x", &"photo_pan_y"]:
 		if not (value is float or value is int) or not is_finite(float(value)):
 			return
@@ -996,7 +1010,7 @@ func _persisted() -> PackedStringArray:
 		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
 		"auto_crop", "deband", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
-		"remote_control", "flat_video_pan", "quick_custom_slots", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
+		"remote_control", "flat_video_pan", "flat_move_mode", "flat_offset_x", "flat_offset_y", "flat_offset_z", "quick_custom_slots", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])
 

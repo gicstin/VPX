@@ -110,6 +110,28 @@ static func hint(parent: Control, text: String) -> Label:
 	return label
 
 
+static func flat_move_choice(parent: Control) -> Choice:
+	var row := choice(parent, "2D screen drag", &"flat_move_mode", PackedStringArray(["Flat slide", "Orbit"]))
+	Tooltips.set_text(row, "Flat slide moves a 2D screen parallel to its plane without angling toward you (add Trigger to angle). Orbit curves the screen around you to face you.")
+	return row
+
+
+static func flat_pan_toggle(parent: Control) -> Switch:
+	var row := toggle(parent, "Pan zoomed 2D videos with grip", &"flat_video_pan")
+	row.set_meta("video_only", true)
+	Tooltips.set_text(row, "Only applies above 100% Picture Zoom: grip pans inside the zoomed video instead of moving the screen. At 100% zoom, grip moves the screen.")
+	return row
+
+
+static func flat_offset_steppers(parent: Control) -> Array[Control]:
+	var limit := Settings.FLAT_OFFSET_LIMIT
+	var opts := {"fast_step": 0.5, "decimals": 2, "suffix": " m", "resettable": true}
+	return [
+		stepper(parent, "Slide horizontal", &"flat_offset_x", -limit, limit, 0.1, opts),
+		stepper(parent, "Slide vertical", &"flat_offset_y", -limit, limit, 0.1, opts),
+	]
+
+
 static func view_adjust(parent: Control) -> VBoxContainer:
 	var rows := section(parent, "3D & zoom")
 	stepper(rows, "3D depth", &"stereo_depth", -3.0, 3.0, 0.1, {"fast_step": 0.5, "decimals": 1, "suffix": "°", "resettable": true})

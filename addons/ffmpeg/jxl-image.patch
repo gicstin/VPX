@@ -1,0 +1,2591 @@
+diff --git a/gdextension_build/SConstruct b/gdextension_build/SConstruct
+index e0b5ffe..4935589 100644
+--- a/gdextension_build/SConstruct
++++ b/gdextension_build/SConstruct
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python
+ import atexit
++import os
+ import sys
+ import time
+ 
+@@ -84,6 +85,14 @@ if env["dsd_path"]:
+     env.Append(LIBS=["dsd"])
+     env.Append(CPPDEFINES=["SACDVFS_USING_DLL"])
+ env.Append(LIBS=["jpeg", "OpenEXRCore"])
++if env["platform"] == "windows":
++    env.Append(CPPDEFINES=["JXL_STATIC_DEFINE", "JXL_THREADS_STATIC_DEFINE", "JXL_CMS_STATIC_DEFINE"])
++    env.Append(LIBS=["jxl", "jxl_threads", "jxl_cms", "hwy", "brotlidec", "brotlienc", "brotlicommon"])
++elif os.path.exists(f"{ffmpeg_path}/lib/libjxl.a"):
++    env.Append(CPPDEFINES=["JXL_STATIC_DEFINE", "JXL_THREADS_STATIC_DEFINE", "JXL_CMS_STATIC_DEFINE"])
++    env.Append(LIBS=[File(f"{ffmpeg_path}/lib/{lib}") for lib in ["libjxl.a", "libjxl_threads.a", "libjxl_cms.a", "libhwy.a", "libbrotlidec.a", "libbrotlienc.a", "libbrotlicommon.a"]])
++else:
++    env.Append(LIBS=["jxl", "jxl_threads", "jxl_cms"])
+ env.Prepend(CPPPATH=f"{ffmpeg_path}/include")
+ env.Append(LIBPATH=[f"{ffmpeg_path}/lib"])
+ 
+diff --git a/vpx_jxl_color.cpp b/vpx_jxl_color.cpp
+new file mode 100644
+index 0000000..38425be
+--- /dev/null
++++ b/vpx_jxl_color.cpp
+@@ -0,0 +1,493 @@
++#ifdef GDEXTENSION
++
++#include "vpx_jxl_common.h"
++
++#include <mutex>
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
++
++struct VpxJxlRunnerEntry {
++	size_t threads = 0;
++	void *runner = nullptr;
++};
++
++static std::mutex jxl_runner_mutex;
++static std::vector<VpxJxlRunnerEntry> jxl_runner_pool;
++static bool jxl_shutting_down = false;
++
++void *jxl_acquire_runner(size_t p_threads) {
++	{
++		std::lock_guard<std::mutex> lock(jxl_runner_mutex);
++		for (size_t i = 0; i < jxl_runner_pool.size(); i++) {
++			if (jxl_runner_pool[i].threads == p_threads) {
++				void *runner = jxl_runner_pool[i].runner;
++				jxl_runner_pool.erase(jxl_runner_pool.begin() + (ptrdiff_t)i);
++				return runner;
++			}
++		}
++	}
++	return JxlThreadParallelRunnerCreate(nullptr, p_threads);
++}
++
++void jxl_release_runner(size_t p_threads, void *p_runner) {
++	bool destroy = false;
++	{
++		std::lock_guard<std::mutex> lock(jxl_runner_mutex);
++		if (!jxl_shutting_down && jxl_runner_pool.size() < JXL_MAX_IDLE_RUNNERS) {
++			jxl_runner_pool.push_back({ p_threads, p_runner });
++		} else {
++			destroy = true;
++		}
++	}
++	if (destroy) {
++		JxlThreadParallelRunnerDestroy(p_runner);
++	}
++}
++
++void vpx_jxl_release_shared() {
++	std::vector<VpxJxlRunnerEntry> entries;
++	{
++		std::lock_guard<std::mutex> lock(jxl_runner_mutex);
++		jxl_shutting_down = true;
++		entries.swap(jxl_runner_pool);
++	}
++	for (const VpxJxlRunnerEntry &entry : entries) {
++		JxlThreadParallelRunnerDestroy(entry.runner);
++	}
++}
++
++#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
++static bool jxl_cpu_has_avx2() {
++	static const bool ok = []() {
++		__builtin_cpu_init();
++		return __builtin_cpu_supports("avx2") != 0;
++	}();
++	return ok;
++}
++
++static bool jxl_cpu_has_avx2_f16c() {
++	static const bool ok = []() {
++		__builtin_cpu_init();
++		return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("f16c") != 0;
++	}();
++	return ok;
++}
++
++__attribute__((target("avx2")))
++static void jxl_deinterleave_rgb8_avx2(const uint8_t *p_src, uint8_t *p_r, uint8_t *p_g, uint8_t *p_b, size_t p_count) {
++	const __m128i sh_r0 = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sh_r1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
++	const __m128i sh_r2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
++	const __m128i sh_g0 = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sh_g1 = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1);
++	const __m128i sh_g2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14);
++	const __m128i sh_b0 = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++	const __m128i sh_b1 = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1);
++	const __m128i sh_b2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
++	size_t i = 0;
++	for (; i + 16 <= p_count; i += 16) {
++		const uint8_t *p = p_src + i * 3;
++		const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
++		const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16));
++		const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 32));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_r + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, sh_r0), _mm_shuffle_epi8(v1, sh_r1)), _mm_shuffle_epi8(v2, sh_r2)));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_g + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, sh_g0), _mm_shuffle_epi8(v1, sh_g1)), _mm_shuffle_epi8(v2, sh_g2)));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_b + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, sh_b0), _mm_shuffle_epi8(v1, sh_b1)), _mm_shuffle_epi8(v2, sh_b2)));
++	}
++	for (; i < p_count; i++) {
++		p_r[i] = p_src[i * 3];
++		p_g[i] = p_src[i * 3 + 1];
++		p_b[i] = p_src[i * 3 + 2];
++	}
++}
++
++__attribute__((target("avx2")))
++static inline __m128i jxl_clean_half_x8(__m128i p_v) {
++	const __m128i zero = _mm_setzero_si128();
++	const __m128i exp_mask = _mm_set1_epi16(0x7c00);
++	const __m128i mant_mask = _mm_set1_epi16(0x03ff);
++	const __m128i half_max = _mm_set1_epi16(0x7bff);
++	const __m128i is_neg = _mm_cmpgt_epi16(zero, p_v);
++	const __m128i is_exp_max = _mm_cmpeq_epi16(_mm_and_si128(p_v, exp_mask), exp_mask);
++	const __m128i is_nan = _mm_and_si128(is_exp_max, _mm_cmpgt_epi16(_mm_and_si128(p_v, mant_mask), zero));
++	const __m128i drop = _mm_or_si128(is_neg, is_nan);
++	const __m128i cleaned = _mm_andnot_si128(drop, p_v);
++	const __m128i is_inf = _mm_andnot_si128(drop, is_exp_max);
++	return _mm_blendv_epi8(cleaned, half_max, is_inf);
++}
++
++__attribute__((target("avx2")))
++static void jxl_deinterleave_f16_clean_avx2(const uint16_t *p_src, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++	alignas(16) uint16_t br[8], bg[8], bb[8];
++	size_t i = 0;
++	for (; i + 8 <= p_count; i += 8) {
++		for (int k = 0; k < 8; k++) {
++			const size_t base = (i + (size_t)k) * 3;
++			br[k] = p_src[base];
++			bg[k] = p_src[base + 1];
++			bb[k] = p_src[base + 2];
++		}
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_r + i), jxl_clean_half_x8(_mm_load_si128(reinterpret_cast<const __m128i *>(br))));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_g + i), jxl_clean_half_x8(_mm_load_si128(reinterpret_cast<const __m128i *>(bg))));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_b + i), jxl_clean_half_x8(_mm_load_si128(reinterpret_cast<const __m128i *>(bb))));
++	}
++	for (; i < p_count; i++) {
++		p_r[i] = jxl_clean_half(p_src[i * 3]);
++		p_g[i] = jxl_clean_half(p_src[i * 3 + 1]);
++		p_b[i] = jxl_clean_half(p_src[i * 3 + 2]);
++	}
++}
++
++__attribute__((target("avx2,f16c")))
++static void jxl_deinterleave_f32_scaled_avx2(const float *p_src, float p_scale, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++	const __m256 vscale = _mm256_set1_ps(p_scale);
++	const __m256 vzero = _mm256_setzero_ps();
++	const __m256 vmax = _mm256_set1_ps(JXL_HALF_MAX);
++	alignas(32) float br[8], bg[8], bb[8];
++	size_t i = 0;
++	for (; i + 8 <= p_count; i += 8) {
++		for (int k = 0; k < 8; k++) {
++			const size_t base = (i + (size_t)k) * 3;
++			br[k] = p_src[base];
++			bg[k] = p_src[base + 1];
++			bb[k] = p_src[base + 2];
++		}
++		const __m256 vr = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_load_ps(br), vscale), vzero), vmax);
++		const __m256 vg = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_load_ps(bg), vscale), vzero), vmax);
++		const __m256 vb = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_load_ps(bb), vscale), vzero), vmax);
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_r + i), _mm256_cvtps_ph(vr, _MM_FROUND_TO_NEAREST_INT));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_g + i), _mm256_cvtps_ph(vg, _MM_FROUND_TO_NEAREST_INT));
++		_mm_storeu_si128(reinterpret_cast<__m128i *>(p_b + i), _mm256_cvtps_ph(vb, _MM_FROUND_TO_NEAREST_INT));
++	}
++	for (; i < p_count; i++) {
++		p_r[i] = vpx_half_from_float(p_src[i * 3] * p_scale);
++		p_g[i] = vpx_half_from_float(p_src[i * 3 + 1] * p_scale);
++		p_b[i] = vpx_half_from_float(p_src[i * 3 + 2] * p_scale);
++	}
++}
++#endif
++
++void jxl_deinterleave_rgb8(const uint8_t *p_src, uint8_t *p_r, uint8_t *p_g, uint8_t *p_b, size_t p_count) {
++#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
++	if (jxl_cpu_has_avx2()) {
++		jxl_deinterleave_rgb8_avx2(p_src, p_r, p_g, p_b, p_count);
++		return;
++	}
++#endif
++	for (size_t i = 0; i < p_count; i++) {
++		p_r[i] = p_src[i * 3];
++		p_g[i] = p_src[i * 3 + 1];
++		p_b[i] = p_src[i * 3 + 2];
++	}
++}
++
++void jxl_deinterleave_rgba8_premul(const uint8_t *p_src, uint8_t *p_r, uint8_t *p_g, uint8_t *p_b, size_t p_count) {
++	for (size_t i = 0; i < p_count; i++) {
++		const size_t s = i * 4;
++		const uint8_t a = p_src[s + 3];
++		p_r[i] = jxl_mul_u8(p_src[s], a);
++		p_g[i] = jxl_mul_u8(p_src[s + 1], a);
++		p_b[i] = jxl_mul_u8(p_src[s + 2], a);
++	}
++}
++
++void jxl_deinterleave_f16_clean(const uint16_t *p_src, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
++	if (jxl_cpu_has_avx2()) {
++		jxl_deinterleave_f16_clean_avx2(p_src, p_r, p_g, p_b, p_count);
++		return;
++	}
++#endif
++	for (size_t i = 0; i < p_count; i++) {
++		p_r[i] = jxl_clean_half(p_src[i * 3]);
++		p_g[i] = jxl_clean_half(p_src[i * 3 + 1]);
++		p_b[i] = jxl_clean_half(p_src[i * 3 + 2]);
++	}
++}
++
++void jxl_deinterleave_rgba_f16_premul(const uint16_t *p_src, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++	for (size_t i = 0; i < p_count; i++) {
++		const size_t s = i * 4;
++		const float a = jxl_clamp_alpha_f32(vpx_float_from_half(jxl_clean_half(p_src[s + 3])));
++		p_r[i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(p_src[s])) * a);
++		p_g[i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(p_src[s + 1])) * a);
++		p_b[i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(p_src[s + 2])) * a);
++	}
++}
++
++void jxl_deinterleave_f32_scaled_to_f16(const float *p_src, float p_scale, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
++	if (jxl_cpu_has_avx2_f16c()) {
++		jxl_deinterleave_f32_scaled_avx2(p_src, p_scale, p_r, p_g, p_b, p_count);
++		return;
++	}
++#endif
++	for (size_t i = 0; i < p_count; i++) {
++		p_r[i] = vpx_half_from_float(p_src[i * 3] * p_scale);
++		p_g[i] = vpx_half_from_float(p_src[i * 3 + 1] * p_scale);
++		p_b[i] = vpx_half_from_float(p_src[i * 3 + 2] * p_scale);
++	}
++}
++
++void jxl_deinterleave_rgba_f32_scaled_premul(const float *p_src, float p_scale, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count) {
++	for (size_t i = 0; i < p_count; i++) {
++		const size_t s = i * 4;
++		const float k = p_scale * jxl_clamp_alpha_f32(p_src[s + 3]);
++		p_r[i] = vpx_half_from_float(p_src[s] * k);
++		p_g[i] = vpx_half_from_float(p_src[s + 1] * k);
++		p_b[i] = vpx_half_from_float(p_src[s + 2] * k);
++	}
++}
++
++const uint8_t *jxl_srgb_lut() {
++	static const std::array<uint8_t, 4096> lut = []() {
++		std::array<uint8_t, 4096> t{};
++		for (int i = 0; i < 4096; i++) {
++			const float v = (float)i / 4095.0f;
++			const float e = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
++			t[(size_t)i] = (uint8_t)std::clamp((int)std::lround(e * 255.0f), 0, 255);
++		}
++		return t;
++	}();
++	return lut.data();
++}
++
++static uint32_t jxl_be32(const uint8_t *p_p) {
++	return ((uint32_t)p_p[0] << 24) | ((uint32_t)p_p[1] << 16) | ((uint32_t)p_p[2] << 8) | (uint32_t)p_p[3];
++}
++
++static float jxl_s15f16(const uint8_t *p_p) {
++	return (float)(int32_t)jxl_be32(p_p) / 65536.0f;
++}
++
++void jxl_inspect_icc(const uint8_t *p_data, size_t p_size, JxlIccFlags &r_flags) {
++	r_flags = JxlIccFlags();
++	if (p_data == nullptr || p_size < 132) {
++		return;
++	}
++	if (memcmp(p_data + 16, "RGB ", 4) != 0) {
++		return;
++	}
++	const uint32_t tag_count = jxl_be32(p_data + 128);
++	if (tag_count > 256 || (size_t)tag_count * 12 > p_size - 132) {
++		return;
++	}
++	bool has_cicp_pri = false;
++	bool has_r = false, has_g = false, has_b = false;
++	float r_x = 0.0f, g_x = 0.0f, g_y = 0.0f, b_z = 0.0f;
++	for (uint32_t i = 0; i < tag_count; i++) {
++		const uint8_t *entry = p_data + 132 + (size_t)i * 12;
++		const uint32_t off = jxl_be32(entry + 4);
++		const uint32_t len = jxl_be32(entry + 8);
++		if (off > p_size || len > p_size - off) {
++			continue;
++		}
++		if (memcmp(entry, "cicp", 4) == 0 && len >= 12 && memcmp(p_data + off, "cicp", 4) == 0) {
++			const uint8_t pri = p_data[off + 8];
++			const uint8_t tf = p_data[off + 9];
++			has_cicp_pri = true;
++			if (pri == 9 || pri == 11 || pri == 12) {
++				r_flags.wide_gamut = true;
++			}
++			if (tf == 16) {
++				r_flags.hdr = true;
++				r_flags.is_pq = true;
++			} else if (tf == 18) {
++				r_flags.hdr = true;
++				r_flags.is_hlg = true;
++			}
++		} else if (len >= 20 && memcmp(p_data + off, "XYZ ", 4) == 0) {
++			if (memcmp(entry, "rXYZ", 4) == 0) {
++				r_x = jxl_s15f16(p_data + off + 8);
++				has_r = true;
++			} else if (memcmp(entry, "gXYZ", 4) == 0) {
++				g_x = jxl_s15f16(p_data + off + 8);
++				g_y = jxl_s15f16(p_data + off + 12);
++				has_g = true;
++			} else if (memcmp(entry, "bXYZ", 4) == 0) {
++				b_z = jxl_s15f16(p_data + off + 16);
++				has_b = true;
++			}
++		}
++	}
++	if (!has_cicp_pri && has_r && has_g && has_b) {
++		if (std::fabs(r_x - 0.4361f) > 0.025f || std::fabs(g_x - 0.3851f) > 0.025f ||
++				std::fabs(g_y - 0.7169f) > 0.025f || std::fabs(b_z - 0.7141f) > 0.04f) {
++			r_flags.wide_gamut = true;
++		}
++	}
++}
++
++bool jxl_read_color_info(JxlDecoder *p_dec, const JxlBasicInfo &p_bi, VpxJxlInfo &r_info) {
++	r_info = VpxJxlInfo();
++	if (p_bi.xsize == 0 || p_bi.ysize == 0 || p_bi.xsize > 65536u || p_bi.ysize > 65536u) {
++		return false;
++	}
++	JxlColorEncoding ce = {};
++	const bool has_ce = JxlDecoderGetColorAsEncodedProfile(p_dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &ce) == JXL_DEC_SUCCESS;
++	JxlIccFlags icc_flags;
++	if (!has_ce) {
++		size_t icc_size = 0;
++		if (JxlDecoderGetICCProfileSize(p_dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &icc_size) == JXL_DEC_SUCCESS &&
++				icc_size >= 132 && icc_size <= JXL_ICC_MAX_BYTES) {
++			std::vector<uint8_t> icc(icc_size);
++			if (JxlDecoderGetColorAsICCProfile(p_dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, icc.data(), icc_size) == JXL_DEC_SUCCESS) {
++				jxl_inspect_icc(icc.data(), icc.size(), icc_flags);
++			}
++		}
++	}
++	r_info.width = (int)p_bi.xsize;
++	r_info.height = (int)p_bi.ysize;
++	r_info.num_color_channels = (int)p_bi.num_color_channels;
++	r_info.bits_per_sample = (int)p_bi.bits_per_sample;
++	r_info.exponent_bits_per_sample = (int)p_bi.exponent_bits_per_sample;
++	r_info.has_encoded_profile = has_ce;
++	r_info.have_preview = p_bi.have_preview == JXL_TRUE;
++	r_info.preview_width = (p_bi.preview.xsize <= 65536u) ? (int)p_bi.preview.xsize : 0;
++	r_info.preview_height = (p_bi.preview.ysize <= 65536u) ? (int)p_bi.preview.ysize : 0;
++	r_info.premultiply_alpha = p_bi.alpha_bits > 0 && p_bi.alpha_premultiplied == JXL_FALSE;
++	const bool is_pq = (has_ce && ce.transfer_function == JXL_TRANSFER_FUNCTION_PQ) || icc_flags.is_pq;
++	const bool is_hlg = (has_ce && ce.transfer_function == JXL_TRANSFER_FUNCTION_HLG) || icc_flags.is_hlg;
++	const bool is_lin_hdr = has_ce && ce.transfer_function == JXL_TRANSFER_FUNCTION_LINEAR && p_bi.intensity_target > 255.0f;
++	r_info.is_hdr = (p_bi.exponent_bits_per_sample > 0) || is_pq || is_hlg || is_lin_hdr || icc_flags.hdr || (p_bi.intensity_target > 400.0f);
++	r_info.is_wide_gamut = (has_ce && ce.color_space != JXL_COLOR_SPACE_GRAY &&
++			(ce.primaries == JXL_PRIMARIES_2100 || ce.primaries == JXL_PRIMARIES_P3 || ce.primaries == JXL_PRIMARIES_CUSTOM)) ||
++			icc_flags.wide_gamut;
++	r_info.use_half_float = r_info.is_hdr || (p_bi.bits_per_sample > 8) || r_info.is_wide_gamut;
++	r_info.grayscale_fast = !r_info.use_half_float && !r_info.premultiply_alpha && p_bi.num_color_channels == 1;
++	r_info.transfer_function = r_info.is_hdr ? 3 : (r_info.use_half_float ? 4 : 0);
++	if (is_pq) {
++		r_info.linear_scale = (p_bi.intensity_target > 0.0f ? p_bi.intensity_target : 10000.0f) / 203.0f;
++	} else if (is_hlg) {
++		r_info.linear_scale = (p_bi.intensity_target > 0.0f ? p_bi.intensity_target : 1000.0f) / 203.0f;
++	} else if (is_lin_hdr || (p_bi.exponent_bits_per_sample == 0 && p_bi.intensity_target > 400.0f)) {
++		r_info.linear_scale = p_bi.intensity_target / 203.0f;
++	} else {
++		r_info.linear_scale = 1.0f;
++	}
++	const bool exact_srgb = has_ce && ce.color_space == JXL_COLOR_SPACE_RGB &&
++			ce.white_point == JXL_WHITE_POINT_D65 && ce.primaries == JXL_PRIMARIES_SRGB &&
++			ce.transfer_function == JXL_TRANSFER_FUNCTION_SRGB;
++	const bool exact_gray_srgb = has_ce && ce.color_space == JXL_COLOR_SPACE_GRAY &&
++			ce.transfer_function == JXL_TRANSFER_FUNCTION_SRGB;
++	r_info.needs_cms = r_info.use_half_float || (!r_info.grayscale_fast && !exact_srgb) || (r_info.grayscale_fast && !exact_gray_srgb);
++	return true;
++}
++
++bool jxl_apply_output_profile(JxlDecoder *p_dec, const VpxJxlInfo &p_info, bool p_force_srgb_rgb8, bool p_srgb_primaries) {
++	if (!p_force_srgb_rgb8 && !p_info.needs_cms && !p_srgb_primaries) {
++		return true;
++	}
++	JxlColorEncoding target = {};
++	target.white_point = JXL_WHITE_POINT_D65;
++	target.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
++	if (!p_force_srgb_rgb8 && p_info.use_half_float) {
++		target.color_space = JXL_COLOR_SPACE_RGB;
++		target.primaries = (p_info.is_wide_gamut && !p_srgb_primaries) ? JXL_PRIMARIES_2100 : JXL_PRIMARIES_SRGB;
++		target.transfer_function = JXL_TRANSFER_FUNCTION_LINEAR;
++	} else if (!p_force_srgb_rgb8 && p_info.grayscale_fast) {
++		target.color_space = JXL_COLOR_SPACE_GRAY;
++		target.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
++	} else {
++		target.color_space = JXL_COLOR_SPACE_RGB;
++		target.primaries = JXL_PRIMARIES_SRGB;
++		target.transfer_function = JXL_TRANSFER_FUNCTION_SRGB;
++	}
++	return JxlDecoderSetOutputColorProfile(p_dec, &target, nullptr, 0) == JXL_DEC_SUCCESS;
++}
++
++size_t jxl_feed_more(JxlDecoder *p_dec, FILE *p_fp, std::vector<uint8_t> &r_buf, size_t &r_avail, bool &r_eof, int64_t *r_read_usec) {
++	const size_t rem = JxlDecoderReleaseInput(p_dec);
++	if (rem > 0 && rem < r_avail) {
++		memmove(r_buf.data(), r_buf.data() + (r_avail - rem), rem);
++	}
++	r_avail = rem;
++	if (r_eof) {
++		if (r_avail > 0) {
++			JxlDecoderSetInput(p_dec, r_buf.data(), r_avail);
++		}
++		JxlDecoderCloseInput(p_dec);
++		return 0;
++	}
++	const size_t need = r_avail + JXL_STREAM_CHUNK;
++	if (r_buf.size() < need) {
++		r_buf.resize(std::max(need, r_buf.size() * 2));
++	}
++	const int64_t t0 = jxl_usec();
++	const size_t got = fread(r_buf.data() + r_avail, 1, JXL_STREAM_CHUNK, p_fp);
++	if (r_read_usec != nullptr) {
++		*r_read_usec += jxl_usec() - t0;
++	}
++	r_avail += got;
++	if (r_avail > 0) {
++		JxlDecoderSetInput(p_dec, r_buf.data(), r_avail);
++	}
++	if (got < JXL_STREAM_CHUNK) {
++		r_eof = true;
++		JxlDecoderCloseInput(p_dec);
++	}
++	return got;
++}
++
++void jxl_read_rest(JxlDecoder *p_dec, FILE *p_fp, std::vector<uint8_t> &r_buf, size_t &r_avail, bool &r_eof, int64_t *r_read_usec) {
++	if (r_eof) {
++		return;
++	}
++	static constexpr size_t JXL_MAX_FILE_BYTES = 512u * 1024u * 1024u;
++	const size_t rem = JxlDecoderReleaseInput(p_dec);
++	if (rem > 0 && rem < r_avail) {
++		memmove(r_buf.data(), r_buf.data() + (r_avail - rem), rem);
++	}
++	r_avail = rem;
++#ifdef _WIN32
++	const int64_t cur = _ftelli64(p_fp);
++	int64_t remaining = -1;
++	if (cur >= 0 && _fseeki64(p_fp, 0, SEEK_END) == 0) {
++		const int64_t end = _ftelli64(p_fp);
++		_fseeki64(p_fp, cur, SEEK_SET);
++		if (end >= cur) {
++			remaining = end - cur;
++		}
++	}
++#else
++	const int64_t cur = (int64_t)ftello(p_fp);
++	int64_t remaining = -1;
++	if (cur >= 0 && fseeko(p_fp, 0, SEEK_END) == 0) {
++		const int64_t end = (int64_t)ftello(p_fp);
++		fseeko(p_fp, (off_t)cur, SEEK_SET);
++		if (end >= cur) {
++			remaining = end - cur;
++		}
++	}
++#endif
++	const int64_t t0 = jxl_usec();
++	if (remaining > 0) {
++		const size_t capped = std::min<size_t>((size_t)remaining, r_avail < JXL_MAX_FILE_BYTES ? JXL_MAX_FILE_BYTES - r_avail : 0);
++		if (capped > 0) {
++			r_buf.resize(r_avail + capped);
++			r_avail += fread(r_buf.data() + r_avail, 1, capped, p_fp);
++		}
++	} else if (remaining != 0) {
++		while (r_avail < JXL_MAX_FILE_BYTES) {
++			const size_t cap = std::min(JXL_MAX_FILE_BYTES, std::max<size_t>(r_avail + 4 * 1024 * 1024, r_buf.size() * 2));
++			r_buf.resize(cap);
++			const size_t want = cap - r_avail;
++			const size_t got = fread(r_buf.data() + r_avail, 1, want, p_fp);
++			r_avail += got;
++			if (got < want) {
++				break;
++			}
++		}
++	}
++	if (r_read_usec != nullptr) {
++		*r_read_usec += jxl_usec() - t0;
++	}
++	r_eof = true;
++	if (r_avail > 0) {
++		JxlDecoderSetInput(p_dec, r_buf.data(), r_avail);
++	}
++	JxlDecoderCloseInput(p_dec);
++}
++
++#endif
+diff --git a/vpx_jxl_common.h b/vpx_jxl_common.h
+new file mode 100644
+index 0000000..2b11fc3
+--- /dev/null
++++ b/vpx_jxl_common.h
+@@ -0,0 +1,124 @@
++#ifndef VPX_JXL_COMMON_H
++#define VPX_JXL_COMMON_H
++
++#ifdef GDEXTENSION
++
++#include "vpx_jxl_image.h"
++#include "vpx_hdr_image.h"
++
++#include <jxl/cms.h>
++#include <jxl/decode.h>
++#include <jxl/thread_parallel_runner.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static constexpr float JXL_HALF_MAX = 65504.0f;
++static constexpr size_t JXL_STREAM_CHUNK = 65536;
++static constexpr size_t JXL_PROBE_MAX_BYTES = 2 * 1024 * 1024;
++static constexpr size_t JXL_ICC_MAX_BYTES = 4 * 1024 * 1024;
++static constexpr size_t JXL_MAX_IDLE_RUNNERS = 12;
++static constexpr int JXL_ACC_LOCKS = 64;
++
++static inline int64_t jxl_usec() {
++	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static inline FILE *open_jxl_file(const String &p_path) {
++#ifdef _WIN32
++	return _wfopen(reinterpret_cast<const wchar_t *>(p_path.utf16().get_data()), L"rb");
++#else
++	return fopen(p_path.utf8().get_data(), "rb");
++#endif
++}
++
++struct ScopedJxlFile {
++	FILE *fp = nullptr;
++	explicit ScopedJxlFile(const String &p_path) : fp(open_jxl_file(p_path)) {}
++	~ScopedJxlFile() {
++		if (fp != nullptr) {
++			fclose(fp);
++		}
++	}
++};
++
++struct ScopedJxlDecoder {
++	JxlDecoder *dec = JxlDecoderCreate(nullptr);
++	~ScopedJxlDecoder() {
++		if (dec != nullptr) {
++			JxlDecoderDestroy(dec);
++		}
++	}
++};
++
++void *jxl_acquire_runner(size_t p_threads);
++void jxl_release_runner(size_t p_threads, void *p_runner);
++
++struct ScopedJxlRunner {
++	size_t threads = 0;
++	void *runner = nullptr;
++
++	explicit ScopedJxlRunner(int p_threads) {
++		if (p_threads > 1) {
++			threads = (size_t)p_threads;
++			runner = jxl_acquire_runner(threads);
++		}
++	}
++
++	~ScopedJxlRunner() {
++		if (runner != nullptr) {
++			jxl_release_runner(threads, runner);
++		}
++	}
++};
++
++static inline uint16_t jxl_clean_half(uint16_t p_half) {
++	if (p_half & 0x8000) {
++		return 0;
++	}
++	if ((p_half & 0x7c00) == 0x7c00) {
++		return (p_half & 0x3ff) ? 0 : 0x7bff;
++	}
++	return p_half;
++}
++
++static inline uint8_t jxl_mul_u8(uint8_t p_c, uint8_t p_a) {
++	const uint32_t t = (uint32_t)p_c * (uint32_t)p_a + 128u;
++	return (uint8_t)((t + (t >> 8)) >> 8);
++}
++
++static inline float jxl_clean_pos_f32(float p_v) {
++	return (std::isfinite(p_v) && p_v > 0.0f) ? std::min(p_v, JXL_HALF_MAX) : 0.0f;
++}
++
++static inline float jxl_clamp_alpha_f32(float p_a) {
++	return std::isfinite(p_a) ? std::clamp(p_a, 0.0f, 1.0f) : 0.0f;
++}
++
++struct JxlIccFlags {
++	bool wide_gamut = false;
++	bool hdr = false;
++	bool is_pq = false;
++	bool is_hlg = false;
++};
++
++void jxl_deinterleave_rgb8(const uint8_t *p_src, uint8_t *p_r, uint8_t *p_g, uint8_t *p_b, size_t p_count);
++void jxl_deinterleave_rgba8_premul(const uint8_t *p_src, uint8_t *p_r, uint8_t *p_g, uint8_t *p_b, size_t p_count);
++void jxl_deinterleave_f16_clean(const uint16_t *p_src, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count);
++void jxl_deinterleave_rgba_f16_premul(const uint16_t *p_src, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count);
++void jxl_deinterleave_f32_scaled_to_f16(const float *p_src, float p_scale, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count);
++void jxl_deinterleave_rgba_f32_scaled_premul(const float *p_src, float p_scale, uint16_t *p_r, uint16_t *p_g, uint16_t *p_b, size_t p_count);
++const uint8_t *jxl_srgb_lut();
++void jxl_inspect_icc(const uint8_t *p_data, size_t p_size, JxlIccFlags &r_flags);
++bool jxl_read_color_info(JxlDecoder *p_dec, const JxlBasicInfo &p_bi, VpxJxlInfo &r_info);
++bool jxl_apply_output_profile(JxlDecoder *p_dec, const VpxJxlInfo &p_info, bool p_force_srgb_rgb8, bool p_srgb_primaries = false);
++size_t jxl_feed_more(JxlDecoder *p_dec, FILE *p_fp, std::vector<uint8_t> &r_buf, size_t &r_avail, bool &r_eof, int64_t *r_read_usec);
++void jxl_read_rest(JxlDecoder *p_dec, FILE *p_fp, std::vector<uint8_t> &r_buf, size_t &r_avail, bool &r_eof, int64_t *r_read_usec);
++
++#endif
++#endif
+diff --git a/vpx_jxl_image.cpp b/vpx_jxl_image.cpp
+new file mode 100644
+index 0000000..6b638bc
+--- /dev/null
++++ b/vpx_jxl_image.cpp
+@@ -0,0 +1,549 @@
++#ifdef GDEXTENSION
++
++#include "vpx_jxl_common.h"
++
++#include <mutex>
++
++bool vpx_is_jxl_bytes(const uint8_t *p_bytes, size_t p_size) {
++	if (p_bytes == nullptr || p_size < 2) {
++		return false;
++	}
++	const JxlSignature sig = JxlSignatureCheck(p_bytes, p_size);
++	return sig == JXL_SIG_CODESTREAM || sig == JXL_SIG_CONTAINER;
++}
++
++bool vpx_is_jxl_path(const String &p_path) {
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return false;
++	}
++	uint8_t head[12] = {};
++	const size_t got = fread(head, 1, sizeof(head), file.fp);
++	return vpx_is_jxl_bytes(head, got);
++}
++
++bool vpx_jxl_probe(const String &p_path, VpxJxlInfo &r_info) {
++	r_info = VpxJxlInfo();
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return false;
++	}
++	std::vector<uint8_t> buf(4096);
++	size_t avail = fread(buf.data(), 1, buf.size(), file.fp);
++	if (!vpx_is_jxl_bytes(buf.data(), avail)) {
++		return false;
++	}
++	ScopedJxlDecoder dec;
++	if (dec.dec == nullptr || JxlDecoderSubscribeEvents(dec.dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING) != JXL_DEC_SUCCESS) {
++		return false;
++	}
++	JxlDecoderSetInput(dec.dec, buf.data(), avail);
++	bool eof = avail < buf.size();
++	if (eof) {
++		JxlDecoderCloseInput(dec.dec);
++	}
++	size_t total_read = avail;
++	JxlBasicInfo bi = {};
++	bool got_bi = false;
++	while (true) {
++		const JxlDecoderStatus st = JxlDecoderProcessInput(dec.dec);
++		if (st == JXL_DEC_NEED_MORE_INPUT) {
++			if (eof || total_read >= JXL_PROBE_MAX_BYTES) {
++				break;
++			}
++			const size_t rem = JxlDecoderReleaseInput(dec.dec);
++			if (rem > 0 && rem < avail) {
++				memmove(buf.data(), buf.data() + (avail - rem), rem);
++			}
++			avail = rem;
++			const size_t grow = std::min<size_t>(std::max<size_t>(buf.size(), 4096), JXL_PROBE_MAX_BYTES - total_read);
++			if (buf.size() < avail + grow) {
++				buf.resize(avail + grow);
++			}
++			const size_t got = fread(buf.data() + avail, 1, grow, file.fp);
++			total_read += got;
++			avail += got;
++			if (avail > 0) {
++				JxlDecoderSetInput(dec.dec, buf.data(), avail);
++			}
++			if (got < grow) {
++				eof = true;
++				JxlDecoderCloseInput(dec.dec);
++			}
++		} else if (st == JXL_DEC_BASIC_INFO) {
++			got_bi = JxlDecoderGetBasicInfo(dec.dec, &bi) == JXL_DEC_SUCCESS;
++		} else if (st == JXL_DEC_COLOR_ENCODING) {
++			if (got_bi) {
++				if (!jxl_read_color_info(dec.dec, bi, r_info)) {
++					return false;
++				}
++			}
++			break;
++		} else {
++			break;
++		}
++	}
++	if (!got_bi) {
++		return false;
++	}
++	return r_info.width > 0 && r_info.height > 0;
++}
++
++bool vpx_jxl_is_hdr_path(const String &p_path) {
++	VpxJxlInfo info;
++	return vpx_jxl_probe(p_path, info) && info.is_hdr;
++}
++
++struct JxlStreamCtx {
++	VpxJxlSink *sink = nullptr;
++	VpxJxlDirectPlanes direct;
++	VpxJxlInfo info;
++	int target_w = 0;
++	int target_h = 0;
++	bool flushing_dc = false;
++	bool native = false;
++	bool use_f32_in = false;
++	std::vector<int> src_y_to_dst;
++	std::vector<int> dst_x_to_src;
++	std::vector<float> acc_sum;
++	std::vector<float> acc_cnt;
++	std::mutex locks[JXL_ACC_LOCKS];
++
++	void init_tables() {
++		src_y_to_dst.assign((size_t)info.height, -1);
++		for (int dy = 0; dy < target_h; dy++) {
++			const int sy = std::min(info.height - 1, (int)(((int64_t)dy * info.height + info.height / 2) / target_h));
++			src_y_to_dst[(size_t)sy] = dy;
++		}
++		dst_x_to_src.resize((size_t)target_w);
++		for (int dx = 0; dx < target_w; dx++) {
++			dst_x_to_src[(size_t)dx] = std::min(info.width - 1, (int)(((int64_t)dx * info.width + info.width / 2) / target_w));
++		}
++	}
++
++	void init_acc() {
++		const int ch = info.grayscale_fast ? 1 : 3;
++		acc_sum.assign((size_t)target_w * target_h * ch, 0.0f);
++		acc_cnt.assign((size_t)target_w * target_h, 0.0f);
++	}
++};
++
++static void jxl_emit_native(JxlStreamCtx *p_ctx, int p_x0, int p_y, int p_n, const void *p_pixels) {
++	const size_t n = (size_t)p_n;
++	const bool premul = p_ctx->info.premultiply_alpha;
++	const int want_sb = p_ctx->info.use_half_float ? 2 : 1;
++	const bool direct_ok = p_ctx->direct.sample_bytes == want_sb &&
++			p_ctx->direct.valid(p_ctx->info.grayscale_fast) &&
++			p_y >= 0 && p_y < p_ctx->info.height && p_x0 >= 0 && p_x0 + p_n <= p_ctx->info.width;
++	if (p_ctx->info.use_half_float) {
++		uint16_t *pr = nullptr, *pg = nullptr, *pb = nullptr;
++		thread_local std::vector<uint16_t> tr, tg, tb;
++		if (direct_ok) {
++			pr = reinterpret_cast<uint16_t *>(p_ctx->direct.plane[0]) + (size_t)p_y * p_ctx->direct.stride[0] + p_x0;
++			pg = reinterpret_cast<uint16_t *>(p_ctx->direct.plane[1]) + (size_t)p_y * p_ctx->direct.stride[1] + p_x0;
++			pb = reinterpret_cast<uint16_t *>(p_ctx->direct.plane[2]) + (size_t)p_y * p_ctx->direct.stride[2] + p_x0;
++		} else {
++			if (tr.size() < n) {
++				tr.resize(n);
++				tg.resize(n);
++				tb.resize(n);
++			}
++			pr = tr.data();
++			pg = tg.data();
++			pb = tb.data();
++		}
++		if (p_ctx->use_f32_in) {
++			if (premul) {
++				jxl_deinterleave_rgba_f32_scaled_premul(static_cast<const float *>(p_pixels), p_ctx->info.linear_scale, pr, pg, pb, n);
++			} else {
++				jxl_deinterleave_f32_scaled_to_f16(static_cast<const float *>(p_pixels), p_ctx->info.linear_scale, pr, pg, pb, n);
++			}
++		} else if (premul) {
++			jxl_deinterleave_rgba_f16_premul(static_cast<const uint16_t *>(p_pixels), pr, pg, pb, n);
++		} else {
++			jxl_deinterleave_f16_clean(static_cast<const uint16_t *>(p_pixels), pr, pg, pb, n);
++		}
++		if (!direct_ok) {
++			p_ctx->sink->write_f16_span(p_x0, p_y, p_n, pr, pg, pb);
++		}
++	} else if (p_ctx->info.grayscale_fast) {
++		if (direct_ok) {
++			memcpy(p_ctx->direct.plane[0] + (size_t)p_y * p_ctx->direct.stride[0] + p_x0, p_pixels, n);
++		} else {
++			p_ctx->sink->write_gray_span(p_x0, p_y, p_n, static_cast<const uint8_t *>(p_pixels));
++		}
++	} else {
++		uint8_t *pr = nullptr, *pg = nullptr, *pb = nullptr;
++		thread_local std::vector<uint8_t> tr, tg, tb;
++		if (direct_ok) {
++			pr = p_ctx->direct.plane[0] + (size_t)p_y * p_ctx->direct.stride[0] + p_x0;
++			pg = p_ctx->direct.plane[1] + (size_t)p_y * p_ctx->direct.stride[1] + p_x0;
++			pb = p_ctx->direct.plane[2] + (size_t)p_y * p_ctx->direct.stride[2] + p_x0;
++		} else {
++			if (tr.size() < n) {
++				tr.resize(n);
++				tg.resize(n);
++				tb.resize(n);
++			}
++			pr = tr.data();
++			pg = tg.data();
++			pb = tb.data();
++		}
++		if (premul) {
++			jxl_deinterleave_rgba8_premul(static_cast<const uint8_t *>(p_pixels), pr, pg, pb, n);
++		} else {
++			jxl_deinterleave_rgb8(static_cast<const uint8_t *>(p_pixels), pr, pg, pb, n);
++		}
++		if (!direct_ok) {
++			p_ctx->sink->write_u8_span(p_x0, p_y, p_n, pr, pg, pb);
++		}
++	}
++}
++
++static void jxl_emit_dc(JxlStreamCtx *p_ctx, int p_x0, int p_y, int p_n, const void *p_pixels) {
++	if (p_y >= p_ctx->info.height) {
++		return;
++	}
++	const int dy = p_ctx->src_y_to_dst[(size_t)p_y];
++	if (dy < 0) {
++		return;
++	}
++	auto it0 = std::lower_bound(p_ctx->dst_x_to_src.begin(), p_ctx->dst_x_to_src.end(), p_x0);
++	auto it1 = std::lower_bound(it0, p_ctx->dst_x_to_src.end(), p_x0 + p_n);
++	const int count = (int)(it1 - it0);
++	if (count <= 0) {
++		return;
++	}
++	const int dx0 = (int)(it0 - p_ctx->dst_x_to_src.begin());
++	const size_t step = p_ctx->info.premultiply_alpha ? 4 : 3;
++	const bool premul = p_ctx->info.premultiply_alpha;
++	if (p_ctx->info.use_half_float) {
++		thread_local std::vector<uint16_t> r, g, b;
++		if (r.size() < (size_t)count) {
++			r.resize((size_t)count);
++			g.resize((size_t)count);
++			b.resize((size_t)count);
++		}
++		if (p_ctx->use_f32_in) {
++			const float *src = static_cast<const float *>(p_pixels);
++			for (int i = 0; i < count; i++) {
++				const size_t s = (size_t)(it0[i] - p_x0) * step;
++				const float k = p_ctx->info.linear_scale * (premul ? jxl_clamp_alpha_f32(src[s + 3]) : 1.0f);
++				r[(size_t)i] = vpx_half_from_float(src[s] * k);
++				g[(size_t)i] = vpx_half_from_float(src[s + 1] * k);
++				b[(size_t)i] = vpx_half_from_float(src[s + 2] * k);
++			}
++		} else {
++			const uint16_t *src = static_cast<const uint16_t *>(p_pixels);
++			for (int i = 0; i < count; i++) {
++				const size_t s = (size_t)(it0[i] - p_x0) * step;
++				if (premul) {
++					const float a = jxl_clamp_alpha_f32(vpx_float_from_half(jxl_clean_half(src[s + 3])));
++					r[(size_t)i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(src[s])) * a);
++					g[(size_t)i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(src[s + 1])) * a);
++					b[(size_t)i] = vpx_half_from_float(vpx_float_from_half(jxl_clean_half(src[s + 2])) * a);
++				} else {
++					r[(size_t)i] = jxl_clean_half(src[s]);
++					g[(size_t)i] = jxl_clean_half(src[s + 1]);
++					b[(size_t)i] = jxl_clean_half(src[s + 2]);
++				}
++			}
++		}
++		p_ctx->sink->write_f16_span(dx0, dy, count, r.data(), g.data(), b.data());
++	} else if (p_ctx->info.grayscale_fast) {
++		thread_local std::vector<uint8_t> g;
++		if (g.size() < (size_t)count) {
++			g.resize((size_t)count);
++		}
++		const uint8_t *src = static_cast<const uint8_t *>(p_pixels);
++		for (int i = 0; i < count; i++) {
++			g[(size_t)i] = src[it0[i] - p_x0];
++		}
++		p_ctx->sink->write_gray_span(dx0, dy, count, g.data());
++	} else {
++		thread_local std::vector<uint8_t> r, g, b;
++		if (r.size() < (size_t)count) {
++			r.resize((size_t)count);
++			g.resize((size_t)count);
++			b.resize((size_t)count);
++		}
++		const uint8_t *src = static_cast<const uint8_t *>(p_pixels);
++		for (int i = 0; i < count; i++) {
++			const size_t s = (size_t)(it0[i] - p_x0) * step;
++			if (premul) {
++				const uint8_t a = src[s + 3];
++				r[(size_t)i] = jxl_mul_u8(src[s], a);
++				g[(size_t)i] = jxl_mul_u8(src[s + 1], a);
++				b[(size_t)i] = jxl_mul_u8(src[s + 2], a);
++			} else {
++				r[(size_t)i] = src[s];
++				g[(size_t)i] = src[s + 1];
++				b[(size_t)i] = src[s + 2];
++			}
++		}
++		p_ctx->sink->write_u8_span(dx0, dy, count, r.data(), g.data(), b.data());
++	}
++}
++
++static void jxl_stream_cb(void *p_opaque, size_t p_x, size_t p_y, size_t p_n, const void *p_pixels) {
++	JxlStreamCtx *ctx = static_cast<JxlStreamCtx *>(p_opaque);
++	if (ctx->sink->is_cancelled() || p_n == 0) {
++		return;
++	}
++	const int x0 = (int)p_x;
++	const int y = (int)p_y;
++	const int n = (int)p_n;
++	if (ctx->native) {
++		jxl_emit_native(ctx, x0, y, n, p_pixels);
++		return;
++	}
++	if (ctx->flushing_dc) {
++		jxl_emit_dc(ctx, x0, y, n, p_pixels);
++		return;
++	}
++	const int dy = std::min(ctx->target_h - 1, (int)((int64_t)y * ctx->target_h / ctx->info.height));
++	const int ch = ctx->info.grayscale_fast ? 1 : 3;
++	const size_t step = ctx->info.premultiply_alpha ? 4 : 3;
++	const bool premul = ctx->info.premultiply_alpha;
++	const int dx_first = std::min(ctx->target_w - 1, (int)((int64_t)x0 * ctx->target_w / ctx->info.width));
++	const int dx_last = std::min(ctx->target_w - 1, (int)((int64_t)(x0 + n - 1) * ctx->target_w / ctx->info.width));
++	const int span = dx_last - dx_first + 1;
++	thread_local std::vector<float> local_sum;
++	thread_local std::vector<float> local_cnt;
++	local_sum.assign((size_t)span * ch, 0.0f);
++	local_cnt.assign((size_t)span, 0.0f);
++	for (int i = 0; i < n; i++) {
++		const int dx = std::min(ctx->target_w - 1, (int)((int64_t)(x0 + i) * ctx->target_w / ctx->info.width)) - dx_first;
++		local_cnt[(size_t)dx] += 1.0f;
++		if (ctx->info.use_half_float) {
++			if (ctx->use_f32_in) {
++				const float *src = static_cast<const float *>(p_pixels) + (size_t)i * step;
++				const float k = ctx->info.linear_scale * (premul ? jxl_clamp_alpha_f32(src[3]) : 1.0f);
++				local_sum[(size_t)dx * 3] += jxl_clean_pos_f32(src[0] * k);
++				local_sum[(size_t)dx * 3 + 1] += jxl_clean_pos_f32(src[1] * k);
++				local_sum[(size_t)dx * 3 + 2] += jxl_clean_pos_f32(src[2] * k);
++			} else {
++				const uint16_t *src = static_cast<const uint16_t *>(p_pixels) + (size_t)i * step;
++				const float a = premul ? jxl_clamp_alpha_f32(vpx_float_from_half(jxl_clean_half(src[3]))) : 1.0f;
++				local_sum[(size_t)dx * 3] += vpx_float_from_half(jxl_clean_half(src[0])) * a;
++				local_sum[(size_t)dx * 3 + 1] += vpx_float_from_half(jxl_clean_half(src[1])) * a;
++				local_sum[(size_t)dx * 3 + 2] += vpx_float_from_half(jxl_clean_half(src[2])) * a;
++			}
++		} else if (ctx->info.grayscale_fast) {
++			local_sum[(size_t)dx] += static_cast<const uint8_t *>(p_pixels)[i];
++		} else {
++			const uint8_t *src = static_cast<const uint8_t *>(p_pixels) + (size_t)i * step;
++			if (premul) {
++				const uint8_t a = src[3];
++				local_sum[(size_t)dx * 3] += jxl_mul_u8(src[0], a);
++				local_sum[(size_t)dx * 3 + 1] += jxl_mul_u8(src[1], a);
++				local_sum[(size_t)dx * 3 + 2] += jxl_mul_u8(src[2], a);
++			} else {
++				local_sum[(size_t)dx * 3] += src[0];
++				local_sum[(size_t)dx * 3 + 1] += src[1];
++				local_sum[(size_t)dx * 3 + 2] += src[2];
++			}
++		}
++	}
++	std::lock_guard<std::mutex> lock(ctx->locks[dy % JXL_ACC_LOCKS]);
++	float *dst_sum = ctx->acc_sum.data() + ((size_t)dy * ctx->target_w + dx_first) * ch;
++	float *dst_cnt = ctx->acc_cnt.data() + (size_t)dy * ctx->target_w + dx_first;
++	for (int i = 0; i < span * ch; i++) {
++		dst_sum[i] += local_sum[(size_t)i];
++	}
++	for (int i = 0; i < span; i++) {
++		dst_cnt[i] += local_cnt[(size_t)i];
++	}
++}
++
++static void jxl_flush_acc(JxlStreamCtx &p_ctx) {
++	const int w = p_ctx.target_w;
++	const int h = p_ctx.target_h;
++	if (p_ctx.info.use_half_float) {
++		std::vector<uint16_t> r((size_t)w), g((size_t)w), b((size_t)w);
++		for (int y = 0; y < h && !p_ctx.sink->is_cancelled(); y++) {
++			const float *sum = p_ctx.acc_sum.data() + (size_t)y * w * 3;
++			const float *cnt = p_ctx.acc_cnt.data() + (size_t)y * w;
++			for (int x = 0; x < w; x++) {
++				const float inv = cnt[x] > 0.0f ? (1.0f / cnt[x]) : 0.0f;
++				r[(size_t)x] = vpx_half_from_float(sum[(size_t)x * 3] * inv);
++				g[(size_t)x] = vpx_half_from_float(sum[(size_t)x * 3 + 1] * inv);
++				b[(size_t)x] = vpx_half_from_float(sum[(size_t)x * 3 + 2] * inv);
++			}
++			p_ctx.sink->write_f16_span(0, y, w, r.data(), g.data(), b.data());
++		}
++	} else if (p_ctx.info.grayscale_fast) {
++		std::vector<uint8_t> g((size_t)w);
++		for (int y = 0; y < h && !p_ctx.sink->is_cancelled(); y++) {
++			const float *sum = p_ctx.acc_sum.data() + (size_t)y * w;
++			const float *cnt = p_ctx.acc_cnt.data() + (size_t)y * w;
++			for (int x = 0; x < w; x++) {
++				const float inv = cnt[x] > 0.0f ? (1.0f / cnt[x]) : 0.0f;
++				g[(size_t)x] = (uint8_t)std::clamp((int)std::lround(sum[x] * inv), 0, 255);
++			}
++			p_ctx.sink->write_gray_span(0, y, w, g.data());
++		}
++	} else {
++		std::vector<uint8_t> r((size_t)w), g((size_t)w), b((size_t)w);
++		for (int y = 0; y < h && !p_ctx.sink->is_cancelled(); y++) {
++			const float *sum = p_ctx.acc_sum.data() + (size_t)y * w * 3;
++			const float *cnt = p_ctx.acc_cnt.data() + (size_t)y * w;
++			for (int x = 0; x < w; x++) {
++				const float inv = cnt[x] > 0.0f ? (1.0f / cnt[x]) : 0.0f;
++				r[(size_t)x] = (uint8_t)std::clamp((int)std::lround(sum[(size_t)x * 3] * inv), 0, 255);
++				g[(size_t)x] = (uint8_t)std::clamp((int)std::lround(sum[(size_t)x * 3 + 1] * inv), 0, 255);
++				b[(size_t)x] = (uint8_t)std::clamp((int)std::lround(sum[(size_t)x * 3 + 2] * inv), 0, 255);
++			}
++			p_ctx.sink->write_u8_span(0, y, w, r.data(), g.data(), b.data());
++		}
++	}
++}
++
++String vpx_decode_jxl(const String &p_path, VpxJxlSink &p_sink, int p_threads, int64_t *r_read_usec) {
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return "cannot open file";
++	}
++	std::vector<uint8_t> buf(JXL_STREAM_CHUNK);
++	int64_t read_usec = 0;
++	const int64_t t0 = jxl_usec();
++	size_t avail = fread(buf.data(), 1, JXL_STREAM_CHUNK, file.fp);
++	read_usec += jxl_usec() - t0;
++	if (!vpx_is_jxl_bytes(buf.data(), avail)) {
++		if (r_read_usec != nullptr) *r_read_usec = read_usec;
++		return "not a JPEG XL file";
++	}
++	JxlStreamCtx ctx;
++	ctx.sink = &p_sink;
++	ScopedJxlRunner runner(p_threads);
++	ScopedJxlDecoder dec;
++	if (dec.dec == nullptr) {
++		if (r_read_usec != nullptr) *r_read_usec = read_usec;
++		return "cannot create JXL decoder";
++	}
++	if (runner.runner != nullptr) {
++		JxlDecoderSetParallelRunner(dec.dec, JxlThreadParallelRunner, runner.runner);
++	}
++	JxlDecoderSetCms(dec.dec, *JxlGetDefaultCms());
++	JxlDecoderSetUnpremultiplyAlpha(dec.dec, JXL_FALSE);
++	JxlDecoderSetProgressiveDetail(dec.dec, kLastPasses);
++	if (JxlDecoderSubscribeEvents(dec.dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME_PROGRESSION | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
++		if (r_read_usec != nullptr) *r_read_usec = read_usec;
++		return "cannot subscribe JXL events";
++	}
++	JxlDecoderSetInput(dec.dec, buf.data(), avail);
++	bool eof = avail < JXL_STREAM_CHUNK;
++	if (eof) {
++		JxlDecoderCloseInput(dec.dec);
++	}
++	JxlBasicInfo bi = {};
++	bool got_bi = false;
++	bool got_image = false;
++	bool allow_dc_flush = false;
++	bool used_dc_flush = false;
++	JxlPixelFormat fmt = { 3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0 };
++	String failure;
++	while (!p_sink.is_cancelled()) {
++		const JxlDecoderStatus st = JxlDecoderProcessInput(dec.dec);
++		if (st == JXL_DEC_NEED_MORE_INPUT) {
++			if (eof) {
++				failure = "truncated JPEG XL stream";
++				break;
++			}
++			jxl_feed_more(dec.dec, file.fp, buf, avail, eof, &read_usec);
++		} else if (st == JXL_DEC_BASIC_INFO) {
++			if (JxlDecoderGetBasicInfo(dec.dec, &bi) != JXL_DEC_SUCCESS) {
++				failure = "invalid JXL header";
++				break;
++			}
++			got_bi = true;
++		} else if (st == JXL_DEC_COLOR_ENCODING) {
++			if (!got_bi) {
++				failure = "missing JXL basic info";
++				break;
++			}
++			if (!jxl_read_color_info(dec.dec, bi, ctx.info)) {
++				failure = "invalid JXL dimensions";
++				break;
++			}
++			if (!p_sink.allow_grayscale() && ctx.info.grayscale_fast) {
++				ctx.info.grayscale_fast = false;
++				ctx.info.needs_cms = true;
++			}
++			if (!jxl_apply_output_profile(dec.dec, ctx.info, false)) {
++				failure = "cannot configure JXL color profile";
++				break;
++			}
++			ctx.target_w = ctx.info.width;
++			ctx.target_h = ctx.info.height;
++			failure = p_sink.begin(ctx.info, ctx.target_w, ctx.target_h, allow_dc_flush);
++			if (!failure.is_empty()) {
++				break;
++			}
++			ctx.direct = p_sink.direct_planes();
++			ctx.native = (ctx.target_w == ctx.info.width && ctx.target_h == ctx.info.height);
++			ctx.use_f32_in = ctx.info.use_half_float && (ctx.info.linear_scale != 1.0f);
++			if (ctx.info.use_half_float) {
++				fmt.num_channels = ctx.info.premultiply_alpha ? 4 : 3;
++				fmt.data_type = ctx.use_f32_in ? JXL_TYPE_FLOAT : JXL_TYPE_FLOAT16;
++			} else if (ctx.info.grayscale_fast) {
++				fmt.num_channels = 1;
++				fmt.data_type = JXL_TYPE_UINT8;
++			} else {
++				fmt.num_channels = ctx.info.premultiply_alpha ? 4 : 3;
++				fmt.data_type = JXL_TYPE_UINT8;
++			}
++			if (!ctx.native) {
++				ctx.init_tables();
++				ctx.init_acc();
++			}
++			if (!allow_dc_flush && !eof) {
++				jxl_read_rest(dec.dec, file.fp, buf, avail, eof, &read_usec);
++			}
++		} else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
++			if (JxlDecoderSetImageOutCallback(dec.dec, &fmt, jxl_stream_cb, &ctx) != JXL_DEC_SUCCESS) {
++				failure = "cannot set JXL output callback";
++				break;
++			}
++		} else if (st == JXL_DEC_FRAME_PROGRESSION) {
++			if (allow_dc_flush && !ctx.native && !p_sink.is_cancelled()) {
++				const size_t ds = JxlDecoderGetIntendedDownsamplingRatio(dec.dec);
++				if (ds > 1) {
++					const int eff_w = (ctx.info.width + (int)ds - 1) / (int)ds;
++					const int eff_h = (ctx.info.height + (int)ds - 1) / (int)ds;
++					if (eff_w >= ctx.target_w - 1 && eff_h >= ctx.target_h - 1) {
++						ctx.flushing_dc = true;
++						if (JxlDecoderFlushImage(dec.dec) == JXL_DEC_SUCCESS) {
++							used_dc_flush = true;
++							break;
++						}
++						ctx.flushing_dc = false;
++					}
++				}
++			}
++		} else if (st == JXL_DEC_FULL_IMAGE) {
++			got_image = true;
++			break;
++		} else if (st == JXL_DEC_SUCCESS) {
++			break;
++		} else {
++			failure = "cannot decode JPEG XL image";
++			break;
++		}
++	}
++	if (r_read_usec != nullptr) {
++		*r_read_usec = read_usec;
++	}
++	if (!failure.is_empty() || p_sink.is_cancelled()) {
++		return failure;
++	}
++	if (!got_image && !used_dc_flush) {
++		return "empty JPEG XL image";
++	}
++	if (!ctx.native && !used_dc_flush) {
++		jxl_flush_acc(ctx);
++	}
++	return String();
++}
++
++#endif
+diff --git a/vpx_jxl_image.h b/vpx_jxl_image.h
+new file mode 100644
+index 0000000..49d199b
+--- /dev/null
++++ b/vpx_jxl_image.h
+@@ -0,0 +1,80 @@
++#ifndef VPX_JXL_IMAGE_H
++#define VPX_JXL_IMAGE_H
++
++#ifdef GDEXTENSION
++
++#include <godot_cpp/classes/image.hpp>
++#include <godot_cpp/variant/packed_byte_array.hpp>
++#include <godot_cpp/variant/rect2i.hpp>
++#include <godot_cpp/variant/string.hpp>
++#include <godot_cpp/variant/vector2i.hpp>
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++using namespace godot;
++
++struct VpxJxlInfo {
++	int width = 0;
++	int height = 0;
++	int num_color_channels = 3;
++	int bits_per_sample = 8;
++	int exponent_bits_per_sample = 0;
++	bool is_hdr = false;
++	bool is_wide_gamut = false;
++	bool use_half_float = false;
++	bool grayscale_fast = false;
++	bool premultiply_alpha = false;
++	int transfer_function = 0;
++	float linear_scale = 1.0f;
++	bool needs_cms = false;
++	bool has_encoded_profile = false;
++	bool have_preview = false;
++	int preview_width = 0;
++	int preview_height = 0;
++};
++
++struct VpxJxlDirectPlanes {
++	uint8_t *plane[3] = {};
++	int stride[3] = {};
++	int sample_bytes = 1;
++
++	bool valid(bool p_gray = false) const {
++		if (plane[0] == nullptr || stride[0] <= 0) {
++			return false;
++		}
++		if (p_gray) {
++			return true;
++		}
++		return plane[1] != nullptr && plane[2] != nullptr && stride[1] > 0 && stride[2] > 0;
++	}
++};
++
++class VpxJxlSink {
++public:
++	std::atomic<bool> *cancelled = nullptr;
++
++	bool is_cancelled() const { return cancelled != nullptr && cancelled->load(); }
++	virtual bool allow_grayscale() const { return true; }
++	virtual VpxJxlDirectPlanes direct_planes() const { return VpxJxlDirectPlanes(); }
++	virtual String begin(const VpxJxlInfo &p_info, int &r_target_w, int &r_target_h, bool &r_allow_dc_flush) = 0;
++	virtual void write_u8_span(int p_x, int p_y, int p_count, const uint8_t *p_r, const uint8_t *p_g, const uint8_t *p_b) = 0;
++	virtual void write_gray_span(int p_x, int p_y, int p_count, const uint8_t *p_y_plane) = 0;
++	virtual void write_f16_span(int p_x, int p_y, int p_count, const uint16_t *p_r, const uint16_t *p_g, const uint16_t *p_b) = 0;
++	virtual ~VpxJxlSink() {}
++};
++
++bool vpx_is_jxl_bytes(const uint8_t *p_bytes, size_t p_size);
++bool vpx_is_jxl_path(const String &p_path);
++bool vpx_jxl_is_hdr_path(const String &p_path);
++bool vpx_jxl_probe(const String &p_path, VpxJxlInfo &r_info);
++String vpx_jxl_read_xmp(const String &p_path);
++String vpx_decode_jxl(const String &p_path, VpxJxlSink &p_sink, int p_threads, int64_t *r_read_usec);
++String vpx_jxl_write_preview(const String &p_path, const String &p_output, int p_width, float p_exposure);
++Ref<Image> vpx_jxl_extract_image(const String &p_path, const String &p_output, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, float p_quality);
++Ref<Image> vpx_jxl_decode_buffer(const PackedByteArray &p_bytes, int p_max_dim);
++void vpx_jxl_release_shared();
++
++#endif
++#endif
+diff --git a/vpx_jxl_preview.cpp b/vpx_jxl_preview.cpp
+new file mode 100644
+index 0000000..c1a342d
+--- /dev/null
++++ b/vpx_jxl_preview.cpp
+@@ -0,0 +1,587 @@
++#ifdef GDEXTENSION
++
++#include "vpx_jxl_common.h"
++
++#include <godot_cpp/classes/file_access.hpp>
++
++#include <csetjmp>
++#include <mutex>
++#include <thread>
++
++extern "C" {
++#include <jpeglib.h>
++#include <libswscale/swscale.h>
++}
++
++struct JxlJpegErr {
++	jpeg_error_mgr pub;
++	jmp_buf jump;
++};
++
++static void jxl_jpeg_error_exit(j_common_ptr p_info) {
++	longjmp(reinterpret_cast<JxlJpegErr *>(p_info->err)->jump, 1);
++}
++
++struct JxlJpegIo {
++	FILE *fp = nullptr;
++	unsigned char *out_buf = nullptr;
++	unsigned long out_size = 0;
++};
++
++static bool jxl_encode_jpeg(jpeg_compress_struct *p_cinfo, JxlJpegErr *p_jerr, const uint8_t *p_rgb, int p_w, int p_h, int p_q, JxlJpegIo *p_io) {
++	p_cinfo->err = jpeg_std_error(&p_jerr->pub);
++	p_jerr->pub.error_exit = jxl_jpeg_error_exit;
++	if (setjmp(p_jerr->jump)) {
++		return false;
++	}
++	jpeg_create_compress(p_cinfo);
++	if (p_io->fp != nullptr) {
++		jpeg_stdio_dest(p_cinfo, p_io->fp);
++	} else {
++		jpeg_mem_dest(p_cinfo, &p_io->out_buf, &p_io->out_size);
++	}
++	p_cinfo->image_width = (JDIMENSION)p_w;
++	p_cinfo->image_height = (JDIMENSION)p_h;
++	p_cinfo->input_components = 3;
++	p_cinfo->in_color_space = JCS_RGB;
++	jpeg_set_defaults(p_cinfo);
++	jpeg_set_quality(p_cinfo, p_q, TRUE);
++	jpeg_start_compress(p_cinfo, TRUE);
++	const size_t stride = (size_t)p_w * 3;
++	JSAMPROW rows[16];
++	while (p_cinfo->next_scanline < p_cinfo->image_height) {
++		const JDIMENSION batch = std::min<JDIMENSION>(16, p_cinfo->image_height - p_cinfo->next_scanline);
++		for (JDIMENSION i = 0; i < batch; i++) {
++			rows[i] = const_cast<JSAMPROW>(p_rgb + (size_t)(p_cinfo->next_scanline + i) * stride);
++		}
++		jpeg_write_scanlines(p_cinfo, rows, batch);
++	}
++	jpeg_finish_compress(p_cinfo);
++	return true;
++}
++
++static bool jxl_write_jpeg(const uint8_t *p_rgb, int p_w, int p_h, const String &p_output, int p_q) {
++	if (p_rgb == nullptr || p_w <= 0 || p_h <= 0 || p_output.is_empty()) {
++		return false;
++	}
++	const bool native = p_output.begins_with("/") || (p_output.length() >= 3 && p_output[1] == ':' && (p_output[2] == '/' || p_output[2] == '\\'));
++	JxlJpegIo io;
++	if (native) {
++#ifdef _WIN32
++		io.fp = _wfopen(reinterpret_cast<const wchar_t *>(p_output.utf16().get_data()), L"wb");
++#else
++		io.fp = fopen(p_output.utf8().get_data(), "wb");
++#endif
++		if (io.fp == nullptr) {
++			return false;
++		}
++	}
++	jpeg_compress_struct cinfo = {};
++	JxlJpegErr jerr = {};
++	const bool encoded = jxl_encode_jpeg(&cinfo, &jerr, p_rgb, p_w, p_h, p_q, &io);
++	if (cinfo.mem != nullptr) {
++		jpeg_destroy_compress(&cinfo);
++	}
++	if (!encoded) {
++		if (io.fp != nullptr) fclose(io.fp);
++		if (io.out_buf != nullptr) free(io.out_buf);
++		return false;
++	}
++	if (io.fp != nullptr) {
++		const bool ok = ferror(io.fp) == 0;
++		fclose(io.fp);
++		return ok;
++	}
++	bool ok = false;
++	if (io.out_buf != nullptr && io.out_size > 0) {
++		PackedByteArray bytes;
++		bytes.resize((int64_t)io.out_size);
++		memcpy(bytes.ptrw(), io.out_buf, io.out_size);
++		free(io.out_buf);
++		Ref<FileAccess> f = FileAccess::open(p_output, FileAccess::WRITE);
++		if (f.is_valid()) {
++			f->store_buffer(bytes);
++			f->close();
++			ok = true;
++		}
++	} else if (io.out_buf != nullptr) {
++		free(io.out_buf);
++	}
++	return ok;
++}
++
++static PackedByteArray jxl_scale_crop_rgb(const uint8_t *p_rgb, int p_src_w, int p_src_h, int p_orig_w, int p_orig_h, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, int &r_out_w, int &r_out_h) {
++	int cx = 0, cy = 0, cw = p_src_w, ch = p_src_h;
++	if (p_crop.size.x > 0 && p_crop.size.y > 0 && p_orig_w > 0 && p_orig_h > 0) {
++		const double sx = (double)p_src_w / (double)p_orig_w;
++		const double sy = (double)p_src_h / (double)p_orig_h;
++		cx = std::clamp((int)std::lround(p_crop.position.x * sx), 0, std::max(0, p_src_w - 1));
++		cy = std::clamp((int)std::lround(p_crop.position.y * sy), 0, std::max(0, p_src_h - 1));
++		cw = std::clamp((int)std::lround(p_crop.size.x * sx), 1, p_src_w - cx);
++		ch = std::clamp((int)std::lround(p_crop.size.y * sy), 1, p_src_h - cy);
++	}
++	const int max_w = p_dst.x > 0 ? p_dst.x : cw;
++	const int max_h = p_dst.y > 0 ? p_dst.y : ch;
++	int scaled_w = max_w;
++	int scaled_h = max_h;
++	if (p_preserve_aspect) {
++		const double ratio = std::min((double)max_w / (double)cw, (double)max_h / (double)ch);
++		scaled_w = std::max(1, (int)std::lround((double)cw * ratio));
++		scaled_h = std::max(1, (int)std::lround((double)ch * ratio));
++	}
++	PackedByteArray scaled;
++	scaled.resize((int64_t)scaled_w * scaled_h * 3);
++	const int flags = (cw > scaled_w * 2 || ch > scaled_h * 2) ? SWS_AREA : SWS_BICUBIC;
++	SwsContext *sws = sws_getContext(cw, ch, AV_PIX_FMT_RGB24, scaled_w, scaled_h, AV_PIX_FMT_RGB24, flags, nullptr, nullptr, nullptr);
++	if (sws == nullptr) {
++		return PackedByteArray();
++	}
++	const uint8_t *src_data[4] = { p_rgb + ((size_t)cy * p_src_w + cx) * 3, nullptr, nullptr, nullptr };
++	int src_ls[4] = { p_src_w * 3, 0, 0, 0 };
++	uint8_t *dst_data[4] = { scaled.ptrw(), nullptr, nullptr, nullptr };
++	int dst_ls[4] = { scaled_w * 3, 0, 0, 0 };
++	sws_scale(sws, src_data, src_ls, 0, ch, dst_data, dst_ls);
++	sws_freeContext(sws);
++	if (p_pad_black && (scaled_w != max_w || scaled_h != max_h)) {
++		PackedByteArray canvas;
++		canvas.resize((int64_t)max_w * max_h * 3);
++		memset(canvas.ptrw(), 0, (size_t)canvas.size());
++		const int ox = (max_w - scaled_w) / 2;
++		const int oy = (max_h - scaled_h) / 2;
++		for (int y = 0; y < scaled_h; y++) {
++			memcpy(canvas.ptrw() + ((size_t)(oy + y) * max_w + ox) * 3, scaled.ptr() + (size_t)y * scaled_w * 3, (size_t)scaled_w * 3);
++		}
++		r_out_w = max_w;
++		r_out_h = max_h;
++		return canvas;
++	}
++	r_out_w = scaled_w;
++	r_out_h = scaled_h;
++	return scaled;
++}
++
++struct JxlPreviewAcc {
++	int src_w = 0;
++	int src_h = 0;
++	int dst_w = 0;
++	int dst_h = 0;
++	int factor = 1;
++	float scale = 1.0f;
++	std::vector<float> sums;
++	std::vector<uint8_t> dc_u8;
++	std::vector<float> dc_f32;
++	std::vector<int> src_y_to_dst;
++	std::vector<int> dst_x_to_src;
++	bool is_hdr = false;
++	bool premul = false;
++	bool dc_fast = false;
++	std::mutex sums_mutex;
++	std::mutex locks[JXL_ACC_LOCKS];
++
++	void prepare_dc(int p_dc_w, int p_dc_h, int p_step) {
++		dst_w = p_dc_w;
++		dst_h = p_dc_h;
++		factor = p_step;
++		src_y_to_dst.assign((size_t)src_h, -1);
++		for (int dy = 0; dy < dst_h; dy++) {
++			const int sy = std::min(src_h - 1, (int)(((int64_t)dy * src_h + src_h / 2) / dst_h));
++			src_y_to_dst[(size_t)sy] = dy;
++		}
++		dst_x_to_src.resize((size_t)dst_w);
++		for (int dx = 0; dx < dst_w; dx++) {
++			dst_x_to_src[(size_t)dx] = std::min(src_w - 1, (int)(((int64_t)dx * src_w + src_w / 2) / dst_w));
++		}
++		if (is_hdr) {
++			dc_f32.resize((size_t)dst_w * dst_h * 3);
++		} else {
++			dc_u8.resize((size_t)dst_w * dst_h * 3);
++		}
++		dc_fast = true;
++	}
++};
++
++static void jxl_preview_dc_cb(JxlPreviewAcc *p_acc, size_t p_x, size_t p_y, size_t p_n, const void *p_pixels) {
++	if ((int)p_y >= p_acc->src_h) {
++		return;
++	}
++	const int dy = p_acc->src_y_to_dst[p_y];
++	if (dy < 0) {
++		return;
++	}
++	const int x0 = (int)p_x;
++	const int x1 = x0 + (int)p_n;
++	auto it0 = std::lower_bound(p_acc->dst_x_to_src.begin(), p_acc->dst_x_to_src.end(), x0);
++	auto it1 = std::lower_bound(it0, p_acc->dst_x_to_src.end(), x1);
++	const int count = (int)(it1 - it0);
++	if (count <= 0) {
++		return;
++	}
++	const int dx0 = (int)(it0 - p_acc->dst_x_to_src.begin());
++	const size_t step = p_acc->premul ? 4 : 3;
++	const size_t dst_base = ((size_t)dy * p_acc->dst_w + dx0) * 3;
++	if (p_acc->is_hdr) {
++		const float *src = static_cast<const float *>(p_pixels);
++		float *dst = p_acc->dc_f32.data() + dst_base;
++		for (int i = 0; i < count; i++) {
++			const size_t s = (size_t)(it0[i] - x0) * step;
++			const float k = p_acc->scale * (p_acc->premul ? jxl_clamp_alpha_f32(src[s + 3]) : 1.0f);
++			dst[(size_t)i * 3] = jxl_clean_pos_f32(src[s] * k);
++			dst[(size_t)i * 3 + 1] = jxl_clean_pos_f32(src[s + 1] * k);
++			dst[(size_t)i * 3 + 2] = jxl_clean_pos_f32(src[s + 2] * k);
++		}
++	} else {
++		const uint8_t *src = static_cast<const uint8_t *>(p_pixels);
++		uint8_t *dst = p_acc->dc_u8.data() + dst_base;
++		for (int i = 0; i < count; i++) {
++			const size_t s = (size_t)(it0[i] - x0) * step;
++			if (p_acc->premul) {
++				const uint8_t a = src[s + 3];
++				dst[(size_t)i * 3] = jxl_mul_u8(src[s], a);
++				dst[(size_t)i * 3 + 1] = jxl_mul_u8(src[s + 1], a);
++				dst[(size_t)i * 3 + 2] = jxl_mul_u8(src[s + 2], a);
++			} else {
++				dst[(size_t)i * 3] = src[s];
++				dst[(size_t)i * 3 + 1] = src[s + 1];
++				dst[(size_t)i * 3 + 2] = src[s + 2];
++			}
++		}
++	}
++}
++
++static void jxl_preview_cb(void *p_opaque, size_t p_x, size_t p_y, size_t p_n, const void *p_pixels) {
++	JxlPreviewAcc *acc = static_cast<JxlPreviewAcc *>(p_opaque);
++	if (p_n == 0) {
++		return;
++	}
++	if (acc->dc_fast) {
++		jxl_preview_dc_cb(acc, p_x, p_y, p_n, p_pixels);
++		return;
++	}
++	const int dy = (int)p_y / acc->factor;
++	if (dy >= acc->dst_h) {
++		return;
++	}
++	const int dx0 = (int)p_x / acc->factor;
++	const int dx1 = std::min(acc->dst_w - 1, (int)(p_x + p_n - 1) / acc->factor);
++	const int span = dx1 - dx0 + 1;
++	if (span <= 0) {
++		return;
++	}
++	const size_t step = acc->premul ? 4 : 3;
++	thread_local std::vector<float> line;
++	line.assign((size_t)span * 3, 0.0f);
++	if (acc->is_hdr) {
++		const float *src = static_cast<const float *>(p_pixels);
++		for (size_t i = 0; i < p_n; i++) {
++			const int dx = (int)(p_x + i) / acc->factor - dx0;
++			if (dx < 0 || dx >= span) continue;
++			const size_t s = i * step;
++			const float k = acc->scale * (acc->premul ? jxl_clamp_alpha_f32(src[s + 3]) : 1.0f);
++			line[(size_t)dx * 3] += jxl_clean_pos_f32(src[s] * k);
++			line[(size_t)dx * 3 + 1] += jxl_clean_pos_f32(src[s + 1] * k);
++			line[(size_t)dx * 3 + 2] += jxl_clean_pos_f32(src[s + 2] * k);
++		}
++	} else {
++		const uint8_t *src = static_cast<const uint8_t *>(p_pixels);
++		for (size_t i = 0; i < p_n; i++) {
++			const int dx = (int)(p_x + i) / acc->factor - dx0;
++			if (dx < 0 || dx >= span) continue;
++			const size_t s = i * step;
++			if (acc->premul) {
++				const uint8_t a = src[s + 3];
++				line[(size_t)dx * 3] += jxl_mul_u8(src[s], a);
++				line[(size_t)dx * 3 + 1] += jxl_mul_u8(src[s + 1], a);
++				line[(size_t)dx * 3 + 2] += jxl_mul_u8(src[s + 2], a);
++			} else {
++				line[(size_t)dx * 3] += src[s];
++				line[(size_t)dx * 3 + 1] += src[s + 1];
++				line[(size_t)dx * 3 + 2] += src[s + 2];
++			}
++		}
++	}
++	{
++		std::lock_guard<std::mutex> sum_lock(acc->sums_mutex);
++		if (acc->sums.empty()) {
++			acc->sums.assign((size_t)acc->dst_w * acc->dst_h * 3, 0.0f);
++		}
++	}
++	std::lock_guard<std::mutex> lock(acc->locks[dy % JXL_ACC_LOCKS]);
++	float *dst = acc->sums.data() + ((size_t)dy * acc->dst_w + dx0) * 3;
++	for (int i = 0; i < span * 3; i++) {
++		dst[i] += line[(size_t)i];
++	}
++}
++
++static bool jxl_tonemap_to_u8(const float *p_src, size_t p_pixels, float p_scale, bool p_premul, float p_exposure, std::vector<uint8_t> &r_rgb) {
++	const uint8_t *srgb = jxl_srgb_lut();
++	const size_t step = p_premul ? 4 : 3;
++	r_rgb.resize(p_pixels * 3);
++	for (size_t i = 0; i < p_pixels; i++) {
++		const float k = p_scale * (p_premul ? jxl_clamp_alpha_f32(p_src[i * step + 3]) : 1.0f);
++		float r = jxl_clean_pos_f32(p_src[i * step] * k);
++		float g = jxl_clean_pos_f32(p_src[i * step + 1] * k);
++		float b = jxl_clean_pos_f32(p_src[i * step + 2] * k);
++		vpx_hdr_tonemap(r, g, b, p_exposure);
++		r_rgb[i * 3] = srgb[std::clamp((int)(r * 4095.0f + 0.5f), 0, 4095)];
++		r_rgb[i * 3 + 1] = srgb[std::clamp((int)(g * 4095.0f + 0.5f), 0, 4095)];
++		r_rgb[i * 3 + 2] = srgb[std::clamp((int)(b * 4095.0f + 0.5f), 0, 4095)];
++	}
++	return true;
++}
++
++static bool jxl_decode_rgb_for_preview(const uint8_t *p_mem, size_t p_mem_size, FILE *p_fp, int p_target_w, float p_exposure, bool p_exact_factor, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, std::vector<uint8_t> &r_rgb, int &r_w, int &r_h, int &r_orig_w, int &r_orig_h, String &r_error) {
++	const int hw = (int)std::thread::hardware_concurrency();
++	std::vector<uint8_t> buf;
++	JxlPreviewAcc acc;
++	ScopedJxlRunner runner(std::clamp(hw / 2, 2, 8));
++	ScopedJxlDecoder dec;
++	if (dec.dec == nullptr) {
++		r_error = "cannot create JXL decoder";
++		return false;
++	}
++	if (runner.runner != nullptr) {
++		JxlDecoderSetParallelRunner(dec.dec, JxlThreadParallelRunner, runner.runner);
++	}
++	JxlDecoderSetCms(dec.dec, *JxlGetDefaultCms());
++	JxlDecoderSetUnpremultiplyAlpha(dec.dec, JXL_FALSE);
++	JxlDecoderSetProgressiveDetail(dec.dec, kLastPasses);
++	if (JxlDecoderSubscribeEvents(dec.dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME_PROGRESSION | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
++		r_error = "cannot subscribe JXL events";
++		return false;
++	}
++	size_t avail = 0;
++	bool eof = false;
++	if (p_mem != nullptr) {
++		JxlDecoderSetInput(dec.dec, p_mem, p_mem_size);
++		JxlDecoderCloseInput(dec.dec);
++		eof = true;
++	} else {
++		buf.resize(JXL_STREAM_CHUNK);
++		avail = fread(buf.data(), 1, JXL_STREAM_CHUNK, p_fp);
++		if (!vpx_is_jxl_bytes(buf.data(), avail)) {
++			r_error = "not a JPEG XL file";
++			return false;
++		}
++		JxlDecoderSetInput(dec.dec, buf.data(), avail);
++		eof = avail < JXL_STREAM_CHUNK;
++		if (eof) {
++			JxlDecoderCloseInput(dec.dec);
++		}
++	}
++	JxlBasicInfo bi = {};
++	VpxJxlInfo info;
++	JxlPixelFormat fmt = { 3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0 };
++	bool got_image = false;
++	int req_w = std::max(p_dst.x, 1);
++	int req_h = std::max(p_dst.y, 1);
++	int crop_w = 0;
++	int crop_h = 0;
++	while (true) {
++		const JxlDecoderStatus st = JxlDecoderProcessInput(dec.dec);
++		if (st == JXL_DEC_NEED_MORE_INPUT) {
++			if (eof || p_fp == nullptr) {
++				r_error = "truncated JPEG XL stream";
++				return false;
++			}
++			jxl_feed_more(dec.dec, p_fp, buf, avail, eof, nullptr);
++		} else if (st == JXL_DEC_BASIC_INFO) {
++			if (JxlDecoderGetBasicInfo(dec.dec, &bi) != JXL_DEC_SUCCESS) {
++				r_error = "invalid JXL header";
++				return false;
++			}
++		} else if (st == JXL_DEC_COLOR_ENCODING) {
++			if (!jxl_read_color_info(dec.dec, bi, info)) {
++				r_error = "invalid JXL dimensions";
++				return false;
++			}
++			r_orig_w = info.width;
++			r_orig_h = info.height;
++			if (!jxl_apply_output_profile(dec.dec, info, !info.is_hdr, true)) {
++				r_error = "cannot configure JXL color profile";
++				return false;
++			}
++			fmt.num_channels = info.premultiply_alpha ? 4 : 3;
++			fmt.data_type = info.is_hdr ? JXL_TYPE_FLOAT : JXL_TYPE_UINT8;
++			crop_w = (p_crop.size.x > 0 && p_crop.size.y > 0) ? std::min(p_crop.size.x, info.width) : info.width;
++			crop_h = (p_crop.size.x > 0 && p_crop.size.y > 0) ? std::min(p_crop.size.y, info.height) : info.height;
++			if (p_preserve_aspect && p_dst.x > 0 && p_dst.y > 0) {
++				const double ratio = std::min((double)p_dst.x / (double)crop_w, (double)p_dst.y / (double)crop_h);
++				req_w = std::max(1, (int)std::lround(crop_w * ratio));
++				req_h = std::max(1, (int)std::lround(crop_h * ratio));
++			}
++			acc.src_w = info.width;
++			acc.src_h = info.height;
++			acc.is_hdr = info.is_hdr;
++			acc.premul = info.premultiply_alpha;
++			acc.scale = info.linear_scale;
++			if (p_exact_factor) {
++				const int target = std::max(p_target_w, 16);
++				const int fx = (info.width + target - 1) / target;
++				const int fy = (info.height + target - 1) / target;
++				acc.factor = std::max(1, std::max(fx, info.height > info.width * 2 ? fy : 1));
++			} else if (p_dst.x > 0 && p_dst.y > 0) {
++				const int fx = crop_w / std::max(req_w * 2, 1);
++				const int fy = crop_h / std::max(req_h * 2, 1);
++				acc.factor = std::max(1, std::min(fx, fy));
++				const int raw_max = std::max(info.width / std::max(p_dst.x, 1), info.height / std::max(p_dst.y, 1));
++				if ((int64_t)((info.width + acc.factor - 1) / acc.factor) * ((info.height + acc.factor - 1) / acc.factor) > 16777216LL) {
++					acc.factor = std::max(acc.factor, raw_max);
++				}
++			} else {
++				acc.factor = 1;
++			}
++			acc.dst_w = (info.width + acc.factor - 1) / acc.factor;
++			acc.dst_h = (info.height + acc.factor - 1) / acc.factor;
++			if (acc.dst_w <= 0 || acc.dst_h <= 0 || (int64_t)acc.dst_w * (int64_t)acc.dst_h > 16777216LL) {
++				r_error = "JXL image exceeds memory limit";
++				return false;
++			}
++		} else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
++			if (JxlDecoderSetImageOutCallback(dec.dec, &fmt, jxl_preview_cb, &acc) != JXL_DEC_SUCCESS) {
++				r_error = "cannot set JXL output callback";
++				return false;
++			}
++		} else if (st == JXL_DEC_FRAME_PROGRESSION) {
++			if (!p_exact_factor && p_dst.x > 0 && p_dst.y > 0) {
++				const size_t ds = JxlDecoderGetIntendedDownsamplingRatio(dec.dec);
++				if (ds > 1 && crop_w / (int)ds >= req_w && crop_h / (int)ds >= req_h) {
++					const int prev_factor = acc.factor;
++					const int prev_w = acc.dst_w;
++					const int prev_h = acc.dst_h;
++					const int dc_w = (info.width + (int)ds - 1) / (int)ds;
++					const int dc_h = (info.height + (int)ds - 1) / (int)ds;
++					acc.prepare_dc(dc_w, dc_h, (int)ds);
++					if (JxlDecoderFlushImage(dec.dec) == JXL_DEC_SUCCESS) {
++						got_image = true;
++						break;
++					}
++					acc.dc_fast = false;
++					acc.factor = prev_factor;
++					acc.dst_w = prev_w;
++					acc.dst_h = prev_h;
++				}
++			}
++		} else if (st == JXL_DEC_FULL_IMAGE) {
++			got_image = true;
++			break;
++		} else if (st == JXL_DEC_SUCCESS) {
++			break;
++		} else {
++			r_error = "cannot decode JPEG XL image";
++			return false;
++		}
++	}
++	if (!got_image) {
++		r_error = "empty JXL image";
++		return false;
++	}
++	if (acc.dst_w <= 0 || acc.dst_h <= 0) {
++		r_error = "empty JXL image";
++		return false;
++	}
++	r_w = acc.dst_w;
++	r_h = acc.dst_h;
++	if (acc.dc_fast) {
++		if (acc.is_hdr) {
++			return jxl_tonemap_to_u8(acc.dc_f32.data(), (size_t)r_w * r_h, 1.0f, false, p_exposure, r_rgb);
++		}
++		r_rgb.swap(acc.dc_u8);
++		return true;
++	}
++	if (acc.sums.empty()) {
++		r_error = "empty JXL image";
++		return false;
++	}
++	const uint8_t *srgb = jxl_srgb_lut();
++	r_rgb.resize((size_t)r_w * r_h * 3);
++	for (int y = 0; y < r_h; y++) {
++		const int rows = std::min(acc.factor, acc.src_h - y * acc.factor);
++		for (int x = 0; x < r_w; x++) {
++			const int cols = std::min(acc.factor, acc.src_w - x * acc.factor);
++			const float norm = 1.0f / (float)std::max(rows * cols, 1);
++			const size_t idx = ((size_t)y * r_w + x) * 3;
++			if (acc.is_hdr) {
++				float r = acc.sums[idx] * norm;
++				float g = acc.sums[idx + 1] * norm;
++				float b = acc.sums[idx + 2] * norm;
++				vpx_hdr_tonemap(r, g, b, p_exposure);
++				r_rgb[idx] = srgb[std::clamp((int)(r * 4095.0f + 0.5f), 0, 4095)];
++				r_rgb[idx + 1] = srgb[std::clamp((int)(g * 4095.0f + 0.5f), 0, 4095)];
++				r_rgb[idx + 2] = srgb[std::clamp((int)(b * 4095.0f + 0.5f), 0, 4095)];
++			} else {
++				r_rgb[idx] = (uint8_t)std::clamp((int)std::lround(acc.sums[idx] * norm), 0, 255);
++				r_rgb[idx + 1] = (uint8_t)std::clamp((int)std::lround(acc.sums[idx + 1] * norm), 0, 255);
++				r_rgb[idx + 2] = (uint8_t)std::clamp((int)std::lround(acc.sums[idx + 2] * norm), 0, 255);
++			}
++		}
++	}
++	return true;
++}
++
++String vpx_jxl_write_preview(const String &p_path, const String &p_output, int p_width, float p_exposure) {
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return "cannot open file";
++	}
++	std::vector<uint8_t> rgb;
++	int w = 0, h = 0, ow = 0, oh = 0;
++	String error;
++	if (!jxl_decode_rgb_for_preview(nullptr, 0, file.fp, p_width, p_exposure, true, Rect2i(), Vector2i(), false, rgb, w, h, ow, oh, error)) {
++		return error;
++	}
++	return jxl_write_jpeg(rgb.data(), w, h, p_output, 90) ? String() : String("cannot save preview");
++}
++
++Ref<Image> vpx_jxl_extract_image(const String &p_path, const String &p_output, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, float p_quality) {
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return Ref<Image>();
++	}
++	std::vector<uint8_t> rgb;
++	int w = 0, h = 0, ow = 0, oh = 0;
++	String error;
++	if (!jxl_decode_rgb_for_preview(nullptr, 0, file.fp, 0, 1.0f, false, p_crop, p_dst, p_preserve_aspect, rgb, w, h, ow, oh, error)) {
++		return Ref<Image>();
++	}
++	int out_w = 0, out_h = 0;
++	PackedByteArray out_bytes = jxl_scale_crop_rgb(rgb.data(), w, h, ow, oh, p_crop, p_dst, p_preserve_aspect, p_pad_black, out_w, out_h);
++	if (out_bytes.is_empty() || out_w <= 0 || out_h <= 0) {
++		return Ref<Image>();
++	}
++	Ref<Image> image = Image::create_from_data(out_w, out_h, false, Image::FORMAT_RGB8, out_bytes);
++	if (image.is_valid() && !p_output.is_empty()) {
++		const float q_norm = p_quality > 1.0f ? std::clamp(p_quality / 100.0f, 0.1f, 1.0f) : std::clamp(p_quality, 0.1f, 1.0f);
++		const int jq = std::clamp((int)std::lround(q_norm * 100.0f), 10, 100);
++		if (!jxl_write_jpeg(out_bytes.ptr(), out_w, out_h, p_output, jq)) {
++			image->save_jpg(p_output, q_norm);
++		}
++	}
++	return image;
++}
++
++Ref<Image> vpx_jxl_decode_buffer(const PackedByteArray &p_bytes, int p_max_dim) {
++	if (!vpx_is_jxl_bytes(p_bytes.ptr(), (size_t)p_bytes.size())) {
++		return Ref<Image>();
++	}
++	const Vector2i dst = p_max_dim > 0 ? Vector2i(p_max_dim, p_max_dim) : Vector2i(0, 0);
++	std::vector<uint8_t> rgb;
++	int w = 0, h = 0, ow = 0, oh = 0;
++	String error;
++	if (!jxl_decode_rgb_for_preview(p_bytes.ptr(), (size_t)p_bytes.size(), nullptr, 0, 1.0f, false, Rect2i(), dst, true, rgb, w, h, ow, oh, error)) {
++		return Ref<Image>();
++	}
++	if (p_max_dim > 0 && (w > p_max_dim || h > p_max_dim)) {
++		int out_w = 0, out_h = 0;
++		PackedByteArray scaled = jxl_scale_crop_rgb(rgb.data(), w, h, ow, oh, Rect2i(), dst, true, false, out_w, out_h);
++		if (scaled.is_empty()) {
++			return Ref<Image>();
++		}
++		return Image::create_from_data(out_w, out_h, false, Image::FORMAT_RGB8, scaled);
++	}
++	PackedByteArray out;
++	out.resize((int64_t)w * h * 3);
++	memcpy(out.ptrw(), rgb.data(), (size_t)w * h * 3);
++	return Image::create_from_data(w, h, false, Image::FORMAT_RGB8, out);
++}
++
++#endif
+diff --git a/vpx_jxl_xmp.cpp b/vpx_jxl_xmp.cpp
+new file mode 100644
+index 0000000..b718771
+--- /dev/null
++++ b/vpx_jxl_xmp.cpp
+@@ -0,0 +1,121 @@
++#ifdef GDEXTENSION
++
++#include "vpx_jxl_common.h"
++
++static constexpr size_t JXL_XMP_INIT_BOX = 8192;
++static constexpr size_t JXL_XMP_MAX_BOX = 512 * 1024;
++static constexpr size_t JXL_XMP_SCAN_CAP = 64 * 1024 * 1024;
++
++static bool jxl_is_xmp_payload(const String &p_xml) {
++	const String low = p_xml.to_lower();
++	return low.contains("<x:xmpmeta") || low.contains("<rdf:rdf");
++}
++
++static String jxl_finish_xml_box(JxlDecoder *p_dec, std::vector<uint8_t> &r_box, size_t p_cap, bool &r_capturing, String &r_fallback) {
++	if (!r_capturing) {
++		return String();
++	}
++	const size_t rem = JxlDecoderReleaseBoxBuffer(p_dec);
++	r_capturing = false;
++	const size_t len = rem <= p_cap ? p_cap - rem : 0;
++	if (len == 0) {
++		return String();
++	}
++	const String xml = String::utf8(reinterpret_cast<const char *>(r_box.data()), (int)len);
++	if (jxl_is_xmp_payload(xml)) {
++		return xml;
++	}
++	if (r_fallback.is_empty() && !xml.strip_edges().is_empty()) {
++		r_fallback = xml;
++	}
++	return String();
++}
++
++String vpx_jxl_read_xmp(const String &p_path) {
++	ScopedJxlFile file(p_path);
++	if (file.fp == nullptr) {
++		return String();
++	}
++	uint8_t head[12] = {};
++	const size_t head_got = fread(head, 1, sizeof(head), file.fp);
++	if (head_got < 12 || JxlSignatureCheck(head, head_got) != JXL_SIG_CONTAINER) {
++		return String();
++	}
++	std::vector<uint8_t> buf(JXL_STREAM_CHUNK);
++	std::vector<uint8_t> box;
++	ScopedJxlDecoder dec;
++	if (dec.dec == nullptr) {
++		return String();
++	}
++	if (JxlDecoderSetDecompressBoxes(dec.dec, JXL_TRUE) != JXL_DEC_SUCCESS) {
++		return String();
++	}
++	if (JxlDecoderSubscribeEvents(dec.dec, JXL_DEC_BOX | JXL_DEC_BOX_COMPLETE) != JXL_DEC_SUCCESS) {
++		return String();
++	}
++	memcpy(buf.data(), head, head_got);
++	size_t avail = head_got + fread(buf.data() + head_got, 1, JXL_STREAM_CHUNK - head_got, file.fp);
++	size_t total_read = avail;
++	bool eof = avail < JXL_STREAM_CHUNK;
++	JxlDecoderSetInput(dec.dec, buf.data(), avail);
++	if (eof) {
++		JxlDecoderCloseInput(dec.dec);
++	}
++	size_t box_cap = 0;
++	bool capturing = false;
++	String fallback;
++	while (true) {
++		const JxlDecoderStatus st = JxlDecoderProcessInput(dec.dec);
++		if (st == JXL_DEC_NEED_MORE_INPUT) {
++			if (eof || total_read >= JXL_XMP_SCAN_CAP) {
++				break;
++			}
++			total_read += jxl_feed_more(dec.dec, file.fp, buf, avail, eof, nullptr);
++		} else if (st == JXL_DEC_BOX) {
++			const String found = jxl_finish_xml_box(dec.dec, box, box_cap, capturing, fallback);
++			if (!found.is_empty()) {
++				return found;
++			}
++			JxlBoxType type = {};
++			if (JxlDecoderGetBoxType(dec.dec, type, JXL_TRUE) == JXL_DEC_SUCCESS && memcmp(type, "xml ", 4) == 0) {
++				box_cap = JXL_XMP_INIT_BOX;
++				box.resize(box_cap);
++				if (JxlDecoderSetBoxBuffer(dec.dec, box.data(), box_cap) == JXL_DEC_SUCCESS) {
++					capturing = true;
++				}
++			}
++		} else if (st == JXL_DEC_BOX_NEED_MORE_OUTPUT) {
++			if (!capturing) {
++				break;
++			}
++			const size_t rem = JxlDecoderReleaseBoxBuffer(dec.dec);
++			const size_t used = rem <= box_cap ? box_cap - rem : 0;
++			if (used >= JXL_XMP_MAX_BOX || box_cap >= JXL_XMP_MAX_BOX) {
++				if (used > 0) {
++					const String prefix = String::utf8(reinterpret_cast<const char *>(box.data()), (int)used);
++					if (jxl_is_xmp_payload(prefix)) {
++						return prefix;
++					}
++				}
++				capturing = false;
++				break;
++			}
++			box_cap = std::min(JXL_XMP_MAX_BOX, box_cap * 2);
++			box.resize(box_cap);
++			if (JxlDecoderSetBoxBuffer(dec.dec, box.data() + used, box_cap - used) != JXL_DEC_SUCCESS) {
++				capturing = false;
++			}
++		} else if (st == JXL_DEC_BOX_COMPLETE) {
++			const String found = jxl_finish_xml_box(dec.dec, box, box_cap, capturing, fallback);
++			if (!found.is_empty()) {
++				return found;
++			}
++		} else {
++			break;
++		}
++	}
++	const String found = jxl_finish_xml_box(dec.dec, box, box_cap, capturing, fallback);
++	return found.is_empty() ? fallback : found;
++}
++
++#endif
+diff --git a/vpx_media_tools.cpp b/vpx_media_tools.cpp
+index d1e9352..0ed2127 100644
+--- a/vpx_media_tools.cpp
++++ b/vpx_media_tools.cpp
+@@ -1,6 +1,7 @@
+ #ifdef GDEXTENSION
+ 
+ #include "vpx_media_tools.h"
++#include "vpx_jxl_image.h"
+ 
+ #include <godot_cpp/classes/file_access.hpp>
+ #include <godot_cpp/core/class_db.hpp>
+@@ -828,6 +829,8 @@ static bool has_ext_lower(const std::vector<std::string> &p_exts, const char *p_
+ void VPXMediaTools::_bind_methods() {
+ 	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("probe", "path"), &VPXMediaTools::probe);
+ 	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("extract_frame", "path", "output", "seek_sec", "crop", "dst", "preserve_aspect", "pad_black", "audio_cover", "exact", "quality"), &VPXMediaTools::extract_frame);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("decode_image_buffer", "bytes", "max_dim"), &VPXMediaTools::decode_image_buffer);
++	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("read_jxl_xmp", "path"), &VPXMediaTools::read_jxl_xmp);
+ 	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("list_keyframes", "path"), &VPXMediaTools::list_keyframes);
+ 	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("scan_directory", "path", "recursive", "max_folders", "max_depth", "extensions"), &VPXMediaTools::scan_directory);
+ 	ClassDB::bind_static_method("VPXMediaTools", D_METHOD("list_folder_flat", "path", "extensions", "image_extensions"), &VPXMediaTools::list_folder_flat);
+@@ -839,7 +842,35 @@ void VPXMediaTools::clear_cache() {
+ 	g_extract_cache.clear();
+ }
+ 
++Ref<Image> VPXMediaTools::decode_image_buffer(const PackedByteArray &p_bytes, int p_max_dim) {
++	return vpx_jxl_decode_buffer(p_bytes, p_max_dim);
++}
++
++String VPXMediaTools::read_jxl_xmp(const String &p_path) {
++	return vpx_jxl_read_xmp(p_path);
++}
++
+ Dictionary VPXMediaTools::probe(const String &p_path) {
++	if (vpx_is_jxl_path(p_path)) {
++		VpxJxlInfo info;
++		if (!vpx_jxl_probe(p_path, info)) {
++			return Dictionary();
++		}
++		Dictionary sdict;
++		sdict["width"] = info.width;
++		sdict["height"] = info.height;
++		sdict["codec_name"] = "jpegxl";
++		sdict["avg_frame_rate"] = "0/1";
++		sdict["hdr"] = info.is_hdr;
++		sdict["wide_gamut"] = info.is_wide_gamut;
++		sdict["bit_depth"] = info.bits_per_sample;
++		Array streams_arr;
++		streams_arr.push_back(sdict);
++		Dictionary out;
++		out["streams"] = streams_arr;
++		out["format"] = Dictionary();
++		return out;
++	}
+ 	int64_t deadline = 0;
+ 	AVFormatContext *fmt = open_media_input(p_path, deadline, 10000000ll);
+ 	if (fmt == nullptr) {
+@@ -1093,6 +1124,12 @@ Ref<Image> VPXMediaTools::extract_frame(const String &p_path, const String &p_ou
+ 		if (fast_img.is_valid() && !fast_img->is_empty()) {
+ 			return fast_img;
+ 		}
++		if (is_native_fs_path(p_path) && vpx_is_jxl_path(p_path)) {
++			Ref<Image> jxl_img = vpx_jxl_extract_image(p_path, p_output, p_crop, p_dst, p_preserve_aspect, p_pad_black, p_quality);
++			if (jxl_img.is_valid() && !jxl_img->is_empty()) {
++				return jxl_img;
++			}
++		}
+ 	}
+ 	CharString utf8 = p_path.utf8();
+ 	std::string path_str(utf8.get_data());
+@@ -1123,6 +1160,34 @@ Ref<Image> VPXMediaTools::extract_frame(const String &p_path, const String &p_ou
+ 			}
+ 		}
+ 		AVStream *stream = session->fmt->streams[session->stream_idx];
++		if (p_audio_cover && (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) && stream->attached_pic.size > 0 && vpx_is_jxl_bytes(stream->attached_pic.data, (size_t)stream->attached_pic.size)) {
++			PackedByteArray jxl_bytes;
++			jxl_bytes.resize(stream->attached_pic.size);
++			memcpy(jxl_bytes.ptrw(), stream->attached_pic.data, (size_t)stream->attached_pic.size);
++			const int max_dim = (p_dst.x > 0 && p_dst.y > 0) ? std::max(p_dst.x, p_dst.y) * 2 : 0;
++			Ref<Image> img = vpx_jxl_decode_buffer(jxl_bytes, max_dim);
++			if (img.is_valid() && !img->is_empty()) {
++				if (p_dst.x > 0 && p_dst.y > 0 && (img->get_width() != p_dst.x || img->get_height() != p_dst.y)) {
++					int tw = p_dst.x;
++					int th = p_dst.y;
++					if (p_preserve_aspect) {
++						const double ratio = std::min((double)p_dst.x / (double)img->get_width(), (double)p_dst.y / (double)img->get_height());
++						tw = std::max(1, (int)std::lround((double)img->get_width() * ratio));
++						th = std::max(1, (int)std::lround((double)img->get_height() * ratio));
++					}
++					img->resize(tw, th, Image::INTERPOLATE_LANCZOS);
++				}
++				if (!p_output.is_empty()) {
++					PackedByteArray raw = img->get_data();
++					if (!save_rgb_jpeg(raw.ptr(), img->get_width(), img->get_height(), p_output, p_quality, true, nullptr)) {
++						const float q = p_quality > 1.0f ? std::clamp(p_quality / 100.0f, 0.1f, 1.0f) : std::clamp(p_quality, 0.1f, 1.0f);
++						img->save_jpg(p_output, q);
++					}
++				}
++				return img;
++			}
++			return Ref<Image>();
++		}
+ 		const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+ 		if (codec == nullptr) {
+ 			return Ref<Image>();
+diff --git a/vpx_media_tools.h b/vpx_media_tools.h
+index baa6448..1e88531 100644
+--- a/vpx_media_tools.h
++++ b/vpx_media_tools.h
+@@ -23,6 +23,8 @@ protected:
+ public:
+ 	static Dictionary probe(const String &p_path);
+ 	static Ref<Image> extract_frame(const String &p_path, const String &p_output, double p_seek_sec, const Rect2i &p_crop, const Vector2i &p_dst, bool p_preserve_aspect, bool p_pad_black, bool p_audio_cover, bool p_exact, float p_quality);
++	static Ref<Image> decode_image_buffer(const PackedByteArray &p_bytes, int p_max_dim);
++	static String read_jxl_xmp(const String &p_path);
+ 	static PackedFloat64Array list_keyframes(const String &p_path);
+ 	static Dictionary scan_directory(const String &p_path, bool p_recursive, int p_max_folders, int p_max_depth, const PackedStringArray &p_extensions);
+ 	static Dictionary list_folder_flat(const String &p_path, const PackedStringArray &p_extensions, const PackedStringArray &p_image_extensions);
+diff --git a/vpx_panorama.cpp b/vpx_panorama.cpp
+index 4450f5f..4e1eec4 100644
+--- a/vpx_panorama.cpp
++++ b/vpx_panorama.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "vpx_panorama.h"
+ #include "vpx_hdr_image.h"
++#include "vpx_jxl_image.h"
+ #include "gdextension_build/gdex_print.h"
+ 
+ #include <godot_cpp/classes/engine.hpp>
+@@ -1047,6 +1048,7 @@ static std::shared_ptr<PanoramaAsyncMips> ensure_async_mips(RD *p_rd, const std:
+ }
+ 
+ void vpx_panorama_release_shared() {
++	vpx_jxl_release_shared();
+ 	std::shared_ptr<PanoramaAsyncMips> old_async;
+ 	{
+ 		std::lock_guard<std::mutex> async_lock(panorama_async_mutex);
+@@ -1089,6 +1091,17 @@ Dictionary VPXPanorama::probe(const String &p_path) {
+ 		result["hdr"] = true;
+ 		return result;
+ 	}
++	VpxJxlInfo jxl_info;
++	if (vpx_jxl_probe(p_path, jxl_info)) {
++		result["width"] = jxl_info.width;
++		result["height"] = jxl_info.height;
++		result["components"] = jxl_info.num_color_channels;
++		result["hdr"] = jxl_info.is_hdr;
++		result["bit_depth"] = jxl_info.bits_per_sample;
++		result["wide_gamut"] = jxl_info.is_wide_gamut;
++		result["codec"] = "jxl";
++		return result;
++	}
+ 	FILE *file = open_image_file(p_path);
+ 	if (file == nullptr) {
+ 		return result;
+@@ -1115,6 +1128,9 @@ Dictionary VPXPanorama::probe(const String &p_path) {
+ }
+ 
+ String VPXPanorama::write_hdr_preview(const String &p_path, const String &p_output, int p_width, float p_exposure) {
++	if (vpx_is_jxl_path(p_path)) {
++		return vpx_jxl_write_preview(p_path, p_output, p_width, p_exposure);
++	}
+ 	return vpx_write_hdr_preview(p_path, p_output, p_width, p_exposure);
+ }
+ 
+@@ -1168,7 +1184,7 @@ Error VPXPanorama::start(const PackedStringArray &p_paths, int p_layout, bool p_
+ 	for (int i = 0; i < p_paths.size(); i++) {
+ 		source_paths.push_back(p_paths[i]);
+ 	}
+-	source_is_hdr = !source_paths.empty() && vpx_is_hdr_path(source_paths[0]);
++	source_is_hdr = !source_paths.empty() && (vpx_is_hdr_path(source_paths[0]) || vpx_jxl_is_hdr_path(source_paths[0]));
+ 	wrap = p_wrap;
+ 	max_extent = p_max_extent > 0 ? p_max_extent : 0;
+ 	preview_mode = false;
+@@ -1304,22 +1320,27 @@ bool VPXPanorama::_create_image_textures() {
+ 	return true;
+ }
+ 
+-bool VPXPanorama::_sync_cube_target(int p_width, int p_height, bool p_is_jpeg) {
++bool VPXPanorama::_sync_cube_target(int p_width, int p_height, int p_fast_kind) {
+ 	std::unique_lock<std::mutex> lock(cube_barrier_mutex);
+ 	cube_barrier_max_dim = std::max(cube_barrier_max_dim, std::max(p_width, p_height));
+-	if (p_is_jpeg) {
+-		cube_barrier_is_jpeg = true;
++	if (p_fast_kind > 0) {
++		cube_barrier_fast_kind = p_fast_kind;
+ 	}
+ 	cube_barrier_arrived++;
+ 	if (cube_barrier_arrived >= CUBE_FACES) {
+ 		const int cap = (max_extent > 0 && !source_is_hdr) ? std::min(max_size, max_extent) : max_size;
+ 		cube_target = std::min(cube_barrier_max_dim, cap);
+-		if (max_extent > 0 && !source_is_hdr && cube_barrier_is_jpeg && cube_barrier_max_dim > cap) {
+-			int d = 1;
+-			while (d < 8 && (cube_barrier_max_dim + d - 1) / d > cap) {
+-				d *= 2;
++		if (max_extent > 0 && !source_is_hdr && cube_barrier_max_dim > cap) {
++			if (cube_barrier_fast_kind == 1) {
++				int d = 1;
++				while (d < 8 && (cube_barrier_max_dim + d - 1) / d > cap) {
++					d *= 2;
++				}
++				cube_target = std::min((cube_barrier_max_dim + d - 1) / d, cap);
++			} else if (cube_barrier_fast_kind == 2) {
++				const int dc = (cube_barrier_max_dim + 7) / 8;
++				cube_target = (dc <= cap && dc >= std::min(cap / 2, 512)) ? dc : cap;
+ 			}
+-			cube_target = std::min((cube_barrier_max_dim + d - 1) / d, cap);
+ 		}
+ 		cube_barrier_ready = true;
+ 		cube_barrier_cv.notify_all();
+@@ -1604,6 +1625,67 @@ void VPXPanorama::_scatter_row(int p_plane, int p_slot, int p_row, const uint8_t
+ 	}
+ }
+ 
++void VPXPanorama::_scatter_span(int p_plane, int p_slot, int p_x, int p_y, int p_count, const uint8_t *p_src) {
++	if (p_count <= 0) {
++		return;
++	}
++	const int sb = sample_bytes;
++	if (layout == LAYOUT_CUBE) {
++		FaceTemp &temp = face_temps[p_slot][p_plane];
++		if (!temp.pixels.empty()) {
++			memcpy(temp.pixels.data() + ((size_t)p_y * temp.width + p_x) * sb, p_src, (size_t)p_count * sb);
++			return;
++		}
++		LayerStore &store = stores[p_plane][p_slot];
++		memcpy(store.data + ((int64_t)p_y * store.stride + p_x) * sb, p_src, (size_t)p_count * sb);
++		return;
++	}
++	const PlaneGeometry &g = geometry[p_plane];
++	const int w = g.width;
++	const int x_end = p_x + p_count;
++	for (int t = 0; t < tiles; t++) {
++		uint8_t *dst = stores[p_plane][t].data + (int64_t)p_y * g.tile_width * sb;
++		const int start = t * g.core - g.gutter;
++		int c = 0;
++		while (c < g.tile_width) {
++			int s = start + c;
++			int n = 0;
++			if (wrap) {
++				s = ((s % w) + w) % w;
++				n = std::min(g.tile_width - c, w - s);
++				const int ov0 = std::max(s, p_x);
++				const int ov1 = std::min(s + n, x_end);
++				if (ov0 < ov1) {
++					memcpy(dst + (size_t)(c + (ov0 - s)) * sb, p_src + (size_t)(ov0 - p_x) * sb, (size_t)(ov1 - ov0) * sb);
++				}
++			} else if (s < 0) {
++				n = std::min(g.tile_width - c, -s);
++				if (p_x == 0) {
++					for (int i = 0; i < n; i++) {
++						memcpy(dst + (size_t)(c + i) * sb, p_src, sb);
++					}
++				}
++			} else if (s >= w) {
++				n = g.tile_width - c;
++				if (x_end == w) {
++					const uint8_t *edge = p_src + (size_t)(p_count - 1) * sb;
++					for (int i = 0; i < n; i++) {
++						memcpy(dst + (size_t)(c + i) * sb, edge, sb);
++					}
++				}
++			} else {
++				n = std::min(g.tile_width - c, w - s);
++				const int ov0 = std::max(s, p_x);
++				const int ov1 = std::min(s + n, x_end);
++				if (ov0 < ov1) {
++					memcpy(dst + (size_t)(c + (ov0 - s)) * sb, p_src + (size_t)(ov0 - p_x) * sb, (size_t)(ov1 - ov0) * sb);
++				}
++			}
++			c += n;
++		}
++	}
++}
++
+ class PanoramaHdrSink : public VpxHdrSink {
+ public:
+ 	VPXPanorama *owner = nullptr;
+@@ -1621,27 +1703,81 @@ public:
+ 	}
+ };
+ 
+-bool VPXPanorama::_claim_format(bool p_hdr) {
++class PanoramaJxlSink : public VpxJxlSink {
++public:
++	VPXPanorama *owner = nullptr;
++	int slot = 0;
++
++	bool allow_grayscale() const override {
++		return owner->layout != VPXPanorama::LAYOUT_CUBE;
++	}
++
++	VpxJxlDirectPlanes direct_planes() const override {
++		VpxJxlDirectPlanes out;
++		if (owner->layout != VPXPanorama::LAYOUT_CUBE) {
++			return out;
++		}
++		for (int p = 0; p < VPXPanorama::PLANE_COUNT; p++) {
++			if (!owner->face_temps[slot][p].pixels.empty() || slot >= (int)owner->stores[p].size() || owner->stores[p][slot].data == nullptr) {
++				return VpxJxlDirectPlanes();
++			}
++			if (owner->geometry[p].width != owner->geometry[0].width || owner->geometry[p].height != owner->geometry[0].height || owner->stores[p][slot].stride < owner->geometry[0].width) {
++				return VpxJxlDirectPlanes();
++			}
++		}
++		out.sample_bytes = owner->sample_bytes;
++		for (int p = 0; p < VPXPanorama::PLANE_COUNT; p++) {
++			out.plane[p] = owner->stores[p][slot].data;
++			out.stride[p] = owner->stores[p][slot].stride;
++		}
++		return out;
++	}
++
++	String begin(const VpxJxlInfo &p_info, int &r_target_w, int &r_target_h, bool &r_allow_dc_flush) override {
++		return owner->_begin_jxl(slot, p_info, r_target_w, r_target_h, r_allow_dc_flush);
++	}
++
++	void write_u8_span(int p_x, int p_y, int p_count, const uint8_t *p_r, const uint8_t *p_g, const uint8_t *p_b) override {
++		owner->_scatter_span(0, slot, p_x, p_y, p_count, p_r);
++		owner->_scatter_span(1, slot, p_x, p_y, p_count, p_g);
++		owner->_scatter_span(2, slot, p_x, p_y, p_count, p_b);
++	}
++
++	void write_gray_span(int p_x, int p_y, int p_count, const uint8_t *p_y_plane) override {
++		owner->_scatter_span(0, slot, p_x, p_y, p_count, p_y_plane);
++	}
++
++	void write_f16_span(int p_x, int p_y, int p_count, const uint16_t *p_r, const uint16_t *p_g, const uint16_t *p_b) override {
++		owner->_scatter_span(0, slot, p_x, p_y, p_count, reinterpret_cast<const uint8_t *>(p_r));
++		owner->_scatter_span(1, slot, p_x, p_y, p_count, reinterpret_cast<const uint8_t *>(p_g));
++		owner->_scatter_span(2, slot, p_x, p_y, p_count, reinterpret_cast<const uint8_t *>(p_b));
++	}
++};
++
++bool VPXPanorama::_claim_format(int p_sample_bytes, bool p_hdr, int p_transfer, bool p_wide_gamut) {
+ 	bool clash = false;
+ 	{
+ 		std::lock_guard<std::mutex> lock(mutex);
+ 		if (hdr_state < 0) {
+ 			hdr_state = p_hdr ? 1 : 0;
+-			sample_bytes = p_hdr ? 2 : 1;
+-			rgb_planes = rgb_planes || p_hdr;
++			sample_bytes = p_sample_bytes;
++			hdr_content = p_hdr;
++			transfer_function = p_transfer;
++			wide_gamut = p_wide_gamut;
++			rgb_planes = rgb_planes || p_sample_bytes > 1;
+ 		} else {
+-			clash = hdr_state != (p_hdr ? 1 : 0);
++			clash = sample_bytes != p_sample_bytes || hdr_content != p_hdr || transfer_function != p_transfer || wide_gamut != p_wide_gamut;
+ 		}
+ 	}
+ 	if (clash) {
+-		_fail("cube faces mix HDR and SDR images");
++		_fail("cube faces mix incompatible image formats");
+ 	}
+ 	return !clash;
+ }
+ 
+ String VPXPanorama::_begin_hdr(int p_slot, int p_width, int p_height) {
+ 	const bool cube = layout == LAYOUT_CUBE;
+-	if (cube && !_sync_cube_target(p_width, p_height, false)) {
++	if (cube && !_sync_cube_target(p_width, p_height, 0)) {
+ 		return "cancelled";
+ 	}
+ 	if (p_height > max_size || (cube && p_width > max_size)) {
+@@ -1656,8 +1792,108 @@ String VPXPanorama::_begin_hdr(int p_slot, int p_width, int p_height) {
+ 	return String();
+ }
+ 
++String VPXPanorama::_begin_jxl(int p_slot, const VpxJxlInfo &p_info, int &r_target_w, int &r_target_h, bool &r_allow_dc_flush) {
++	if (!_claim_format(p_info.use_half_float ? 2 : 1, p_info.is_hdr, p_info.transfer_function, p_info.is_wide_gamut)) {
++		return "cube faces mix incompatible image formats";
++	}
++	const bool cube = layout == LAYOUT_CUBE;
++	if (cube && !_sync_cube_target(p_info.width, p_info.height, 2)) {
++		return "cancelled";
++	}
++	const int cap = (max_extent > 0 && !p_info.is_hdr) ? std::min(max_size, max_extent) : max_size;
++	const int lim_w = (cube || (max_extent > 0 && !p_info.is_hdr)) ? cap : INT32_MAX;
++	int tw = p_info.width;
++	int th = p_info.height;
++	int denom = 1;
++	bool allow_dc = false;
++	bool downscaled = false;
++	if (cube) {
++		const int target = cube_target > 0 ? cube_target : std::min(p_info.width, cap);
++		tw = std::min(p_info.width, target);
++		th = std::min(p_info.height, target);
++		if (max_extent > 0 && !p_info.is_hdr && (p_info.width > cap || p_info.height > cap)) {
++			downscaled = true;
++			denom = std::max(1, (p_info.width + tw / 2) / std::max(tw, 1));
++			allow_dc = (tw == (p_info.width + 7) / 8 && th == (p_info.height + 7) / 8) || denom >= 2;
++		}
++	} else if (p_info.width > lim_w || p_info.height > cap) {
++		const int dc_w = (p_info.width + 7) / 8;
++		const int dc_h = (p_info.height + 7) / 8;
++		if (max_extent > 0 && !p_info.is_hdr && dc_w <= lim_w && dc_h <= cap && std::max(dc_w, dc_h) >= std::min(cap / 2, 512)) {
++			tw = dc_w;
++			th = dc_h;
++			denom = 8;
++			allow_dc = true;
++			downscaled = true;
++		} else {
++			const double scale = std::min((double)cap / p_info.height, (double)lim_w / p_info.width);
++			tw = std::max(1, (int)std::lround(p_info.width * scale));
++			th = std::max(1, (int)std::lround(p_info.height * scale));
++			denom = std::max(1, (int)std::lround(1.0 / scale));
++			allow_dc = (max_extent > 0 && !p_info.is_hdr && denom >= 2);
++			downscaled = (max_extent > 0 && !p_info.is_hdr);
++		}
++	}
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		rgb_planes = rgb_planes || !p_info.grayscale_fast || cube;
++		source_width = std::max(source_width, p_info.width);
++		source_height = std::max(source_height, p_info.height);
++		if (downscaled) {
++			preview_mode = true;
++		}
++		scale_denom = std::max(scale_denom, denom);
++	}
++	r_target_w = tw;
++	r_target_h = th;
++	r_allow_dc_flush = allow_dc;
++	if (p_info.grayscale_fast) {
++		const int rx[PLANE_COUNT] = { 1, 2, 2 };
++		const int ry[PLANE_COUNT] = { 1, 2, 2 };
++		if (cube) {
++			_prepare_face(p_slot, tw, th, rx, ry);
++		} else {
++			_prepare_tiles(tw, th, rx, ry);
++		}
++		_fill_neutral_chroma(p_slot);
++	} else {
++		const int ones[PLANE_COUNT] = { 1, 1, 1 };
++		if (cube) {
++			_prepare_face(p_slot, tw, th, ones, ones);
++		} else {
++			_prepare_tiles(tw, th, ones, ones);
++		}
++	}
++	return String();
++}
++
++bool VPXPanorama::_decode_jxl(const String &p_path, int p_slot) {
++	const int64_t begin = panorama_usec();
++	PanoramaJxlSink sink;
++	sink.owner = this;
++	sink.slot = p_slot;
++	sink.cancelled = &cancelled;
++	const int hw = (int)std::thread::hardware_concurrency();
++	const int threads = layout == LAYOUT_CUBE ? std::clamp((hw + 3) / 6, 1, 3) : std::clamp(hw, 1, 16);
++	int64_t read = 0;
++	const String failure = vpx_decode_jxl(p_path, sink, threads, &read);
++	read_usec.fetch_add(read);
++	if (!failure.is_empty()) {
++		_fail(p_path.get_file() + ": " + failure);
++		return false;
++	}
++	if (cancelled.load()) {
++		return false;
++	}
++	int64_t elapsed = panorama_usec() - begin - read;
++	int64_t previous = decode_usec.load();
++	while (elapsed > previous && !decode_usec.compare_exchange_weak(previous, elapsed)) {
++	}
++	return true;
++}
++
+ bool VPXPanorama::_decode_hdr(const String &p_path, int p_slot) {
+-	if (!_claim_format(true)) {
++	if (!_claim_format(2, true, 3, false)) {
+ 		return false;
+ 	}
+ 	const int64_t begin = panorama_usec();
+@@ -1688,7 +1924,10 @@ bool VPXPanorama::_decode_file(const String &p_path, int p_slot) {
+ 	if (vpx_is_hdr_path(p_path)) {
+ 		return _decode_hdr(p_path, p_slot);
+ 	}
+-	if (!_claim_format(false)) {
++	if (vpx_is_jxl_path(p_path)) {
++		return _decode_jxl(p_path, p_slot);
++	}
++	if (!_claim_format(1, false, 0, false)) {
+ 		return false;
+ 	}
+ 	const int64_t begin = panorama_usec();
+@@ -1729,7 +1968,7 @@ bool VPXPanorama::_decode_file(const String &p_path, int p_slot) {
+ 		image->convert(Image::FORMAT_RGB8);
+ 		const int orig_w = image->get_width();
+ 		const int orig_h = image->get_height();
+-		if (cube && !_sync_cube_target(orig_w, orig_h, false)) {
++		if (cube && !_sync_cube_target(orig_w, orig_h, 0)) {
+ 			return false;
+ 		}
+ 		int w = orig_w;
+@@ -1804,7 +2043,7 @@ bool VPXPanorama::_decode_file(const String &p_path, int p_slot) {
+ 	}
+ 	jpeg_mem_src(&info, bytes.data(), bytes.size());
+ 	jpeg_read_header(&info, TRUE);
+-	if (cube && !_sync_cube_target((int)info.image_width, (int)info.image_height, true)) {
++	if (cube && !_sync_cube_target((int)info.image_width, (int)info.image_height, 1)) {
+ 		jpeg_destroy_decompress(&info);
+ 		return false;
+ 	}
+@@ -3152,7 +3391,9 @@ Dictionary VPXPanorama::get_info() {
+ 	info["layers"] = layers;
+ 	info["wrap"] = wrap;
+ 	info["rgb"] = rgb_planes;
+-	info["hdr"] = sample_bytes > 1;
++	info["hdr"] = hdr_content;
++	info["transfer_function"] = transfer_function;
++	info["wide_gamut"] = wide_gamut;
+ 	info["scale_denom"] = scale_denom;
+ 	info["preview"] = preview_mode;
+ 	info["source_width"] = source_width > 0 ? source_width : image_width;
+diff --git a/vpx_panorama.h b/vpx_panorama.h
+index 8e0722f..e7be6e5 100644
+--- a/vpx_panorama.h
++++ b/vpx_panorama.h
+@@ -26,10 +26,13 @@ using namespace godot;
+ 
+ class PanoramaPinnedPool;
+ class PanoramaHdrSink;
++class PanoramaJxlSink;
++struct VpxJxlInfo;
+ 
+ class VPXPanorama : public RefCounted {
+ 	GDCLASS(VPXPanorama, RefCounted);
+ 	friend class PanoramaHdrSink;
++	friend class PanoramaJxlSink;
+ 
+ public:
+ 	enum Layout {
+@@ -120,7 +123,7 @@ private:
+ 	int cube_barrier_arrived = 0;
+ 	int cube_barrier_max_dim = 0;
+ 	bool cube_barrier_ready = false;
+-	bool cube_barrier_is_jpeg = false;
++	int cube_barrier_fast_kind = 0;
+ 	String error;
+ 
+ 	int layers = 0;
+@@ -135,6 +138,9 @@ private:
+ 	bool rgb_planes = false;
+ 	int hdr_state = -1;
+ 	int sample_bytes = 1;
++	bool hdr_content = false;
++	int transfer_function = 0;
++	bool wide_gamut = false;
+ 	bool image_path = false;
+ 	PlaneGeometry geometry[PLANE_COUNT];
+ 	std::vector<LayerStore> stores[PLANE_COUNT];
+@@ -194,14 +200,17 @@ private:
+ 	void _decode_tiled();
+ 	void _launch_cube();
+ 	void _decode_face(int p_face);
+-	bool _sync_cube_target(int p_width, int p_height, bool p_is_jpeg);
++	bool _sync_cube_target(int p_width, int p_height, int p_fast_kind);
+ 	void _mark_decoded_now();
+ 	void _finish_worker();
+ 	bool _decode_file(const String &p_path, int p_slot);
+ 	bool _decode_hdr(const String &p_path, int p_slot);
+-	bool _claim_format(bool p_hdr);
++	bool _decode_jxl(const String &p_path, int p_slot);
++	bool _claim_format(int p_sample_bytes, bool p_hdr, int p_transfer, bool p_wide_gamut);
+ 	String _begin_hdr(int p_slot, int p_width, int p_height);
++	String _begin_jxl(int p_slot, const VpxJxlInfo &p_info, int &r_target_w, int &r_target_h, bool &r_allow_dc_flush);
+ 	void _scatter_row(int p_plane, int p_slot, int p_row, const uint8_t *p_src);
++	void _scatter_span(int p_plane, int p_slot, int p_x, int p_y, int p_count, const uint8_t *p_src);
+ 	void _prepare_tiles(int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT]);
+ 	void _prepare_face(int p_slot, int p_width, int p_height, const int p_ratio_x[PLANE_COUNT], const int p_ratio_y[PLANE_COUNT], const int p_pad_stride[PLANE_COUNT] = nullptr, const int p_pad_height[PLANE_COUNT] = nullptr);
+ 	void _allocate_layer_stores(int p_slot, const int p_widths[PLANE_COUNT], const int p_heights[PLANE_COUNT], const int p_strides[PLANE_COUNT], const int p_alloc_heights[PLANE_COUNT]);

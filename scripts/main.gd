@@ -33,6 +33,8 @@ const VOLUME_STEP := 10
 const HMD_POLL_SECONDS := 3.0
 const XR_FALLBACK_ENV := "VPX_XR_FALLBACK"
 const WANT_XR_ENV := "VPX_WANT_XR"
+const XR_HW_ENCODE_ENV := "VPX_XR_HW_ENCODE"
+const XR_HW_ENCODE_AUTO_ENV := "VPX_XR_HW_ENCODE_AUTO"
 const NUMERIC_ACTIONS := {
 	Settings.StickAction.SCREEN_SIZE: ["screen_size", 5.0, 20.0, 140.0, "Screen size", "%.0f°", 1.0],
 	Settings.StickAction.BRIGHTNESS: ["brightness", 0.05, 0.2, 2.0, "Brightness", "%.0f%%", 100.0],
@@ -465,7 +467,7 @@ func _switch_mode() -> void:
 		mirror_mode_button.disabled = true
 	var previous_preference := Settings.prefer_desktop
 	var previous_environment := {}
-	for key in [XR_FALLBACK_ENV, WANT_XR_ENV, DisplayMode.SESSION_ENV]:
+	for key in [XR_FALLBACK_ENV, WANT_XR_ENV, XR_HW_ENCODE_ENV, XR_HW_ENCODE_AUTO_ENV, DisplayMode.SESSION_ENV]:
 		previous_environment[key] = OS.get_environment(key) if OS.has_environment(key) else null
 	OS.set_environment(DisplayMode.SESSION_ENV, JSON.stringify(_mode_session()))
 	Settings.prefer_desktop = not desktop_mode
@@ -477,6 +479,9 @@ func _switch_mode() -> void:
 		OS.set_environment(WANT_XR_ENV, "1")
 	else:
 		OS.unset_environment(WANT_XR_ENV)
+		if OS.has_environment(XR_HW_ENCODE_AUTO_ENV):
+			OS.unset_environment(XR_HW_ENCODE_ENV)
+			OS.unset_environment(XR_HW_ENCODE_AUTO_ENV)
 	var mode := "on" if desktop_mode else "off"
 	if _relaunch(PackedStringArray(["--xr-mode", mode]), "switching to %s" % ("VR" if desktop_mode else "desktop")):
 		return
@@ -544,6 +549,10 @@ func _init_xr() -> bool:
 		try_xr = false
 		Log.info("WiVRn has no headset connected, running in desktop mode")
 	if try_xr and xr_interface.initialize():
+		var runtime_name := active_runtime if not active_runtime.is_empty() else str(xr_interface.get_system_info().get("XRRuntimeName", ""))
+		if not OS.has_environment(XR_HW_ENCODE_ENV) and (runtime_name.containsn("wivrn") or runtime_name.containsn("alvr") or runtime_name.containsn("virtualdesktop") or runtime_name.containsn("steamlink")):
+			OS.set_environment(XR_HW_ENCODE_ENV, "1")
+			OS.set_environment(XR_HW_ENCODE_AUTO_ENV, "1")
 		if DisplayServer.get_name() != "headless" and not Engine.is_embedded_in_editor():
 			get_window().borderless = false
 		get_viewport().use_xr = true
@@ -838,6 +847,7 @@ func _update_video_glide(delta: float) -> void:
 		Settings.angle_yaw = 0.0
 		Settings.angle_pitch = 0.0
 		Settings.angle_roll = 0.0
+		VRFlatGrab.reset_flat_offset()
 		screen.apply_angles()
 		_align_anchor(true, false)
 		if _subtitle_view != null:
@@ -848,9 +858,7 @@ func _update_video_glide(delta: float) -> void:
 
 
 func _screen_off_axis() -> float:
-	var gaze := -camera.global_basis.z
-	var direction := screen.global_position - camera.global_position if Settings.projection == Settings.ProjectionMode.FLAT else -screen.global_basis.z
-	return rad_to_deg(FloatPanel.level(direction).angle_to(FloatPanel.level(gaze)))
+	return VRFlatGrab.screen_off_axis(self)
 
 
 func _level_head(head: Basis) -> Basis:
@@ -1253,7 +1261,7 @@ func _refresh_help() -> void:
 	if gripping:
 		if grab_controller.trigger_held:
 			help_card.show_help("Grip + Trigger", [
-				["Move", "Free drag", ""],
+				["Move", VRFlatGrab.help_move_label(self, true), ""],
 				["Twist", "2D tilt" if Settings.projection == Settings.ProjectionMode.FLAT else "Roll", ""],
 				["A / X", "Level", ""],
 				["◀ ▶", "Prev / next video", ""],
@@ -1261,19 +1269,19 @@ func _refresh_help() -> void:
 			] + format_entries, camera, status)
 		else:
 			help_card.show_help("Grip", [
-				["Move", "Turn, stays level" if Settings.projection != Settings.ProjectionMode.FLAT else "Move screen, level", ""],
+				["Move", VRFlatGrab.help_move_label(self, false), ""],
 				["A / X", "Favourite", "★ on" if Library.is_favorite(_radial_media_path()) else "off"],
 				["◀ ▶", "±5 min", ""],
 				["▲ ▼", action_name(Settings.grip_action), action_value(Settings.grip_action)],
 			] + format_entries + [
-				["+ Trigger", "Free rotate, prev / next", ""],
+				["+ Trigger", VRFlatGrab.help_chord_label(self), ""],
 			], camera, status)
 	else:
 		help_card.show_help("Trigger", [
 			["◀ ▶", "±1 min", ""],
 			["▲ ▼", action_name(Settings.trigger_action), action_value(Settings.trigger_action)],
 		] + format_entries + [
-			["+ Grip", "Free rotate, prev / next", ""],
+			["+ Grip", VRFlatGrab.help_chord_label(self), ""],
 		], camera, status)
 	osd.release()
 	osd.dismiss()
@@ -1470,6 +1478,8 @@ func recenter(reset_spatial := true) -> void:
 	if _subtitle_view != null:
 		_subtitle_view.recenter()
 	panel.place_in_front(camera, MENU_DISTANCE, _panel_follow_view())
+	if reset_spatial:
+		VRFlatGrab.recenter_flat(self)
 	if reset_spatial and absf(Settings.spatial_yaw_offset) > 0.05:
 		reset_spatial_center()
 
@@ -1481,6 +1491,7 @@ func center_screen(allow_recline := true) -> void:
 	_cancel_picture_motion()
 	Settings.angle_yaw = 0.0
 	Settings.angle_pitch = 0.0
+	VRFlatGrab.reset_flat_offset()
 	screen.apply_angles()
 	_align_anchor(allow_recline)
 	if _subtitle_view != null:
@@ -1507,6 +1518,7 @@ func _bake_screen_pose() -> void:
 	Settings.angle_yaw = 0.0
 	Settings.angle_pitch = 0.0
 	Settings.angle_roll = 0.0
+	VRFlatGrab.reset_flat_offset()
 	screen.set_view_yaw(0.0)
 	screen.apply_angles()
 	screen_anchor.global_transform = pose * screen.transform.affine_inverse()
@@ -1521,6 +1533,7 @@ func reset_picture_position() -> void:
 	Settings.angle_yaw = 0.0
 	Settings.angle_pitch = 0.0
 	Settings.angle_roll = 0.0
+	VRFlatGrab.reset_flat_offset()
 	Settings.photo_pan_x = 0.0
 	Settings.photo_pan_y = 0.0
 	Settings.flat_rotation = 0.0
@@ -1631,40 +1644,23 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 			if player.tracks.subtitle_choice >= 0 and player.tracks.subtitle_choice < player.tracks.subtitle_tracks.size():
 				sub_badge = _short_track_label(player.tracks.subtitle_tracks[player.tracks.subtitle_choice], player.tracks.subtitle_choice)
 			var audio_badge := "Muted" if Settings.muted else ("Spatial" if Settings.spatial_audio else "%d%%" % Settings.volume)
-			var play_badge := "Paused" if player.paused else ("%.2g×" % Settings.playback_speed if not is_equal_approx(Settings.playback_speed, 1.0) else "Playing")
+			var play_badge := "Paused" if player.paused else (RadialMenu.format_speed(Settings.playback_speed) if not is_equal_approx(Settings.playback_speed, 1.0) else "Playing")
 			return {
 				"id": "root",
 				"title": "Quick Wheel",
 				"items": [
-					{"id": "recenter", "label": "Recenter", "icon": "recenter", "submenu": "view", "badge": "View"},
+					{"id": "recenter", "label": "Recenter", "icon": "recenter", "submenu": "view", "trigger_opens_submenu": true, "badge": "View"},
 					{"id": "play_pause", "label": "Playback", "icon": "pause" if not player.paused else "play", "submenu": "playback", "trigger_opens_submenu": true, "badge": play_badge, "active": not player.paused and player.playback != null},
 					{"id": "format", "label": "Format", "icon": fmt_icon, "submenu": "format", "trigger_opens_submenu": true, "badge": fmt_badge},
 					{"id": "subtitles", "label": "Subtitles", "icon": "subtitles", "submenu": "subtitles", "trigger_opens_submenu": true, "badge": sub_badge, "active": player.tracks.subtitle_choice >= 0},
 					{"id": "audio_mute", "label": "Audio", "icon": "volume_off" if Settings.muted else "audio", "submenu": "audio", "trigger_opens_submenu": true, "badge": audio_badge, "active": Settings.spatial_audio and not Settings.muted},
 					{"id": "visualizer", "label": "Visuals", "icon": "sparkle", "submenu": "visuals", "trigger_opens_submenu": true, "badge": vis_badge, "active": vis_active},
-					{"id": "favorite", "label": "Favourite", "icon": "star" if is_fav else "star_outline", "submenu": "marks", "active": is_fav, "badge": "On" if is_fav else "Marks"},
+					{"id": "favorite", "label": "Favourite", "icon": "star" if is_fav else "star_outline", "submenu": "marks", "trigger_opens_submenu": true, "active": is_fav, "badge": "On" if is_fav else "Marks"},
 					{"id": "cinema", "label": "Scene", "icon": bg_icons[bg_idx], "submenu": "scene", "trigger_opens_submenu": true, "badge": bg_names[bg_idx], "active": Settings.background != Settings.Background.BLACK},
 				],
 			}
 		"format":
-			var current := Settings.matching_preset()
-			var items: Array = []
-			for i in Settings.FORMAT_PRESETS.size():
-				var label := str(Settings.FORMAT_PRESETS[i][0])
-				items.append({
-					"id": "fmt:%d" % i,
-					"label": label,
-					"icon": FORMAT_ICONS[i] if i < FORMAT_ICONS.size() else "projection",
-					"active": current == i,
-				})
-			items.append({
-				"id": "swap_eyes",
-				"label": "Swap Eyes",
-				"icon": "repeat",
-				"active": Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO,
-			})
-			var fmt_sub := VPXPlayer.format_label(Settings.projection, Settings.stereo)
-			return {"id": "format", "title": "Format", "subtitle": fmt_sub, "items": items}
+			return preload("res://scripts/quick_panel_helpers.gd").build_radial_format_menu(FORMAT_ICONS)
 		"scene":
 			return {
 				"id": "scene",
@@ -1727,7 +1723,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 					{"id": "play_pause", "label": "Pause" if not player.paused else "Play", "icon": "pause" if not player.paused else "play", "active": not player.paused and player.playback != null},
 					{"id": "next_file", "label": "Next", "icon": "next"},
 					{"id": "seek_fwd", "label": "+10 s", "icon": "forward"},
-					{"id": "speed", "label": "Speed", "icon": "speed", "submenu": "speed", "trigger_opens_submenu": true, "badge": "%.2g×" % Settings.playback_speed, "active": not is_equal_approx(Settings.playback_speed, 1.0)},
+					{"id": "speed", "label": "Speed", "icon": "speed", "submenu": "speed", "trigger_opens_submenu": true, "badge": RadialMenu.format_speed(Settings.playback_speed), "active": not is_equal_approx(Settings.playback_speed, 1.0)},
 					{"id": "cycle_end_action", "label": "On End", "icon": "repeat", "badge": end_names[end_idx], "active": end_idx != Settings.EndAction.STOP},
 					{"id": "toggle:shuffle", "label": "Shuffle", "icon": "shuffle", "active": Settings.shuffle, "badge": "On" if Settings.shuffle else "Off"},
 					{"id": "seek_back", "label": "−10 s", "icon": "back"},
@@ -1739,11 +1735,11 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 			for spd: float in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]:
 				items.append({
 					"id": "speed:%.2f" % spd,
-					"label": "%.2g×" % spd,
+					"label": RadialMenu.format_speed(spd),
 					"icon": "speed",
 					"active": is_equal_approx(Settings.playback_speed, spd),
 				})
-			return {"id": "speed", "title": "Speed", "subtitle": "%.2g×" % Settings.playback_speed, "items": items}
+			return {"id": "speed", "title": "Speed", "subtitle": RadialMenu.format_speed(Settings.playback_speed), "items": items}
 		"subtitles":
 			var items: Array = [
 				{"id": "sub:-1", "label": "Off", "icon": "close", "active": player.tracks.subtitle_choice < 0},
@@ -1867,7 +1863,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 					{"id": "loop_ab", "label": "A–B Loop", "icon": "loop", "active": player.loop_a >= 0.0, "badge": loop_badge},
 					{"id": "open_menu", "label": "Full Menu", "icon": "library", "closes": true},
 					{"id": "mark_prev", "label": "Prev Mark", "icon": "prev"},
-					{"id": "open_quick", "label": "Quick Bar", "icon": "tune", "closes": true},
+					{"id": "open_quick", "label": "Quick Panel", "icon": "tune", "closes": true},
 				],
 			}
 		"rate":
@@ -1921,7 +1917,7 @@ func _run_radial_action(action_id: String) -> void:
 		if not player.is_live():
 			var spd := float(action_id.trim_prefix("speed:"))
 			Settings.apply("playback_speed", spd)
-			_show_status("Speed %.2g×" % spd)
+			_show_status("Speed %s" % RadialMenu.format_speed(spd))
 		return
 	if action_id.begins_with("sub:"):
 		var choice := int(action_id.trim_prefix("sub:"))
@@ -1956,9 +1952,9 @@ func _run_radial_action(action_id: String) -> void:
 		"open_menu":
 			ui.show_main()
 			_open_menu()
-		"open_quick":
+		"open_quick", "open_quick_format":
 			_open_menu()
-			ui.open_quick()
+			ui.open_quick(ui.QUICK_FORMAT_TAB if action_id == "open_quick_format" else -1)
 		"play_pause":
 			if player._audio_only_playing():
 				player.toggle_pause()
@@ -2076,7 +2072,7 @@ func _run_radial_action(action_id: String) -> void:
 						next_i = (i + 1) % speeds.size()
 						break
 				Settings.apply("playback_speed", speeds[next_i])
-				_show_status("Speed %.2g×" % speeds[next_i])
+				_show_status("Speed %s" % RadialMenu.format_speed(speeds[next_i]))
 		"audio_mute":
 			Settings.apply("muted", not Settings.muted)
 			_show_status("Muted" if Settings.muted else "Unmuted")
@@ -2237,7 +2233,8 @@ func toggle_menu() -> void:
 	if panel.is_open():
 		panel.close()
 		return
-	var was_visible: bool = panel.visible
+	var was_visible: bool = panel.visible and not panel.closing
+	ui.show_main()
 	panel.open()
 	if not was_visible:
 		panel.place_in_front(camera, MENU_DISTANCE, _panel_follow_view())
@@ -2357,9 +2354,7 @@ func _on_grab_started(controller: XRController3D) -> void:
 		controller.panel_grabbing = true
 		panel_grab_offset = _unscaled_panel_offset(controller)
 		return
-	_begin_drag(controller)
-	drag_active = false
-	_refresh_help()
+	VRFlatGrab.begin_screen_grab(self, controller)
 
 
 func _begin_drag(controller: XRController3D) -> void:
@@ -2485,8 +2480,9 @@ func reset_to_level() -> void:
 func _update_spirit_level() -> void:
 	if level_gauge == null:
 		return
-	var show_pan_tilt: bool = _flat_pan_active() and grab_controller != null and bool(grab_controller.trigger_held)
-	if grab_controller == null or panel_grabbed or (_flat_pan_active() and not show_pan_tilt) or picking or not SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT):
+	var pan_active: bool = _flat_pan_active() and VRFlatGrab.can_pan_uv()
+	var show_pan_tilt: bool = pan_active and grab_controller != null and bool(grab_controller.trigger_held)
+	if grab_controller == null or panel_grabbed or (pan_active and not show_pan_tilt) or picking or not SpiritLevel.applicable(player, Settings.projection == Settings.ProjectionMode.FLAT):
 		level_gauge.dismiss()
 		return
 	level_gauge.present(camera)

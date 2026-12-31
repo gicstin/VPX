@@ -3,9 +3,20 @@ render_mode unshaded, cull_disabled, depth_test_disabled, depth_draw_never, shad
 
 uniform sampler2D subtitle_texture : source_color, filter_linear, repeat_disable;
 uniform float flat_curve = 0.0;
+uniform float flat_rotation = 0.0;
+uniform float quad_y_offset = 0.0;
 
 void vertex()
 {
+	if (abs(flat_rotation) > 0.001)
+	{
+		float rot = radians(flat_rotation);
+		float c = cos(rot);
+		float s = sin(rot);
+		vec2 p = vec2(VERTEX.x, VERTEX.y + quad_y_offset);
+		VERTEX.x = p.x * c + p.y * s;
+		VERTEX.y = -p.x * s + p.y * c;
+	}
 	if (flat_curve > 0.0001)
 	{
 		float radius = 1.0 / flat_curve;

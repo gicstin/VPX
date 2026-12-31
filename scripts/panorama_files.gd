@@ -1,7 +1,7 @@
 extends RefCounted
 
-const IMAGE_EXTENSIONS := ["jpg", "jpeg", "png", "webp", "exr", "hdr"]
-const _IMAGE_EXT_MAP := {"jpg": true, "jpeg": true, "png": true, "webp": true, "exr": true, "hdr": true}
+const IMAGE_EXTENSIONS := ["jpg", "jpeg", "png", "webp", "jxl", "exr", "hdr"]
+const _IMAGE_EXT_MAP := {"jpg": true, "jpeg": true, "png": true, "webp": true, "jxl": true, "exr": true, "hdr": true}
 const HDR_EXTENSIONS := ["exr", "hdr"]
 const CUBE_ORDER := ["right", "left", "up", "down", "front", "back"]
 const FACE_NAMES := {

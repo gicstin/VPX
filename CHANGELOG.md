@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Added
+
+- Native support for JPEG XL (`.jxl`) photos, including high-detail, wide-color, HDR, transparent, and 360° panoramic images, with fast previews, thumbnails, and radio cover art.
+- Automatic picture-based format detection that looks at the image or video itself (not just the filename) to recognize 2D, 3D, 180°, 360°, fisheye, and transparent background videos, and remembers results so files reopen quickly.
+- **2D screen drag** option in VR (default **Flat slide**, or **Orbit**) with **Slide horizontal** and **Slide vertical** controls so you can slide a flat screen sideways or up and down without tilting it toward you; hold Grip + Trigger to angle it when needed, and Recenter or Reset brings it back to center.
+
+### Changed
+
+- Pressing Trigger or Left-click on Quick Wheel **Favourite** and **Recenter** now opens their **Bookmarks & Rating** and **View & Screen** submenus, matching every other submenu slice (holding and releasing still runs the quick action directly, and Grip still opens submenus or steps back).
+- Added format detection details (**Filename**, **VPX thinks**, and **Apply detected**) and the visual **Format Guide** to the main **View → Format** page as well as the Quick Panel, added a **Details** shortcut inside the Quick Wheel **Format** submenu, renamed the Quick Wheel **Quick Bar** button to **Quick Panel**, and clarified the Player Bar Quick Panel tooltip and **Format details…** link.
+- Clarified **Pan zoomed 2D videos with grip** tooltips and VR help prompts so they clearly state when grip pans inside a zoomed video or photo versus moving the screen.
+
+### Fixed
+
+- Automatically switches to software video decoding when graphics-card decoding cannot keep up with smooth playback (including high-resolution videos and wireless VR streaming), remembers your graphics card's limits across videos, keeps the on-screen playback indicator accurate after a switch, and keeps playback audio and video cleanly in sync during the handoff.
+- Fixed subtitles staying unrotated, stretched, or pushed off the frame on rotated flat videos (both flat and curved screens), flipped videos, and the mini player.
+- Fixed Quick Wheel **Quick Panel** and **Format → Details** getting immediately replaced by the main menu when opened while the menu was closed, and updated the Quick Wheel footer hint after navigating with clicks or triggers.
+- Fixed VR flat screen dragging accidentally opening the seek bar or fighting with panel buttons, stopped angled screens from drifting closer or farther away at slide limits, and made **Recenter** and **Reset** cleanly restore both slide position and tilt on flat 2D videos and photos.
+- Fixed format detection getting stuck on `"Analyzing picture…"`, applying video transparency masks to still photos, misclassifying photos shown over music as audio-only, or keeping stale format labels when switching photos over music.
+- Fixed Quick Wheel playback speed labels, badges, subtitles, and status messages showing garbled speed text instead of clean values like `0.5×`–`2×`.
+- Fixed Linux builds for JPEG XL photos so they work smoothly across Linux systems without needing newer system software.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

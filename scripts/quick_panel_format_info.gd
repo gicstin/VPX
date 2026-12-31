@@ -6,7 +6,7 @@ var player: VPXPlayer
 var file_label: Label
 var file_icon: TextureRect
 var name_badge: Label
-var tag_row: HBoxContainer
+var tag_row: HFlowContainer
 var detected_badge: Label
 var reason_label: Label
 var status_badge: Label
@@ -60,8 +60,10 @@ func _ready() -> void:
 	row_a.add_child(key_a)
 
 	name_badge = _pill(row_a)
-	tag_row = HBoxContainer.new()
-	tag_row.add_theme_constant_override("separation", 4)
+	tag_row = HFlowContainer.new()
+	tag_row.add_theme_constant_override("h_separation", 4)
+	tag_row.add_theme_constant_override("v_separation", 4)
+	tag_row.size_flags_horizontal = SIZE_EXPAND_FILL
 	tag_row.size_flags_vertical = SIZE_SHRINK_CENTER
 	row_a.add_child(tag_row)
 
@@ -82,7 +84,8 @@ func _ready() -> void:
 
 	reason_label = Label.new()
 	reason_label.theme_type_variation = &"Hint"
-	reason_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	reason_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	reason_label.size_flags_horizontal = SIZE_EXPAND_FILL
 	reason_label.size_flags_vertical = SIZE_SHRINK_CENTER
 	row_b.add_child(reason_label)
 
@@ -116,7 +119,7 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
-	if player != null and player.opened.is_connected(_on_media_opened):
+	if is_instance_valid(player) and player.opened.is_connected(_on_media_opened):
 		player.opened.disconnect(_on_media_opened)
 	if Settings.changed.is_connected(refresh):
 		Settings.changed.disconnect(refresh)
@@ -129,7 +132,7 @@ func _on_media_opened(_path: String) -> void:
 
 
 func _on_info_updated(path: String) -> void:
-	if player != null and path == player.current_path:
+	if is_instance_valid(player) and path == player.current_path:
 		refresh()
 
 
@@ -262,7 +265,7 @@ func refresh() -> void:
 		last_info = {}
 		return
 	var is_img := player.is_image()
-	var is_audio: bool = bool(player.stream_metadata.get("audio_only", false))
+	var is_audio: bool = not is_img and (bool(player.stream_metadata.get("audio_only", false)) or player._audio_only_playing())
 	var cube_img: bool = is_img and int(player.image_info.get("layout", -1)) == VPXPanorama.LAYOUT_CUBE
 	var probe := int(Library.get_pref(path, VPXPlayer.ALPHA_PROBE_KEY, Settings.AlphaMask.NONE))
 	var saved: Variant = Library.get_pref(path, "format")
@@ -281,7 +284,8 @@ func refresh() -> void:
 		cube_img,
 		is_audio,
 		1 if Settings.swap_eyes else 0,
-		Settings.equirect_fov
+		Settings.equirect_fov,
+		player.detected_content_format
 	)
 	last_info = info
 	file_label.text = path.get_file()
@@ -312,4 +316,5 @@ func refresh() -> void:
 		_style_pill(status_badge, VpxTheme.WARNING, VpxTheme.WARNING)
 	else:
 		_style_pill(status_badge, VpxTheme.ACCENT, VpxTheme.ACCENT)
-	apply_button.disabled = not bool(info["differs"])
+	var analyzing := str(info.get("detected_reason", "")) == "Analyzing picture…"
+	apply_button.disabled = analyzing or not bool(info["differs"])

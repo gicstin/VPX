@@ -94,13 +94,28 @@ func bind_target(target: ShaderMaterial, playback: FFmpegVideoStreamPlayback, cu
 			target.set_shader_parameter("plane_a", playback.get_plane_texture(3, current))
 
 
-func bind_material_now(target: ShaderMaterial, player: VPXPlayer, playback: FFmpegVideoStreamPlayback) -> void:
+func bind_material_now(target: ShaderMaterial, player: VPXPlayer, playback: FFmpegVideoStreamPlayback) -> bool:
 	if target == null or playback == null:
-		return
+		return false
 	var picture: Texture2D = player.get_video_texture() if _rgb else playback.get_plane_texture(1, bound_set)
 	if picture == null:
-		return
+		return false
 	bind_target(target, playback, bound_set, _rgb, picture)
+	return true
+
+
+func _needs_frame_info(same_playback: bool, serial: int, has_mips: bool, cur_fmt: int, hw_flipped := false) -> bool:
+	return not same_playback or _info.is_empty() or _info_serial < 0 or serial <= 2 or (serial >> 6) != (_info_serial >> 6) or has_mips != _has_mips or cur_fmt != _fmt or hw_flipped
+
+
+func _sync_player_decode(player: VPXPlayer, info: Dictionary, same_playback: bool) -> bool:
+	var next_hw := bool(info.get("hardware", false))
+	var flipped := same_playback and next_hw != player.hardware_decoding
+	player.frame_info = info
+	player.hardware_decoding = next_hw
+	if flipped:
+		Log.info("decode switched to %s (%s)" % ["hw" if next_hw else "sw", player.pixel_format_name()])
+	return flipped
 
 
 func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoStreamPlayback, current: int, player: VPXPlayer, material: ShaderMaterial, _probe_mat: ShaderMaterial, glow_materials: Array[ShaderMaterial], glow_owners: Dictionary) -> bool:
@@ -108,10 +123,20 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 	var fstate: Dictionary = playback.get_frame_state()
 	var serial: int = int(fstate.get("serial", playback.get_frame_serial()))
 	var cur_fmt: int = int(fstate.get("format", -1))
-	var need_info := playback != prev_playback or _info.is_empty() or _info_serial < 0 or serial <= 2 or (serial & 63) == 0 or has_mips != _has_mips or cur_fmt != _fmt
+	var state_set: int = int(fstate.get("set", current))
+	var same_playback := playback == prev_playback
+	var hw_flipped := same_playback and fstate.has("hardware") and bool(fstate["hardware"]) != player.hardware_decoding
+	var need_info := _needs_frame_info(same_playback, serial, has_mips, cur_fmt, hw_flipped)
 	var info: Dictionary = playback.get_frame_info() if need_info else _info
+	if need_info and fstate.has("format"):
+		var sfmt := int(fstate["format"])
+		info["format"] = sfmt
+		info["semiplanar"] = sfmt == 3 or sfmt == 6
+		info["has_alpha"] = sfmt == 2
+		if fstate.has("hardware"):
+			info["hardware"] = bool(fstate["hardware"])
 	var rgb := int(info.get("format", -1)) == 0
-	var chroma := playback.get_plane_texture(1, current)
+	var chroma := playback.get_plane_texture(1, state_set)
 	var picture: Texture2D = player.get_video_texture() if rgb else chroma
 	if picture == null:
 		return false
@@ -119,6 +144,7 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 	if need_info:
 		_info_serial = serial
 		_fmt = int(info.get("format", cur_fmt))
+		_sync_player_decode(player, info, same_playback)
 		var semi := bool(info.get("semiplanar", false))
 		var next_alpha := bool(info.get("has_alpha", false))
 		var scale := float(info.get("sample_scale", 1.0))
@@ -129,7 +155,7 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 		var cloc := int(info.get("chroma_location", 0))
 		var w := int(info.get("width", 0))
 		var h := int(info.get("height", 0))
-		if playback != prev_playback or rgb != _rgb or semi != _semi or next_alpha != has_alpha or scale != _scale or spc != _spc or trc != _trc or pri != _pri or rng != _rng or cloc != _cloc or w != _w or h != _h or has_mips != _has_mips:
+		if not same_playback or rgb != _rgb or semi != _semi or next_alpha != has_alpha or scale != _scale or spc != _spc or trc != _trc or pri != _pri or rng != _rng or cloc != _cloc or w != _w or h != _h or has_mips != _has_mips:
 			alpha_changed = next_alpha != has_alpha
 			_rgb = rgb
 			_semi = semi
@@ -146,12 +172,12 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 			_chroma_alpha = false if rgb else RenderingServer.texture_get_format(chroma.get_rid()) == Image.FORMAT_LA8
 			_info = info
 			_fmt_gen += 1
-	bound_set = current
-	bind_target(material, playback, current, rgb, picture)
+	bound_set = state_set
+	bind_target(material, playback, state_set, rgb, picture)
 	for gmat in glow_materials:
 		var owner: Variant = glow_owners.get(gmat, null)
 		if owner == null or (owner is Node and is_instance_valid(owner) and bool(owner.get("visible"))):
-			bind_target(gmat, playback, current, rgb, picture)
+			bind_target(gmat, playback, state_set, rgb, picture)
 	return alpha_changed
 
 

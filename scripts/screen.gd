@@ -50,10 +50,7 @@ var _probe: Node
 var probe: Node:
 	get:
 		if _probe == null:
-			_probe = load("res://scripts/alpha_probe.gd").new()
-			_probe.player = player
-			_probe.detected.connect(player.apply_probe)
-			add_child(_probe)
+			_probe = load("res://scripts/content_format_probe.gd").attach(self, player)
 		return _probe
 var bound_playback: FFmpegVideoStreamPlayback
 var bound_serial := -1
@@ -124,7 +121,7 @@ func _sync_video_frame(playback: FFmpegVideoStreamPlayback, serial: int, track_c
 	refreshes_since_frame = 0
 	var current_set: int = playback.get_current_set()
 	_bind_frame(playback, current_set)
-	_track_video_frame(playback, playback.get_frame_time_msec(current_set))
+	_track_video_frame(playback, playback.get_frame_time_msec(_binder.bound_set))
 	bound_playback = playback
 	bound_serial = serial
 	material.set_shader_parameter("frame_seed", float(bound_serial % 997) * 0.618)
@@ -145,6 +142,8 @@ func _process(delta: float) -> void:
 		visible = true
 		if bound_image != player.image:
 			_bind_image(player.image, player.image_info)
+		if player.probe_wanted or _probe != null:
+			probe.tick(delta, bound_image != null)
 		return
 	if bound_image != null and _unbind_image():
 		refresh()
@@ -168,6 +167,8 @@ func _unbind_image() -> bool:
 	material.set_shader_parameter("picture_source", 0)
 	for param in PICTURE_TILE_PARAMS + PICTURE_CUBE_PARAMS:
 		material.set_shader_parameter(param, null)
+	if _probe != null and _probe.has_method("_clear_live_textures"):
+		_probe._clear_live_textures()
 	return true
 
 
@@ -358,9 +359,10 @@ func set_view_yaw(yaw: float) -> void:
 
 
 func _place() -> void:
-	var rotation_basis := Basis(Vector3.UP, view_yaw) * Basis.from_euler(Vector3(deg_to_rad(Settings.angle_pitch), deg_to_rad(Settings.angle_yaw), deg_to_rad(Settings.angle_roll)))
+	var view_basis := Basis(Vector3.UP, view_yaw)
+	var rotation_basis := view_basis * Basis.from_euler(Vector3(deg_to_rad(Settings.angle_pitch), deg_to_rad(Settings.angle_yaw), deg_to_rad(Settings.angle_roll)))
 	basis = rotation_basis
-	position = rotation_basis * Vector3(0, 0, -Settings.SCREEN_DISTANCE) if Settings.projection == Settings.ProjectionMode.FLAT else (get_parent().to_local(view_origin.global_position) if is_instance_valid(view_origin) else Vector3.ZERO)
+	position = (rotation_basis * Vector3(0, 0, -Settings.SCREEN_DISTANCE) + (Vector3.ZERO if flat_desktop else view_basis * Vector3(Settings.flat_offset_x, Settings.flat_offset_y, Settings.flat_offset_z))) if Settings.projection == Settings.ProjectionMode.FLAT else (get_parent().to_local(view_origin.global_position) if is_instance_valid(view_origin) else Vector3.ZERO)
 
 
 func _update_flat_quad() -> void:
@@ -409,8 +411,8 @@ func _unbind_video() -> void:
 	_binder.reset(mats + glow_materials)
 
 
-func bind_material_now(target: ShaderMaterial) -> void:
-	_binder.bind_material_now(target, player, bound_playback)
+func bind_material_now(target: ShaderMaterial) -> bool:
+	return _binder.bind_material_now(target, player, bound_playback)
 
 
 func _bind_frame(playback: FFmpegVideoStreamPlayback, current: int) -> void:
@@ -434,8 +436,8 @@ func _bind_image(image: VPXPanorama, info: Dictionary) -> void:
 	material.set_shader_parameter("rgb_planes", bool(info["rgb"]))
 	material.set_shader_parameter("color_matrix", 0)
 	material.set_shader_parameter("full_range", true)
-	material.set_shader_parameter("transfer_function", TRANSFER_SCENE_LINEAR if info.get("hdr", false) else 0)
-	material.set_shader_parameter("wide_gamut", false)
+	material.set_shader_parameter("transfer_function", int(info.get("transfer_function", TRANSFER_SCENE_LINEAR if info.get("hdr", false) else 0)))
+	material.set_shader_parameter("wide_gamut", bool(info.get("wide_gamut", false)))
 	refresh()
 
 

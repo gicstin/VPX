@@ -384,6 +384,8 @@ static func refresh(card: Variant) -> void:
 			length = mi.duration_text(duration)
 		elif image and _hdr_ext_map.has(ext):
 			length = ext.to_upper()
+		elif image and bool(info.get("hdr", false)):
+			length = "HDR"
 	var status := "%s left" % mi.duration_text(maxf(duration - resume_at, 0.0)) if (not dir_folder and resume_at > 0.0 and duration > 0.0) else ""
 	if not card.is_dir:
 		_sync_watched_badge(card, prefs, has_prefs, image, is_audio)

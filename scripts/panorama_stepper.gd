@@ -287,7 +287,7 @@ static func neighbor_images(ui: Control, path: String, direction: int, rapid: bo
 				cover_queue.append(folder)
 				continue
 			neighbor = ui.folder_covers[folder].get("cover", "")
-		if not neighbor.is_empty() and neighbor != path and PanoramaFiles.is_image(neighbor) and neighbor.get_extension().to_lower() not in PanoramaFiles.HDR_EXTENSIONS and neighbor not in neighbors:
+		if not neighbor.is_empty() and neighbor != path and PanoramaFiles.is_image(neighbor) and neighbor.get_extension().to_lower() not in PanoramaFiles.HDR_EXTENSIONS and not (neighbor.get_extension().to_lower() == "jxl" and bool(MediaInfo.cached(neighbor).get("hdr", false))) and neighbor not in neighbors:
 			neighbors.append(neighbor)
 	for probe_entry in cover_probes:
 		if probe_entry.ends_with("/"):

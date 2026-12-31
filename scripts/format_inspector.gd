@@ -1,7 +1,7 @@
 extends RefCounted
 
 const FormatDetector := preload("res://scripts/format_detector.gd")
-const IMAGE_EXTENSIONS := ["jpg", "jpeg", "png", "webp", "exr", "hdr"]
+const IMAGE_EXTENSIONS := ["jpg", "jpeg", "png", "webp", "jxl", "exr", "hdr"]
 
 
 static func format_name(projection: int, stereo: int, fov := 180.0, alpha := 0) -> String:
@@ -146,7 +146,8 @@ static func inspect(
 	cube_image := false,
 	audio_only := false,
 	active_swap := -1,
-	active_equirect_fov := -1.0
+	active_equirect_fov := -1.0,
+	content_probe: Dictionary = {}
 ) -> Dictionary:
 	var tags := _merged_tags(path, title)
 	var tag_chips: Array[String] = []
@@ -164,11 +165,23 @@ static func inspect(
 	var det_eq_fov := 180.0
 	var det_swap := false
 	var det_reason := "Default (2D)"
-	if audio_only:
+	if audio_only and not image_mode:
 		det_reason = "Audio only"
 	elif cube_image:
 		det_proj = Settings.ProjectionMode.EQUIRECT_360
 		det_reason = "Cubemap image"
+	elif not content_probe.is_empty():
+		det_proj = int(content_probe.get("projection", Settings.ProjectionMode.FLAT))
+		det_stereo = int(content_probe.get("stereo", Settings.Stereo.MONO))
+		det_alpha = Settings.AlphaMask.NONE if image_mode else int(content_probe.get("alpha_mask", Settings.AlphaMask.NONE))
+		if det_alpha not in [Settings.AlphaMask.NONE, Settings.AlphaMask.PACKED_CORNERS, Settings.AlphaMask.STACKED_BELOW]:
+			det_alpha = Settings.AlphaMask.NONE
+		var cp_fov := float(content_probe.get("fisheye_fov", 180.0))
+		det_fov = cp_fov if cp_fov > 0.0 else 180.0
+		var cp_eq := float(content_probe.get("equirect_fov", 180.0))
+		det_eq_fov = cp_eq if cp_eq > 0.0 else 180.0
+		det_swap = bool(content_probe.get("swap_eyes", false)) if det_stereo != Settings.Stereo.MONO else false
+		det_reason = str(content_probe.get("reason", "Picture geometry"))
 	else:
 		var guess := FormatDetector.guess_format(path, aspect, effective_meta, title)
 		det_alpha = Settings.AlphaMask.NONE if image_mode else (Settings.AlphaMask.PACKED_CORNERS if guess["alpha"] else safe_probe)

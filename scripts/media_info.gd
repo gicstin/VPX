@@ -405,10 +405,14 @@ func _probe_job(job: Dictionary) -> Dictionary:
 			result["cube_source"] = source
 			result["face_size"] = PanoramaFiles.probe_size(source)
 		var extension := path.get_extension().to_lower()
-		if extension in ["jpg", "jpeg"] or extension in PanoramaFiles.HDR_EXTENSIONS:
-			var size := PanoramaFiles.probe_size(path)
+		if extension in ["jpg", "jpeg", "jxl"] or extension in PanoramaFiles.HDR_EXTENSIONS:
+			var probed: Dictionary = VPXPanorama.probe(path)
+			var size := Vector2i(int(probed.get("width", 0)), int(probed.get("height", 0)))
 			if size.x > 0 and size.y > 0:
-				result["data"] = {"streams": [{"width": size.x, "height": size.y, "codec_name": "jpeg" if extension in ["jpg", "jpeg"] else extension, "avg_frame_rate": "0/1"}]}
+				var stream_info := {"width": size.x, "height": size.y, "codec_name": "jpeg" if extension in ["jpg", "jpeg"] else extension, "avg_frame_rate": "0/1"}
+				if bool(probed.get("hdr", false)):
+					stream_info["hdr"] = true
+				result["data"] = {"streams": [stream_info]}
 				return result
 	if MediaProbeNative.available():
 		result["data"] = MediaProbeNative.probe(path)
@@ -475,6 +479,8 @@ func _finish_probe(result: Dictionary) -> void:
 		"duration": 0.0 if PanoramaFiles.is_image(path) else _parse_duration(data),
 		"created": Time.get_unix_time_from_system(),
 	}
+	if bool(stream.get("hdr", false)):
+		entry["hdr"] = true
 	if entry["width"] <= 0 or entry["height"] <= 0:
 		_store_failure(path, "no picture size")
 		return

@@ -238,6 +238,13 @@ vec3 video_to_linear(vec3 rgb_gamma)
 			linear = bt2020_to_bt709_soft(linear);
 		return tonemap_hdr(linear);
 	}
+	if (transfer_function == 4)
+	{
+		linear = max(rgb_gamma, vec3(0.0));
+		if (wide_gamut)
+			linear = bt2020_to_bt709_soft(linear);
+		return linear;
+	}
 	linear = srgb_to_linear(rgb_gamma);
 	if (wide_gamut)
 		linear = bt2020_to_bt709_soft(linear);

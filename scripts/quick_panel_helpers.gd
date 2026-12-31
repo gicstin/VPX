@@ -41,7 +41,7 @@ static func sync_panel(qp: Control) -> void:
 	for row in qp.flat_rows:
 		row.visible = flat
 	for row in qp.vr_flat_rows:
-		row.visible = flat and vr
+		row.visible = flat and vr and (not bool(row.get_meta("video_only", false)) or not qp.player.is_image())
 	for row in qp.immersive_rows:
 		row.visible = not flat
 	for row in qp.vr_immersive_rows:
@@ -50,7 +50,7 @@ static func sync_panel(qp: Control) -> void:
 		row.visible = vr
 	if qp.screen_hint != null:
 		qp.screen_hint.visible = not flat
-	var hdr: bool = qp.player.is_image() and qp.player.current_path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	var hdr: bool = qp.player.is_image() and (bool(qp.player.image_info.get("hdr", false)) or qp.player.current_path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS)
 	for row in qp.hdr_rows:
 		row.visible = hdr
 	if qp.format_grid != null:
@@ -421,3 +421,63 @@ static func style_header(qp: Control) -> void:
 			btn.custom_minimum_size = Vector2(hit, hit)
 			btn.add_theme_stylebox_override("normal", VpxTheme.flat(VpxTheme.TRANSPARENT, r, 6, tv))
 			btn.add_theme_stylebox_override("hover", VpxTheme.hover(VpxTheme.RAISED, r, 6, tv))
+
+
+static func mount_main_format_cards(ui: Control) -> void:
+	var fmt_page := ui.pages.get_node_or_null("Format") as VBoxContainer
+	if fmt_page == null:
+		return
+	var info: PanelContainer = preload("res://scripts/quick_panel_format_info.gd").new()
+	info.setup(ui.player)
+	fmt_page.add_child(info)
+	fmt_page.move_child(info, 0)
+	ui.set_meta("_main_format_info", info)
+	var guide: PanelContainer = preload("res://scripts/format_guide_card.gd").new()
+	fmt_page.add_child(guide)
+	fmt_page.move_child(guide, ui.preset_grid.get_index() + 1)
+	ui.set_meta("_main_format_guide", guide)
+	for i in mini(ui.preset_buttons.size(), Settings.FORMAT_PRESETS.size()):
+		var proj := int(Settings.FORMAT_PRESETS[i][1])
+		var stereo := int(Settings.FORMAT_PRESETS[i][2])
+		ui.preset_buttons[i].mouse_entered.connect(func() -> void: guide.preview_format(proj, stereo))
+		ui.preset_buttons[i].mouse_exited.connect(guide.clear_preview)
+
+
+static func sync_main_format_cards(ui: Control, profile_changed := false) -> void:
+	var info: Variant = ui.get_meta("_main_format_info", null)
+	if is_instance_valid(info):
+		if profile_changed:
+			info.refresh_profile()
+		else:
+			info.refresh()
+	var guide: Variant = ui.get_meta("_main_format_guide", null)
+	if is_instance_valid(guide):
+		if profile_changed:
+			guide.refresh_profile()
+		else:
+			guide.refresh()
+
+
+static func build_radial_format_menu(format_icons: Array) -> Dictionary:
+	var current := Settings.matching_preset()
+	var items: Array = []
+	for i in Settings.FORMAT_PRESETS.size():
+		items.append({
+			"id": "fmt:%d" % i,
+			"label": str(Settings.FORMAT_PRESETS[i][0]),
+			"icon": format_icons[i] if i < format_icons.size() else "projection",
+			"active": current == i,
+		})
+	items.append({
+		"id": "swap_eyes",
+		"label": "Swap Eyes",
+		"icon": "repeat",
+		"active": Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO,
+	})
+	items.append({
+		"id": "open_quick_format",
+		"label": "Details",
+		"icon": "tune",
+		"closes": true,
+	})
+	return {"id": "format", "title": "Format", "subtitle": VPXPlayer.format_label(Settings.projection, Settings.stereo), "items": items}

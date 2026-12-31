@@ -183,7 +183,9 @@ static func on_ui_opened(ui: Node) -> void:
 	ui.call("_sync")
 	ui.call("_refresh_rename")
 	ui.call("_refresh_cards")
-	ui.call("show_main")
+	var q: Variant = ui.get("_quick")
+	if not (is_instance_valid(q) and q.visible):
+		ui.call("show_main")
 	if _al(&"Settings").rail_collapsed:
 		ui.set("rail_open", false)
 		ui.set("rail_suppressed", false)

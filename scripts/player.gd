@@ -30,6 +30,7 @@ const PanoramaFiles := preload("res://scripts/panorama_files.gd")
 const PanoramaCache := preload("res://scripts/panorama_cache.gd")
 const MediaTracks := preload("res://scripts/media_tracks.gd")
 const FormatDetector := preload("res://scripts/format_detector.gd")
+const ContentFormatProbe := preload("res://scripts/content_format_probe.gd")
 
 var current_path := ""
 var music_path := ""
@@ -86,6 +87,7 @@ var sleep_armed := -1
 var content_rotation := Basis.IDENTITY
 var cube_padding := 0.0
 var stream_metadata := {}
+var detected_content_format := {}
 var source_title := ""
 var _auto_crop: Node
 var auto_crop: Node:
@@ -265,36 +267,12 @@ static func resolution_label(width: int, height: int) -> String:
 	return "%dp" % height
 
 
-func detect_format(path: String) -> void:
-	var format := FormatDetector.guess_format(path, aspect_ratio(), stream_metadata if not is_image() else {}, source_title)
-	var alpha := Settings.AlphaMask.NONE if is_image() else (Settings.AlphaMask.PACKED_CORNERS if format["alpha"] else int(Library.get_pref(path, ALPHA_PROBE_KEY, Settings.AlphaMask.NONE)))
-	if alpha not in [Settings.AlphaMask.NONE, Settings.AlphaMask.PACKED_CORNERS, Settings.AlphaMask.STACKED_BELOW]:
-		alpha = Settings.AlphaMask.NONE
-	if not format["tagged"] and alpha == Settings.AlphaMask.NONE and Settings.restore_session_format():
-		var detecting: bool = Settings.detecting
-		Settings.detecting = true
-		Settings.apply("alpha_mask", Settings.AlphaMask.NONE)
-		Settings.detecting = detecting
-		probe_wanted = true
-		return
-	if alpha == Settings.AlphaMask.STACKED_BELOW:
-		format = FormatDetector.guess_format(path, aspect_ratio() * 2.0, stream_metadata if not is_image() else {}, source_title)
-	elif alpha == Settings.AlphaMask.PACKED_CORNERS and not format["tagged"]:
-		format["projection"] = Settings.ProjectionMode.FISHEYE
-		format["stereo"] = Settings.Stereo.SIDE_BY_SIDE
-	var was_detecting := Settings.detecting
-	Settings.detecting = true
-	Settings.apply("projection", format["projection"])
-	Settings.apply("stereo", format["stereo"])
-	Settings.apply("swap_eyes", format["swap"])
-	Settings.apply("fisheye_fov", format["fov"] if format["fov"] > 0.0 else 180.0)
-	Settings.apply("equirect_fov", format["equirect_fov"] if format["equirect_fov"] > 0.0 else 180.0)
-	Settings.apply("alpha_mask", alpha)
-	Settings.detecting = was_detecting
-	probe_wanted = alpha == Settings.AlphaMask.NONE
-	Log.info("detected format: projection %d stereo %d fov %.0f alpha %d aspect %.2f" % [Settings.projection, Settings.stereo, Settings.fisheye_fov, alpha, aspect_ratio()])
-	if format["unsupported_stereo"]:
-		Log.warn("unsupported stereo packing in %s" % path.get_file())
+func detect_format(path: String, apply_settings := true) -> void:
+	ContentFormatProbe.apply_initial(self, path, apply_settings)
+
+
+func apply_content_probe(serial: int, path: String, verdict: Dictionary) -> void:
+	ContentFormatProbe.apply_verdict(self, serial, path, verdict)
 
 
 func apply_probe(mode: int) -> void:
@@ -548,10 +526,11 @@ func _open_source(path: String, options: Dictionary, serial: int) -> bool:
 		var length_label := "live" if is_live() else "%.1f s" % get_stream_length()
 		Log.info("audio-only %s (%s)" % [path.get_file(), "%s, %s" % [codec, length_label] if not codec.is_empty() else length_label])
 	elif Settings.restore_format(path):
+		detect_format(path, false)
 		Log.info("restored saved format for %s" % path.get_file())
-	elif Settings.auto_detect:
+	else:
 		Settings.detecting = true
-		detect_format(path)
+		detect_format(path, Settings.auto_detect)
 		Settings.detecting = false
 	_request_auto_crop()
 	var resume := Settings.resume_position(path) if not _is_audio_item(path) and not bool(stream_metadata.get("audio_only", false)) else 0.0
@@ -690,9 +669,11 @@ func _update_auto_crop_state() -> void:
 	var key := "%s %d %d %s" % [Settings.auto_crop, Settings.stereo, Settings.projection, current_path]
 	if key == auto_crop_key:
 		return
+	if Settings.detecting:
+		return
 	var path_changed := not auto_crop_key.ends_with(current_path)
 	auto_crop_key = key
-	if path_changed or Settings.detecting or current_path.is_empty() or is_image() or playback == null:
+	if path_changed or current_path.is_empty() or is_image() or playback == null:
 		return
 	if not Settings.auto_crop or Settings.projection != Settings.ProjectionMode.FLAT:
 		clear_auto_crop()
@@ -1126,6 +1107,10 @@ func close_image() -> void:
 	current_path = music_path
 	music_path = ""
 	_close_image()
+	detected_content_format = {}
+	probe_wanted = false
+	for meta_key in ["content_fp", "content_binary_meta"]:
+		if has_meta(meta_key): remove_meta(meta_key)
 	Settings.format_path = current_path
 	Settings.clear_view_adjust()
 	Settings.detecting = true
@@ -1304,10 +1289,10 @@ func _apply_image_format(path: String) -> void:
 		Settings.detecting = false
 		return
 	if Settings.restore_format(path):
+		detect_format(path, false)
 		Log.info("restored saved format for %s" % path.get_file())
 		return
-	if Settings.auto_detect:
-		detect_format(path)
+	detect_format(path, Settings.auto_detect)
 
 
 func _discard_loader() -> void:

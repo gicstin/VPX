@@ -682,7 +682,7 @@ func _on_button_pressed(name: String) -> void:
 				radial_triggered.emit()
 				pulse(PULSE_LIGHT)
 				return
-			if not picking and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
+			if not picking and not grip_held and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
 				var handle_hit: Dictionary = panel.hit_resize_handle(global_position, aim_direction())
 				if handle_hit.get("ok", false):
 					_claim()
@@ -699,7 +699,8 @@ func _on_button_pressed(name: String) -> void:
 			if picking:
 				pick_triggered.emit()
 				return
-			_push_button(last_uv, true)
+			if not grip_held:
+				_push_button(last_uv, true)
 			trigger_held_changed.emit(true)
 		"grip_click":
 			if resizing_panel:
@@ -712,7 +713,7 @@ func _on_button_pressed(name: String) -> void:
 				radial_gripped.emit()
 				pulse(PULSE_LIGHT)
 				return
-			if not picking and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
+			if not picking and not trigger_held and panel != null and panel.is_open() and panel.has_method("hit_resize_handle") and int(panel.get("handle_active")) == 0:
 				var handle_hit: Dictionary = panel.hit_resize_handle(global_position, aim_direction())
 				if handle_hit.get("ok", false):
 					_claim()

@@ -374,9 +374,8 @@ func _build_screen(page: VBoxContainer) -> void:
 	screen_hint = Rows.hint(rows, "Size, curve, rotation and mirror apply to flat videos. Saved per video.")
 	var view := Rows.section(page, "View")
 	Rows.stepper(view, "Edge fade", &"edge_fade", 0.0, 0.4, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%"})
-	var pan_row := Rows.toggle(view, "Pan zoomed 2D videos with grip", &"flat_video_pan")
-	Tooltips.set_text(pan_row, "Above 1× zoom, grip pans inside the 2D video. At 1× zoom, grip moves the screen.")
-	vr_flat_rows.append(pan_row)
+	vr_flat_rows.append(Rows.flat_move_choice(view))
+	vr_flat_rows.append(Rows.flat_pan_toggle(view))
 	vr_only_rows.append(Rows.toggle(view, "Lock horizon", &"lock_horizon"))
 	vr_immersive_rows.append(Rows.stepper(view, "Look-around boost", &"look_gain", 1.0, 2.5, 0.25, {"decimals": 2, "suffix": "×", "resettable": true}))
 	vr_only_rows.append(Rows.toggle(view, "Recenter when opening media", &"face_on_open"))
@@ -440,7 +439,7 @@ func _build_format(page: VBoxContainer) -> void:
 		_preset_buttons.append(button)
 	page.add_child(format_guide)
 	Rows.toggle(rows, "Swap eyes", &"swap_eyes")
-	Rows.toggle(rows, "Detect format from file name", &"auto_detect")
+	Rows.toggle(rows, "Auto-detect format", &"auto_detect")
 	Rows.view_adjust(page)
 
 

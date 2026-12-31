@@ -154,7 +154,8 @@ func _start_load(path: String) -> void:
 		return
 	loader = next_loader
 	loading_path = path
-	is_hdr = sources[0].get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	var first_ext := sources[0].get_extension().to_lower()
+	is_hdr = first_ext in PanoramaFiles.HDR_EXTENSIONS or (first_ext == "jxl" and bool(MediaInfo.cached(sources[0]).get("hdr", false)))
 	_set_status("Loading…")
 
 
@@ -200,8 +201,8 @@ func _bind_image(panorama: VPXPanorama, info: Dictionary) -> void:
 	scene_material.set_shader_parameter("rgb_planes", bool(info["rgb"]))
 	scene_material.set_shader_parameter("color_matrix", 0)
 	scene_material.set_shader_parameter("full_range", true)
-	scene_material.set_shader_parameter("transfer_function", TRANSFER_SCENE_LINEAR if info.get("hdr", false) else 0)
-	scene_material.set_shader_parameter("wide_gamut", false)
+	scene_material.set_shader_parameter("transfer_function", int(info.get("transfer_function", TRANSFER_SCENE_LINEAR if info.get("hdr", false) else 0)))
+	scene_material.set_shader_parameter("wide_gamut", bool(info.get("wide_gamut", false)))
 	scene_material.set_shader_parameter("hdr_exposure", pow(2.0, float(Settings.scene_panorama_exposure)))
 
 

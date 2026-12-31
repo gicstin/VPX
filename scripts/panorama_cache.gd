@@ -77,6 +77,10 @@ func open_image(player: Node, path: String, keep_music: bool, source_info: Dicti
 		player.music_path = ""
 		stop_stream(player, false)
 	player.probe_wanted = false
+	player.detected_content_format = {}
+	for meta_key in ["content_fp", "content_binary_meta"]:
+		if player.has_meta(meta_key):
+			player.remove_meta(meta_key)
 	_abort_upgrade(player)
 	if player.image != null and not player.image_path.is_empty() and player.image_path != path:
 		_stash_current(player)
@@ -210,7 +214,8 @@ func start_loader(player: Node, path: String, info: Dictionary, prefer_preview: 
 			var size: Vector2i = info.get("size", Vector2i.ZERO)
 			var format := FormatDetector.guess_format(path, float(size.x) / float(size.y) if size.y > 0 else 0.0)
 			wraps = format["projection"] == Settings.ProjectionMode.EQUIRECT_360 and format["stereo"] == Settings.Stereo.MONO
-	var is_hdr := path.get_extension().to_lower() in PanoramaFiles.HDR_EXTENSIONS
+	var ext := path.get_extension().to_lower()
+	var is_hdr := ext in PanoramaFiles.HDR_EXTENSIONS or (ext == "jxl" and bool(MediaInfo.cached(path).get("hdr", false)))
 	var max_extent := 0
 	if prefer_preview and not is_hdr:
 		max_extent = PREVIEW_CUBE_EXTENT if use_cube else PREVIEW_TILED_EXTENT
@@ -432,6 +437,11 @@ func close_image(player: Node) -> void:
 	player.image = null
 	player.image_path = ""
 	player.image_info = {}
+	player.detected_content_format = {}
+	player.probe_wanted = false
+	for meta_key in ["content_fp", "content_binary_meta"]:
+		if player.has_meta(meta_key):
+			player.remove_meta(meta_key)
 
 
 func is_ready_cached(player: Node, path: String) -> bool:
@@ -448,9 +458,13 @@ static func reset_stream_state(player: Node) -> void:
 	player.clear_loop()
 	player.frame_info = {}
 	player.stream_metadata = {}
+	player.detected_content_format = {}
 	player.video_fps = 0.0
 	player.hardware_decoding = false
 	player.probe_wanted = false
+	for meta_key in ["content_fp", "content_binary_meta"]:
+		if player.has_meta(meta_key):
+			player.remove_meta(meta_key)
 
 
 static func stop_stream(player: Node, clear_title := true) -> void:

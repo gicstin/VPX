@@ -48,6 +48,10 @@ func _reset_flat(main: Node, settings: Node) -> void:
 	settings.flat_rotation = 0.0
 	settings.flat_flip_h = false
 	settings.flat_flip_v = false
+	settings.flat_move_mode = settings.FlatMoveMode.SLIDE
+	settings.flat_offset_x = 0.0
+	settings.flat_offset_y = 0.0
+	settings.flat_offset_z = 0.0
 	settings.angle_yaw = 0.0
 	settings.angle_pitch = 0.0
 	settings.angle_roll = 0.0
@@ -64,6 +68,7 @@ func _reset_flat(main: Node, settings: Node) -> void:
 func _test_pan_fallback_and_local_coords(main: Node, ctrl: XRController3D, settings: Node) -> void:
 	_reset_flat(main, settings)
 	settings.flat_video_pan = true
+	settings.flat_move_mode = settings.FlatMoveMode.ORBIT
 	check(is_zero_approx(settings.flat_pan_limit(false)), "flat_pan_limit(false) stays 0.0 at 1.0x zoom")
 	ctrl.grip_held = true
 	ctrl.trigger_held = false
@@ -73,8 +78,18 @@ func _test_pan_fallback_and_local_coords(main: Node, ctrl: XRController3D, setti
 	main._update_grab(1.0 / 90.0)
 	_aim(ctrl, 14.0, 8.0)
 	main._update_grab(1.0 / 90.0)
-	check(settings.angle_yaw < -8.0 and settings.angle_pitch > 5.0 and is_zero_approx(settings.angle_roll), "1x zoom flat_video_pan falls back to move (yaw=%.2f pitch=%.2f roll=%.2f)" % [settings.angle_yaw, settings.angle_pitch, settings.angle_roll])
-	check(is_zero_approx(settings.photo_pan_x) and is_zero_approx(settings.photo_pan_y), "1x zoom fallback keeps photo_pan at (0,0)")
+	check(settings.angle_yaw < -8.0 and settings.angle_pitch > 5.0 and is_zero_approx(settings.angle_roll), "1x zoom flat_video_pan falls back to orbit move (yaw=%.2f pitch=%.2f roll=%.2f)" % [settings.angle_yaw, settings.angle_pitch, settings.angle_roll])
+	check(is_zero_approx(settings.photo_pan_x) and is_zero_approx(settings.photo_pan_y), "1x zoom orbit fallback keeps photo_pan at (0,0)")
+	main._on_grab_ended(ctrl)
+	_reset_flat(main, settings)
+	settings.flat_video_pan = true
+	_aim(ctrl, 0.0, 0.0)
+	main._on_grab_started(ctrl)
+	_aim(ctrl, 2.0, 0.0)
+	main._update_grab(1.0 / 90.0)
+	_aim(ctrl, 14.0, 8.0)
+	main._update_grab(1.0 / 90.0)
+	check(settings.flat_offset_x > 0.3 and settings.flat_offset_y > 0.2 and is_zero_approx(settings.angle_yaw) and is_zero_approx(settings.angle_pitch) and is_zero_approx(settings.angle_roll), "1x zoom flat_video_pan in SLIDE mode slides flat (ox=%.2f oy=%.2f)" % [settings.flat_offset_x, settings.flat_offset_y])
 	main._on_grab_ended(ctrl)
 
 	_reset_flat(main, settings)
@@ -124,6 +139,7 @@ func _test_pan_fallback_and_local_coords(main: Node, ctrl: XRController3D, setti
 
 func _test_move_signs_and_zero_roll(main: Node, ctrl: XRController3D, settings: Node) -> void:
 	_reset_flat(main, settings)
+	settings.flat_move_mode = settings.FlatMoveMode.ORBIT
 	settings.flat_video_pan = false
 	ctrl.grip_held = true
 	ctrl.trigger_held = false
@@ -316,17 +332,24 @@ func _test_ui_labels(main: Node) -> void:
 	var qp_found := false
 	var ui_found := false
 	var inv_found := false
+	var qp_drag := false
+	var ui_drag := false
 	for node in qp.find_children("*", "Control", true, false):
-		if node.get("title") != null and str(node.get("title")) == "Pan zoomed 2D videos with grip":
+		var qt: Variant = node.get("title")
+		if qt != null and str(qt) == "Pan zoomed 2D videos with grip":
 			qp_found = true
+		if qt != null and str(qt) == "2D screen drag":
+			qp_drag = true
 	for node in main.ui.find_children("*", "Control", true, false):
 		var t: Variant = node.get("title")
 		if t != null and str(t) == "Pan zoomed 2D videos with grip":
 			ui_found = true
+		if t != null and str(t) == "2D screen drag":
+			ui_drag = true
 		if t != null and str(t) == "Reverse wrist twist rotation":
 			inv_found = true
-	check(qp_found, "Quick Panel shows updated label 'Pan zoomed 2D videos with grip'")
-	check(ui_found, "Main UI shows updated label 'Pan zoomed 2D videos with grip'")
+	check(qp_found and qp_drag, "Quick Panel shows 'Pan zoomed 2D videos with grip' and '2D screen drag'")
+	check(ui_found and ui_drag, "Main UI shows 'Pan zoomed 2D videos with grip' and '2D screen drag'")
 	check(inv_found, "Main UI Controls has 'Reverse wrist twist rotation' toggle")
 
 

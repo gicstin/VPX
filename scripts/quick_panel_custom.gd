@@ -13,7 +13,8 @@ const CATALOG := [
 	{"id": "lock_horizon", "label": "Lock horizon", "vr_only": true},
 	{"id": "passthrough", "label": "Environment", "vr_only": false},
 	{"id": "video_follow", "label": "Video follows gaze", "vr_only": true},
-	{"id": "flat_video_pan", "label": "Pan 2D video with grip", "vr_only": true},
+	{"id": "flat_move_mode", "label": "2D screen drag", "vr_only": true},
+	{"id": "flat_video_pan", "label": "Pan zoomed 2D videos with grip", "vr_only": true, "video_only": true},
 	{"id": "flat_rotation", "label": "Rotate / spin", "vr_only": false},
 	{"id": "screen_size", "label": "Screen size", "vr_only": false},
 	{"id": "screen_curve", "label": "Screen curve", "vr_only": false},
@@ -414,7 +415,8 @@ func _build_slot(id: String) -> Control:
 		"lock_horizon": Rows.toggle(card, "Lock horizon", &"lock_horizon")
 		"passthrough": _build_env_slot(card, hit)
 		"video_follow": Rows.toggle(card, "Video follows gaze", &"video_follow")
-		"flat_video_pan": Rows.toggle(card, "Pan 2D video with grip", &"flat_video_pan")
+		"flat_move_mode": Rows.flat_move_choice(card)
+		"flat_video_pan": Rows.flat_pan_toggle(card)
 		"flat_rotation": _build_rotation_slot(card, hit)
 		"screen_size": Rows.stepper(card, "Size", &"screen_size", 20.0, 140.0, 5.0, {"suffix": "°"})
 		"screen_curve": Rows.stepper(card, "Curve", &"screen_curve", 0.0, 1.0, 0.05, {"fast_step": 0.25, "scale": 100.0, "suffix": "%"})
@@ -561,7 +563,7 @@ func refresh_visibility() -> void:
 		var item := _catalog_item(str(id))
 		var node := _slot_nodes[id] as Control
 		if node != null:
-			node.visible = vr or not bool(item.get("vr_only", false))
+			node.visible = (vr or not bool(item.get("vr_only", false))) and (not bool(item.get("video_only", false)) or qp == null or qp.player == null or not qp.player.is_image())
 
 
 func refresh_profile() -> void:

@@ -12,7 +12,7 @@ const DENO_DOWNLOAD_URL := "https://github.com/denoland/deno/releases/latest/dow
 const WINDOWS_DENO_DOWNLOAD_URL := "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 const FORMAT := "bv*+ba/b"
 const JOB_TIMEOUT_MSEC := 45000
-const DIRECT_EXTENSIONS := ["mp4", "mkv", "webm", "mov", "m4v", "ts", "m3u8", "mpd", "avi", "wmv", "flv", "mpg", "mpeg", "jpg", "jpeg", "png", "webp"] + VPXPlayer.AUDIO_EXTENSIONS
+const DIRECT_EXTENSIONS := ["mp4", "mkv", "webm", "mov", "m4v", "ts", "m3u8", "mpd", "avi", "wmv", "flv", "mpg", "mpeg", "jpg", "jpeg", "png", "webp", "jxl"] + VPXPlayer.AUDIO_EXTENSIONS
 const RESOLVE_SCRIPT := "if [ -n \"$6\" ]; then exec nice -n 5 \"$1\" -J --ignore-config --no-playlist --socket-timeout 15 --retries 1 --js-runtimes \"$6\" -f \"$2\" \"$3\" > \"$4\" 2> \"$5\"; else exec nice -n 5 \"$1\" -J --ignore-config --no-playlist --socket-timeout 15 --retries 1 -f \"$2\" \"$3\" > \"$4\" 2> \"$5\"; fi"
 
 var tool_path := ""

@@ -14,15 +14,20 @@ const SLICE_HYSTERESIS_RAD := 0.04
 const RAY_OUTER_LIMIT := 2.4
 const PITCH_LIMIT := 45.0
 const ITEMS := [
-	{"id": "recenter", "label": "Recenter", "icon": "recenter", "hint": "Center screen in front of you", "submenu": "view"},
+	{"id": "recenter", "label": "Recenter", "icon": "recenter", "hint": "Center screen in front of you", "submenu": "view", "trigger_opens_submenu": true},
 	{"id": "play_pause", "label": "Playback", "icon": "play", "hint": "Play / pause or playback controls", "submenu": "playback", "trigger_opens_submenu": true},
 	{"id": "format", "label": "Format", "icon": "projection", "hint": "Choose 2D / 3D / 180° / 360°", "submenu": "format", "trigger_opens_submenu": true},
 	{"id": "subtitles", "label": "Subtitles", "icon": "subtitles", "hint": "Choose subtitle track", "submenu": "subtitles", "trigger_opens_submenu": true},
 	{"id": "audio_mute", "label": "Audio", "icon": "audio", "hint": "Spatial, stereo, tracks & volume", "submenu": "audio", "trigger_opens_submenu": true},
 	{"id": "visualizer", "label": "Visuals", "icon": "sparkle", "hint": "Music visuals & scenes", "submenu": "visuals", "trigger_opens_submenu": true},
-	{"id": "favorite", "label": "Favourite", "icon": "star", "hint": "Toggle favourite or marks", "submenu": "marks"},
+	{"id": "favorite", "label": "Favourite", "icon": "star", "hint": "Toggle favourite or marks", "submenu": "marks", "trigger_opens_submenu": true},
 	{"id": "cinema", "label": "Scene", "icon": "theater", "hint": "Passthrough, cinema, panorama", "submenu": "scene", "trigger_opens_submenu": true},
 ]
+
+
+static func format_speed(spd: float) -> String:
+	var v: float = 1.0 if not is_finite(spd) else (0.0 if absf(spd) < 0.005 else spd)
+	return ("%.2f" % v).rstrip("0").rstrip(".") + "×"
 
 
 class WheelCanvas extends Control:
@@ -34,6 +39,7 @@ class WheelCanvas extends Control:
 	var depth := 0
 	var pinned := false
 	var desktop_mode := false
+	var used_explicit_input := false
 	var selected := -1
 	var hub_hovered := false
 	var hub_weight := 0.0
@@ -242,13 +248,13 @@ class WheelCanvas extends Control:
 			var item: Dictionary = items[selected]
 			var label := str(item.get("label", ""))
 			var has_sub := not str(item.get("submenu", "")).is_empty()
-			var trigger_opens := bool(item.get("trigger_opens_submenu", false))
+			var trigger_opens := bool(item.get("trigger_opens_submenu", true))
 			var line1 := ""
 			var line2 := ""
 			if desktop_mode:
 				if has_sub and trigger_opens:
 					line1 = "Click · Open"
-					line2 = "Right-click · Back" if depth > 0 else "Release Q · Quick"
+					line2 = "Right-click · Back" if depth > 0 else ("Right-click · Close" if pinned else ("Release Q · Close" if used_explicit_input else "Release Q · Quick"))
 				elif has_sub:
 					line1 = "Click · Run"
 					line2 = "Middle · More"
@@ -257,20 +263,20 @@ class WheelCanvas extends Control:
 					line2 = "Right-click · Back"
 				else:
 					line1 = "Click · Run"
-					line2 = "Right-click · Close" if pinned else "Release Q · Run"
+					line2 = "Right-click · Close" if pinned else ("Release Q · Close" if used_explicit_input else "Release Q · Run")
 			else:
 				if has_sub and trigger_opens:
 					line1 = "Trigger / Grip · Open"
-					line2 = "B/Y · Back" if pinned else "Release · Quick"
+					line2 = ("B/Y · Back" if depth > 0 else "B/Y · Close") if pinned else ("Release · Close" if (depth > 0 or used_explicit_input) else "Release · Quick")
 				elif has_sub:
 					line1 = "Trigger · Run"
 					line2 = "Grip · More"
 				elif depth > 0:
 					line1 = "Trigger · Apply"
-					line2 = "Grip · Back"
+					line2 = "B/Y · Back" if pinned else "Grip · Back"
 				else:
 					line1 = "Trigger · Run"
-					line2 = "B/Y · Close" if pinned else "Release · Run"
+					line2 = "B/Y · Close" if pinned else ("Release · Close" if used_explicit_input else "Release · Run")
 			var t_sz := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, 20)
 			draw_string(font, center + Vector2(-t_sz.x * 0.5, -6.0), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 20, VpxTheme.TEXT)
 			var s1_sz := font.get_string_size(line1, HORIZONTAL_ALIGNMENT_CENTER, -1, 13)
@@ -296,7 +302,7 @@ class WheelCanvas extends Control:
 		var rsub := subtitle
 		if rsub.is_empty():
 			if desktop_mode:
-				rsub = "Click · Right-click back" if pinned else "Click · Middle · Right-click"
+				rsub = "Click · Right-click back" if pinned else "Click · Right-click close"
 			else:
 				rsub = "B/Y back · Trigger click" if pinned else "Point · Trigger · Grip"
 		var rs_sz := font.get_string_size(rsub, HORIZONTAL_ALIGNMENT_CENTER, -1, 13)
@@ -412,6 +418,7 @@ func open_wheel(camera: Camera3D, start_pinned := false, controller: XRControlle
 		wheel.transition_scale = 1.0
 		wheel.pinned = pinned
 		wheel.desktop_mode = desktop_mode
+		wheel.used_explicit_input = used_explicit_input
 		wheel.hover_weights.fill(0.0)
 		wheel.pointer_visible = false
 		wheel.pointer_norm = Vector2.ZERO
@@ -451,6 +458,7 @@ func enter_submenu(menu_id: String) -> bool:
 	if wheel != null:
 		wheel.selected = -1
 		wheel.hub_hovered = false
+		wheel.used_explicit_input = used_explicit_input
 		wheel.queue_redraw()
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	menu_navigated.emit(menu_id, menu_stack.size() - 1)
@@ -470,6 +478,7 @@ func go_back() -> bool:
 	if wheel != null:
 		wheel.selected = -1
 		wheel.hub_hovered = false
+		wheel.used_explicit_input = used_explicit_input
 		wheel.queue_redraw()
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	menu_navigated.emit(current_menu_id(), menu_stack.size() - 1)
@@ -483,6 +492,7 @@ func toggle_pinned() -> bool:
 	used_explicit_input = true
 	if wheel != null:
 		wheel.pinned = pinned
+		wheel.used_explicit_input = used_explicit_input
 		wheel.queue_redraw()
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	return pinned
@@ -513,7 +523,7 @@ func trigger_selected() -> Dictionary:
 			return {"kind": "closed"}
 		return {"kind": "none"}
 	var submenu_id := str(item.get("submenu", ""))
-	if not submenu_id.is_empty() and bool(item.get("trigger_opens_submenu", false)):
+	if not submenu_id.is_empty() and bool(item.get("trigger_opens_submenu", true)):
 		if enter_submenu(submenu_id):
 			return {"kind": "submenu", "menu": submenu_id}
 	var action_id := str(item.get("id", ""))
@@ -521,6 +531,9 @@ func trigger_selected() -> Dictionary:
 		return {"kind": "none"}
 	applied_on_hover = true
 	used_explicit_input = true
+	if wheel != null:
+		wheel.used_explicit_input = used_explicit_input
+		wheel.queue_redraw()
 	var closes := bool(item.get("closes", false))
 	if closes:
 		_close_state()
@@ -582,6 +595,7 @@ func _close_state() -> void:
 		wheel.selected = -1
 		wheel.hub_hovered = false
 		wheel.pinned = false
+		wheel.used_explicit_input = false
 		wheel.pointer_visible = false
 		wheel.queue_redraw()
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
@@ -610,6 +624,7 @@ func _load_current_menu(animate_from: float) -> void:
 	if wheel != null:
 		wheel.pinned = pinned
 		wheel.desktop_mode = desktop_mode
+		wheel.used_explicit_input = used_explicit_input
 		wheel.set_menu(current_items, title, breadcrumb, parent_title, depth, animate_from, subtitle)
 
 

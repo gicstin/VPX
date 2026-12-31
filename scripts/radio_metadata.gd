@@ -4,6 +4,8 @@ signal changed
 
 const POLL_SECONDS := 5.0
 const MAX_IMAGE_BYTES := 8 * 1024 * 1024
+const MediaProbeNative := preload("res://scripts/media_probe_native.gd")
+const JXL_CONTAINER_SIG := [0, 0, 0, 12, 74, 88, 76, 32, 13, 10, 135, 10]
 
 var path := ""
 var source := ""
@@ -99,7 +101,7 @@ static func normalize(tags: Dictionary) -> Dictionary:
 			result["title"] = title_part
 	if not result.has("cover"):
 		var link := str(tags.get("streamurl", ""))
-		if link.get_slice("?", 0).get_extension().to_lower() in ["jpg", "jpeg", "png", "webp"]:
+		if link.get_slice("?", 0).get_extension().to_lower() in ["jpg", "jpeg", "png", "webp", "jxl"]:
 			result["cover"] = link
 	return result
 
@@ -183,6 +185,9 @@ static func decode_art(bytes: PackedByteArray) -> Texture2D:
 		result = image.load_jpg_from_buffer(bytes)
 	elif bytes.slice(8, 12).get_string_from_ascii() == "WEBP":
 		result = image.load_webp_from_buffer(bytes)
+	elif (bytes[0] == 255 and bytes[1] == 10) or Array(bytes.slice(0, 12)) == JXL_CONTAINER_SIG:
+		var decoded := MediaProbeNative.decode_image_buffer(bytes, 1024)
+		return ImageTexture.create_from_image(decoded) if decoded != null and not decoded.is_empty() else null
 	if result != OK or image.is_empty():
 		return null
 	if maxi(image.get_width(), image.get_height()) > 1024:

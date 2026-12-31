@@ -24,7 +24,7 @@ const NAV_HEIGHT := 50
 const PRESET_HEIGHT := 58
 const STATS_INTERVAL := 0.5
 const PICTURE_SETTINGS := ["screen_size", "screen_curve", "flat_rotation", "flat_flip_h", "flat_flip_v", "flat_image_repeat", "edge_fade", "brightness", "hdr_exposure", "gamma", "saturation", "sharpness_level"]
-const ANGLE_SETTINGS := ["angle_yaw", "angle_pitch", "angle_roll"]
+const ANGLE_SETTINGS := ["angle_yaw", "angle_pitch", "angle_roll", "flat_offset_x", "flat_offset_y", "flat_offset_z"]
 const PAN_SETTINGS := ["photo_pan_x", "photo_pan_y"]
 const MEDIA_PAGE := "Audio & subs"
 const NAV_SECTIONS := [["Library"], ["Format", "Picture", "Angles", "Passthrough"], [MEDIA_PAGE], ["System", "Controls"]]
@@ -69,7 +69,7 @@ const BOOKMARK_WORDS := ["Intro", "Outro", "Opening", "Ending", "Credits", "Scen
 const CHEAT_SHEET := [
 	["Trigger", "Click menu · Pull in video for seek & pin dock · Drag to scrub"],
 	["A / X", "Play / pause · Drop / remove pin on timeline · Click menu"],
-	["B / Y", "Menu (tap) · Quick wheel (hold; Trigger previews, Grip opens / backs out)"],
+	["B / Y", "Menu (tap) · Quick wheel (hold; Trigger opens / previews, Grip backs out)"],
 	["Hold stick click 1 s", "Recenter"],
 	["Tap stick click (music)", "Next music scene"],
 	["Grip + A / X", "Favourite what is playing"],
@@ -80,8 +80,8 @@ const CHEAT_SHEET := [
 	["Stick ▲ ▼", "Volume, zoom on a photo, or scroll the menu"],
 	["Grip + ▲ ▼", "Screen size on flat video, zoom on 3D, or resize held menu"],
 	["Grip + ▲ in Library", "Go up one folder"],
-	["Grip + move", "Pan a flat photo, or drag the picture"],
-	["Grip + trigger + move", "Free rotate video, twist to roll"],
+	["Grip + move", "Slide a 2D screen flat (or pan when zoomed), or drag 180° / 360°"],
+	["Grip + trigger + move", "Angle 2D screen / twist 2D tilt, or free rotate & roll"],
 	["Grip + trigger + A / X", "Level the picture"],
 	["Release near level", "Snaps flat"],
 	["Grip on the menu", "Move menu · Two-hand grip or corner handles resize"],
@@ -1157,11 +1157,12 @@ func _build_photo_pan() -> void:
 	page.add_child(photo_pan_section)
 	page.move_child(photo_pan_section, page.get_node("AnglesFooter").get_index())
 	var rows := Rows.section(photo_pan_section, "Flat picture pan")
-	var pan_row := _add_vr_only(Rows.toggle(rows, "Pan zoomed 2D videos with grip", &"flat_video_pan"))
-	Tooltips.set_text(pan_row, "Above 1× zoom, grip pans inside the 2D video. At 1× zoom, grip moves the screen.")
+	_add_vr_only(Rows.flat_move_choice(rows))
+	for offset_row in Rows.flat_offset_steppers(rows): _add_vr_only(offset_row)
+	_add_vr_only(Rows.flat_pan_toggle(rows))
 	Rows.stepper(rows, "Horizontal", &"photo_pan_x", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
 	Rows.stepper(rows, "Vertical", &"photo_pan_y", -0.5, 0.5, 0.01, {"fast_step": 0.05, "scale": 100.0, "suffix": "%", "resettable": true})
-	Rows.hint(rows, "Drag with the mouse to pan flat photos or zoomed flat videos on desktop. In VR, grip pans zoomed (>1×) videos inside the frame and moves the screen at 1× zoom.")
+	Rows.hint(rows, "Desktop: drag to pan flat photos or zoomed flat videos. VR: Flat slide moves the 2D screen parallel to its plane (Grip+Trigger angles it). The grip-pan toggle only pans inside zoomed (>100%) 2D videos.")
 
 
 func _build_appearance() -> void:
@@ -1440,6 +1441,7 @@ func _build_presets() -> void:
 				_on_preset_selected(i))
 		preset_grid.add_child(button)
 		preset_buttons.append(button)
+	preload("res://scripts/quick_panel_helpers.gd").mount_main_format_cards(self)
 
 
 func _build_library_bar() -> void:
@@ -2052,7 +2054,7 @@ func _decorate() -> void:
 		"NextButton": "Next file (N)",
 		"BackButton": "Seek back 10 seconds (Left arrow)",
 		"ForwardButton": "Seek forward 10 seconds (Right arrow)",
-		"TuneButton": "Open quick picture and playback controls",
+		"TuneButton": "Open Quick Panel (screen, format, audio, subtitles, custom)",
 		"SubtitleButton": "Choose subtitle track or load a subtitle file",
 		"PickButton": "Pick the passthrough key colour from the video",
 		"PanoramaChooseButton": "Choose a panorama, HDRI or EXR image for the scene background",
@@ -2109,11 +2111,14 @@ func _sync() -> void:
 	photo_repeat_row.visible = flat_photo
 	sync_curve_row.visible = not flat_photo or Settings.flat_image_repeat == 0
 	photo_pan_section.visible = Settings.projection == Settings.ProjectionMode.FLAT
-	sync_orientation_group.visible = not flat_photo
-	sync_orientation_title.visible = not flat_photo
-	page_buttons["Angles"].text = "Pan" if flat_photo else "Position"
-	sync_angles_hint.text = "Drag to pan the flat photo. Grip and drag in the headset, or drag with the mouse on desktop." if flat_photo else "Grip and move to drag the picture with the horizon locked. Add the trigger, then twist your wrist to tilt the horizon. Set Roll (tilt) here too. Near-level angles snap flat on release. Grip while pointing at this menu moves the menu. In bed, hold B / Y while looking where you want the picture."
-	sync_reset_angles.text = "Reset pan" if flat_photo else "Reset"
+	for row in vr_only_rows:
+		if is_instance_valid(row) and bool(row.get_meta("video_only", false)): row.visible = VpxTheme.is_vr() and not player.is_image()
+	var desktop_flat_photo := flat_photo and not VpxTheme.is_vr()
+	sync_orientation_group.visible = not desktop_flat_photo
+	sync_orientation_title.visible = not desktop_flat_photo
+	page_buttons["Angles"].text = "Pan" if desktop_flat_photo else "Position"
+	sync_angles_hint.text = preload("res://scripts/vr_flat_grab.gd").angles_hint_text(flat_photo, Settings.projection == Settings.ProjectionMode.FLAT, VpxTheme.is_vr())
+	sync_reset_angles.text = "Reset pan" if (flat_photo and not VpxTheme.is_vr()) else "Reset"
 	sync_picture_hint.text = "Repeat fills more of your surroundings with the same flat photo. Curve is off while repeat is on." if flat_photo and Settings.flat_image_repeat > 0 else "Size is the angle the flat screen fills, so it looks the same at any distance. Curve bends it around you like a cinema screen."
 	var keyed := Settings.background == Settings.Background.CHROMA_KEY
 	sync_key_row.visible = keyed
@@ -2140,9 +2145,9 @@ func _sync() -> void:
 		_refresh_now_playing()
 	Tooltips.set_text(shuffle_button, ("Disable" if Settings.shuffle else "Enable") + " shuffled playback (S)")
 	Tooltips.set_text(mute_button, ("Unmute" if Settings.muted or Settings.volume == 0 else "Mute") + " (M) · Wheel or thumbstick adjusts volume; right-click toggles mute")
-	var flat_video := Settings.projection == Settings.ProjectionMode.FLAT and not player.is_image()
-	var pan_only := Settings.projection == Settings.ProjectionMode.FLAT and (player.is_image() or (VpxTheme.is_vr() and Settings.flat_video_pan))
-	Tooltips.set_text(sync_reset_angles, "Reset photo pan" if pan_only else ("Reset orientation and pan" if flat_video and not VpxTheme.is_vr() else "Reset yaw, pitch and roll to defaults"))
+	var flat_mode := Settings.projection == Settings.ProjectionMode.FLAT
+	var pan_only := flat_mode and player.is_image() and not VpxTheme.is_vr()
+	Tooltips.set_text(sync_reset_angles, "Reset photo pan" if pan_only else ("Reset position, orientation and pan" if flat_mode else "Reset yaw, pitch and roll to defaults"))
 	shuffle_button.set_pressed_no_signal(Settings.shuffle)
 	mute_button.set_pressed_no_signal(Settings.muted)
 	mute_button.icon = VpxTheme.icon("volume_off" if Settings.muted or Settings.volume == 0 else "volume")
@@ -2186,6 +2191,7 @@ func _sync() -> void:
 	sort_button.select(clampi(Settings.library_sort, 0, SORTS.size() - 1))
 	_refresh_source_labels()
 	_refresh_format_badge()
+	preload("res://scripts/quick_panel_helpers.gd").sync_main_format_cards(self)
 	_refresh_favorite_button()
 	_refresh_rate_button()
 
@@ -2216,9 +2222,9 @@ func _connect_controls() -> void:
 	%ResetPicture.pressed.connect(func() -> void: Settings.reset(PackedStringArray(PICTURE_SETTINGS)))
 	%ResetAngles.pressed.connect(func() -> void:
 		var flat := Settings.projection == Settings.ProjectionMode.FLAT
-		if flat and (player.is_image() or (VpxTheme.is_vr() and Settings.flat_video_pan)):
+		if flat and player.is_image() and not VpxTheme.is_vr():
 			Settings.reset(PackedStringArray(PAN_SETTINGS))
-		elif flat and not VpxTheme.is_vr():
+		elif flat:
 			Settings.reset(PackedStringArray(ANGLE_SETTINGS + PAN_SETTINGS))
 		else:
 			Settings.reset(PackedStringArray(ANGLE_SETTINGS)))
@@ -2556,6 +2562,10 @@ func _update_stats() -> void:
 	var res := "%dx%d" % [texture.get_width(), texture.get_height()]
 	var mbps := player.bitrate_mbps()
 	var rate := "%.0f Mbps" % mbps if mbps > 0.0 else "— Mbps"
+	if player.playback != null:
+		var live_fi := player.playback.get_frame_info()
+		if not live_fi.is_empty() and live_fi.has("hardware"):
+			player.hardware_decoding = bool(live_fi["hardware"])
 	var decode := "hw" if player.hardware_decoding else "sw"
 	var measured := player.shown_fps()
 	var shown := "%.0f/%.0f fps video" % [measured, player.playback_fps()] if measured > 0.0 else "%.2f fps video" % player.playback_fps()
@@ -2988,7 +2998,8 @@ func _build_format_presets_popup() -> void:
 	heading.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	header.add_child(heading)
 	var more := Button.new()
-	more.text = "More…"
+	more.text = "Format details…"
+	Tooltips.set_text(more, "Open Quick Panel Format tab with detection details and guide")
 	more.focus_mode = Control.FOCUS_NONE
 	more.theme_type_variation = &"QuietButton"
 	more.pressed.connect(func() -> void:
@@ -5276,6 +5287,8 @@ func _build_settings_backup() -> void:
 func close_pickers() -> void:
 	if _quick != null:
 		_quick.close_picker()
+		if _quick.visible:
+			show_main()
 	card_popup.hide()
 	if format_presets_popup != null:
 		format_presets_popup.hide()
@@ -5351,7 +5364,7 @@ func refresh_profile() -> void:
 			vr_settings_header.button_pressed = true
 	for row in vr_only_rows:
 		if is_instance_valid(row):
-			row.visible = vr
+			row.visible = vr and (not bool(row.get_meta("video_only", false)) or not player.is_image())
 	var page_gap := VpxTheme.gap_group()
 	var inner_gap := VpxTheme.gap_inner()
 	for page in pages.get_children():
@@ -5413,6 +5426,7 @@ func refresh_profile() -> void:
 		library_tabs.refresh_profile()
 	if _quick != null:
 		_quick.refresh_profile()
+	preload("res://scripts/quick_panel_helpers.gd").sync_main_format_cards(self, true)
 	if _settings_search != null:
 		_settings_search.refresh_profile()
 	if _recovery != null: _recovery.refresh_profile()

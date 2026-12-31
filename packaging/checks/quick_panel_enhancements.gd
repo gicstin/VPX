@@ -241,6 +241,9 @@ func _check_quick_panel_features() -> void:
 	await frames(2)
 	check(settings.projection == settings.ProjectionMode.EQUIRECT_180 and settings.stereo == settings.Stereo.SIDE_BY_SIDE, "Apply detected switches to detected 180° SBS")
 
+	await _check_main_format_and_probe(main, ui, player, settings)
+	await _check_format_hydration_and_wheel(main, ui, player, settings)
+
 	QuickPanelCustom.slot_getter = Callable()
 	QuickPanelCustom.slot_setter = Callable()
 	main.queue_free()
@@ -268,3 +271,207 @@ func _check_rename_and_backup(ui: Control, settings: Node) -> void:
 	check(fmt_page.visible and rename_expanded, "Rename signal opens Settings Format page and expands rename section")
 	ui.open_quick(6)
 	await frames(2)
+
+
+func _check_main_format_and_probe(main: Node, ui: Control, player: Node, settings: Node) -> void:
+	var fmt_page: Node = ui.pages.get_node("Format")
+	var main_info: PanelContainer = ui.get_meta("_main_format_info", null)
+	var main_guide: PanelContainer = ui.get_meta("_main_format_guide", null)
+	check(main_info != null and fmt_page.get_child(0) == main_info, "Main Format page mounts FormatInfo at index 0")
+	check(main_guide != null and main_guide.get_index() == ui.preset_grid.get_index() + 1, "Main Format page mounts FormatGuide right after PresetGrid")
+
+	ui.show_main()
+	ui.show_page(fmt_page)
+	await frames(3)
+	player.current_path = "/tmp/main_360_OU.mp4"
+	player.detected_content_format = {}
+	player.opened.emit(player.current_path)
+	settings.apply("projection", settings.ProjectionMode.FLAT)
+	settings.apply("stereo", settings.Stereo.MONO)
+	await frames(3)
+	check(main_info.file_label.text == "main_360_OU.mp4" and main_info.detected_badge.text == "360° OU", "Main FormatInfo updates on opened and Settings.changed")
+	check(not main_info.apply_button.disabled, "Main FormatInfo enables Apply detected on manual override")
+	main_info.apply_button.pressed.emit()
+	await frames(2)
+	check(settings.projection == settings.ProjectionMode.EQUIRECT_360 and settings.stereo == settings.Stereo.OVER_UNDER, "Main FormatInfo Apply detected restores 360° OU")
+
+	var preview_btn: Button = ui.preset_buttons[3]
+	preview_btn.mouse_entered.emit()
+	await frames(2)
+	check(main_guide.is_previewing(), "Main FormatGuide previews on preset button hover")
+	preview_btn.mouse_exited.emit()
+	await frames(2)
+	check(not main_guide.is_previewing(), "Main FormatGuide clears preview on mouse_exited")
+	VpxTheme.set_profile(false)
+	ui.refresh_profile()
+	var desktop_h: float = main_info.apply_button.custom_minimum_size.y
+	VpxTheme.set_profile(true)
+	ui.refresh_profile()
+	check(main_info.apply_button.custom_minimum_size.y > desktop_h, "Main FormatInfo responds to ui.refresh_profile")
+
+	var marks_menu: Dictionary = main._build_radial_menu("marks")
+	var quick_label := ""
+	for item in marks_menu.get("items", []):
+		if str(item.get("id", "")) == "open_quick":
+			quick_label = str(item.get("label", ""))
+	check(quick_label == "Quick Panel", "Quick Wheel marks submenu labels open_quick as Quick Panel (got %s)" % quick_label)
+
+	var probe_script: GDScript = load("res://scripts/content_format_probe.gd")
+	var library := root.get_node("Library")
+	var orig_auto: bool = settings.auto_detect
+	var verdict := {
+		"projection": settings.ProjectionMode.EQUIRECT_180,
+		"stereo": settings.Stereo.SIDE_BY_SIDE,
+		"swap_eyes": false,
+		"fisheye_fov": 180.0,
+		"equirect_fov": 180.0,
+		"alpha_mask": settings.AlphaMask.NONE,
+		"confidence": 0.95,
+		"reason": "Picture geometry",
+	}
+
+	settings.auto_detect = false
+	player.current_path = "/tmp/manual_override.mp4"
+	player.detected_content_format = {"projection": 0, "stereo": 0, "reason": "Analyzing picture…"}
+	settings.apply("projection", settings.ProjectionMode.FLAT)
+	settings.apply("stereo", settings.Stereo.MONO)
+	await frames(2)
+	probe_script.apply_verdict(player, player.open_serial, player.current_path, verdict)
+	await frames(2)
+	check(player.detected_content_format.get("reason", "") == "Picture geometry" and main_info.detected_badge.text == "180° SBS" and not main_info.apply_button.disabled, "apply_verdict updates detected format when auto_detect is false")
+
+	settings.auto_detect = true
+	player.current_path = "/tmp/saved_override.mp4"
+	library.set_pref(player.current_path, "format", {"projection": settings.ProjectionMode.FLAT, "stereo": settings.Stereo.MONO})
+	player.detected_content_format = {"projection": 0, "stereo": 0, "reason": "Analyzing picture…"}
+	settings.apply("projection", settings.ProjectionMode.FLAT)
+	settings.apply("stereo", settings.Stereo.MONO)
+	await frames(2)
+	probe_script.apply_verdict(player, player.open_serial, player.current_path, verdict)
+	await frames(2)
+	check(player.detected_content_format.get("reason", "") == "Picture geometry" and main_info.detected_badge.text == "180° SBS" and not main_info.apply_button.disabled, "apply_verdict updates detected format when saved override exists")
+	library.erase_pref(player.current_path, "format")
+
+	var probe_node: Node = main.screen.probe
+	settings.auto_detect = true
+	player.current_path = "/tmp/clip_180_SBS.mp4"
+	probe_script.apply_initial(player, player.current_path)
+	settings.auto_detect = false
+	probe_node.tick(0.016, true)
+	await frames(2)
+	check(player.detected_content_format.is_empty() and main_info.detected_badge.text == "180° SBS" and main_info.reason_label.text != "Analyzing picture…", "probe.tick clears placeholder verdict when auto_detect disabled")
+
+	settings.auto_detect = true
+	player.current_path = "/tmp/saved_clip_180_SBS.mp4"
+	probe_script.apply_initial(player, player.current_path)
+	library.set_pref(player.current_path, "format", {"projection": settings.ProjectionMode.FLAT, "stereo": settings.Stereo.MONO})
+	probe_node.tick(0.016, true)
+	await frames(2)
+	check(player.detected_content_format.is_empty() and main_info.detected_badge.text == "180° SBS" and main_info.reason_label.text != "Analyzing picture…", "probe.tick clears placeholder verdict when saved override exists")
+	library.erase_pref(player.current_path, "format")
+	settings.auto_detect = orig_auto
+
+	var orig_serial: int = probe_node._active_serial
+	var orig_path: String = probe_node._active_path
+	var orig_task: int = probe_node._worker_task
+	var orig_busy: bool = probe_node._live_busy
+	probe_node._active_serial = 99
+	probe_node._active_path = "/tmp/active_media.mp4"
+	probe_node._worker_task = 123456
+	probe_node._live_busy = true
+	probe_node._finish_local_worker(98, "/tmp/old_media.mp4", "", verdict)
+	probe_node._finish_live_analysis(98, "/tmp/old_media.mp4", {}, verdict)
+	probe_node._on_live_bytes(PackedByteArray(), false, Vector2i(4, 4), 1.0, 98, "/tmp/old_media.mp4")
+	check(probe_node._worker_task == 123456 and probe_node._live_busy, "stale probe callbacks leave active worker_task and live_busy intact")
+	probe_node._active_serial = orig_serial
+	probe_node._active_path = orig_path
+	probe_node._worker_task = orig_task
+	probe_node._live_busy = orig_busy
+
+
+func _check_format_hydration_and_wheel(main: Node, ui: Control, player: Node, settings: Node) -> void:
+	var scanner: GDScript = load("res://scripts/file_format_scanner.gd")
+	var library := root.get_node("Library")
+	var main_info: PanelContainer = ui.get_meta("_main_format_info", null)
+	var orig_auto: bool = settings.auto_detect
+	var tmp_dir := OS.get_data_dir().path_join("hydration_test")
+	DirAccess.make_dir_recursive_absolute(tmp_dir)
+	var cached_path := tmp_dir.path_join("untagged_clip.mp4")
+	var fh := FileAccess.open(cached_path, FileAccess.WRITE)
+	fh.store_string("format hydration test payload")
+	fh.close()
+	var fp: String = scanner.fingerprint(cached_path)
+	var cached_verdict := {
+		"projection": settings.ProjectionMode.EQUIRECT_180,
+		"stereo": settings.Stereo.SIDE_BY_SIDE,
+		"swap_eyes": false,
+		"fisheye_fov": 180.0,
+		"equirect_fov": 180.0,
+		"alpha_mask": settings.AlphaMask.NONE,
+		"confidence": 0.96,
+		"reason": "Picture geometry",
+		"informative_frames": 2,
+	}
+	scanner.put_cached(fp, cached_verdict)
+
+	ui.show_main()
+	ui.show_page(ui.pages.get_node("Format"))
+	await frames(2)
+	settings.auto_detect = true
+	player.current_path = cached_path
+	player.detected_content_format = {}
+	settings.apply("projection", settings.ProjectionMode.FLAT)
+	settings.apply("stereo", settings.Stereo.MONO)
+	library.set_pref(cached_path, "format", {"projection": settings.ProjectionMode.FLAT, "stereo": settings.Stereo.MONO})
+	player.detect_format(cached_path, false)
+	await frames(2)
+	check(settings.projection == settings.ProjectionMode.FLAT and settings.stereo == settings.Stereo.MONO and not player.probe_wanted, "detect_format(false) keeps saved override settings and skips live probe")
+	check(int(player.detected_content_format.get("projection", -1)) == settings.ProjectionMode.EQUIRECT_180 and main_info.detected_badge.text == "180° SBS" and not main_info.apply_button.disabled, "saved override hydrates cached content verdict in FormatInfo")
+	library.erase_pref(cached_path, "format")
+
+	settings.auto_detect = false
+	player.detected_content_format = {}
+	settings.apply("projection", settings.ProjectionMode.FLAT)
+	settings.apply("stereo", settings.Stereo.MONO)
+	player.detect_format(cached_path, false)
+	await frames(2)
+	check(settings.projection == settings.ProjectionMode.FLAT and not player.probe_wanted and main_info.detected_badge.text == "180° SBS" and not main_info.apply_button.disabled, "auto_detect=false hydrates cached content verdict without changing Settings")
+
+	var uncached_path := tmp_dir.path_join("uncached_360_OU.mp4")
+	player.current_path = uncached_path
+	player.detected_content_format = {}
+	player.detect_format(uncached_path, false)
+	await frames(2)
+	check(not player.probe_wanted and player.detected_content_format.is_empty() and main_info.detected_badge.text == "360° OU" and main_info.reason_label.text != "Analyzing picture…", "uncached detect_format(false) falls back cleanly without Analyzing picture")
+
+	var photo_over_music: Dictionary = FormatInspector.inspect(tmp_dir.path_join("music_bg.png"), 2.0, {"audio_only": true}, "", 0, null, 1, 0, 0, 180.0, true, false, true, 0, 180.0, {})
+	check(str(photo_over_music["detected_reason"]) != "Audio only" and int(photo_over_music["detected_proj"]) == settings.ProjectionMode.EQUIRECT_360, "photo over music is not treated as audio-only")
+
+	player.detected_content_format = {"projection": settings.ProjectionMode.FLAT, "stereo": settings.Stereo.MONO, "reason": "Analyzing picture…"}
+	settings.apply("projection", settings.ProjectionMode.EQUIRECT_180)
+	main_info.refresh()
+	await frames(2)
+	check(main_info.apply_button.disabled, "Analyzing picture disables Apply detected button")
+
+	player.detected_content_format = {"projection": settings.ProjectionMode.EQUIRECT_180, "stereo": settings.Stereo.SIDE_BY_SIDE, "reason": "Picture geometry"}
+	var img_path := tmp_dir.path_join("music_bg.png")
+	var img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	img.fill(Color.BLUE)
+	img.save_png(img_path)
+	player.panorama_cache.open_image(player, img_path, true, {})
+	check(player.detected_content_format.is_empty(), "open_image with keep_music clears stale detected_content_format")
+	player.panorama_cache.discard_loader(player)
+	player.music_path = ""
+	player.loading_path = ""
+	settings.auto_detect = orig_auto
+
+	var fmt_menu: Dictionary = main._build_radial_menu("format")
+	var fmt_items: Array = fmt_menu.get("items", [])
+	var details_item := {}
+	for item in fmt_items:
+		if str(item.get("id", "")) == "open_quick_format":
+			details_item = item
+	check(fmt_items.size() == 12 and str(details_item.get("label", "")) == "Details" and bool(details_item.get("closes", false)), "Quick Wheel Format submenu includes Details slice closing wheel")
+	main._run_radial_action("open_quick_format")
+	await frames(2)
+	check(ui.quick.visible and ui.quick.current_tab == ui.QUICK_FORMAT_TAB, "Quick Wheel Format Details action opens Quick Panel Format tab (visible=%s tab=%d panel=%s)" % [ui.quick.visible, ui.quick.current_tab, main.panel.visible])

@@ -140,6 +140,9 @@ func _active_controller(main: Node3D) -> XRController3D:
 func on_trigger_held(main: Node3D, held: bool, controller: XRController3D) -> void:
 	var bar: FloatPanel = main.seek_bar
 	if held:
+		if main.grab_controller != null:
+			main.seek_bar_suppressed = true
+			return
 		main.seek_bar_suppressed = false
 		if controller.pointing_at_panel() and main.grab_controller == null:
 			return

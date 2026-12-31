@@ -53,6 +53,8 @@ var size_format_key := ""
 var suppressed := false
 var lift := 0.0
 var _last_flat_curve := -1.0
+var _last_flat_rot := 0.0
+var _last_quad_y_offset := 0.0
 var _last_geom_key := Vector4.ZERO
 var _last_cue_ids := PackedInt32Array()
 var _last_fmt_proj := -1
@@ -184,7 +186,7 @@ func _exit_tree() -> void:
 func needs_3d_overlay() -> bool:
 	var bend: float = float(screen.curve_inverse_radius()) if screen != null and _flat() else 0.0
 	var kind := "cylinder" if bend > 0.0001 else "quad"
-	var unsupported := xr_layer_unsupported or bool(xr_unsupported_kinds.get(kind, false))
+	var unsupported := xr_layer_unsupported or bool(xr_unsupported_kinds.get(kind, false)) or _uses_shader_rotation()
 	if not unsupported:
 		return false
 	if visible:
@@ -194,7 +196,7 @@ func needs_3d_overlay() -> bool:
 
 func _sync_xr_layer() -> void:
 	var layer_active := video_layer != null and video_layer.has_method("is_active") and bool(video_layer.call("is_active"))
-	if not visible or not layer_active or origin == null or not get_viewport().use_xr:
+	if not visible or not layer_active or origin == null or not get_viewport().use_xr or _uses_shader_rotation():
 		_teardown_xr_layer()
 		quad.visible = true
 		return
@@ -255,6 +257,10 @@ func _teardown_xr_layer() -> void:
 	xr_layer_native = false
 
 
+func _effective_clearance() -> float:
+	return _shown_clearance * maxf(cos(deg_to_rad(Settings.flat_rotation)), 0.0) if _flat() else _shown_clearance
+
+
 func _update_osd_clearance(delta: float) -> void:
 	var target := clampf(osd_clearance, 0.0, 0.32)
 	var rate := 14.0 if target > _shown_clearance else 8.0
@@ -262,15 +268,16 @@ func _update_osd_clearance(delta: float) -> void:
 		_shown_clearance = lerpf(_shown_clearance, target, 1.0 - exp(-delta * rate))
 		if absf(_shown_clearance - target) < 0.001:
 			_shown_clearance = target
-	if absf(_shown_clearance - _applied_clearance) < 0.001:
+	var eff := _effective_clearance()
+	if absf(eff - _applied_clearance) < 0.001:
 		return
-	_applied_clearance = _shown_clearance
+	_applied_clearance = eff
 	var picture_px := float(canvas_size.x) * picture.y / maxf(picture.x, 0.001)
-	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - _shown_clearance)
+	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - eff)
 	var height := maxf(bottom_label.offset_bottom - bottom_label.offset_top, bottom_label.get_combined_minimum_size().y)
 	bottom_label.offset_bottom = bottom_y
 	bottom_label.offset_top = bottom_y - height
-	bitmap_layer.position.y = -_shown_clearance * picture_px
+	bitmap_layer.position.y = -eff * picture_px
 	render_passes = maxi(render_passes, RENDER_PASSES)
 
 
@@ -306,14 +313,27 @@ func _flat() -> bool:
 	return Settings.projection == Settings.ProjectionMode.FLAT and screen.mesh is QuadMesh
 
 
+func _flat_picture_size() -> Vector2:
+	var base_w := Settings.flat_screen_width()
+	if screen != null and screen.has_method("flat_source_aspect"):
+		return Vector2(base_w, base_w / maxf(float(screen.call("flat_source_aspect")), 0.05))
+	return (screen.mesh as QuadMesh).size
+
+
+func _uses_shader_rotation() -> bool:
+	return _flat() and screen != null and float(screen.curve_inverse_radius()) > 0.0001 and absf(Settings.flat_rotation) > 0.001
+
+
 func _update_geometry() -> void:
 	var is_flat := _flat()
-	var gkey := Vector4(1.0 if is_flat else 0.0, (screen.mesh as QuadMesh).size.x if is_flat else Settings.subtitle_distance, (screen.mesh as QuadMesh).size.y if is_flat else 0.0, 0.0)
+	var flat_size := _flat_picture_size() if is_flat else Vector2.ZERO
+	var shader_rot := _uses_shader_rotation()
+	var gkey := Vector4(1.0 if is_flat else 0.0, flat_size.x if is_flat else Settings.subtitle_distance, flat_size.y if is_flat else 0.0, 1.0 if shader_rot else 0.0)
 	if gkey == _last_geom_key:
 		return
 	_last_geom_key = gkey
 	if is_flat:
-		picture = (screen.mesh as QuadMesh).size
+		picture = flat_size
 	else:
 		var width := 2.0 * Settings.subtitle_distance * tan(deg_to_rad(IMMERSIVE_FOV) * 0.5)
 		picture = Vector2(width, width / IMMERSIVE_ASPECT)
@@ -323,7 +343,9 @@ func _update_geometry() -> void:
 	var world := Vector2(picture.x, picture.y * (1.0 + EXTRA_BELOW))
 	if mesh.size != world:
 		mesh.size = world
-		quad.position.y = -picture.y * EXTRA_BELOW * 0.5
+	mesh.subdivide_depth = CURVE_SEGMENTS if shader_rot else 0
+	quad.position.y = 0.0 if shader_rot else -picture.y * EXTRA_BELOW * 0.5
+	quad.extra_cull_margin = maxf(2.0, world.length())
 	if size != canvas_size:
 		canvas_size = size
 		viewport.size_2d_override = size
@@ -372,11 +394,12 @@ func _render(cues: Array) -> void:
 			label.add_theme_constant_override("line_separation", font_size / 5 if Settings.subtitle_box else 0)
 			label.offset_left = width * SIDE_MARGIN
 			label.offset_right = -width * SIDE_MARGIN
-	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - _shown_clearance)
+	var eff_clearance := _effective_clearance()
+	var bottom_y := picture_px * (1.0 - BASE_MARGIN - Settings.subtitle_offset - eff_clearance)
 	bottom_label.offset_bottom = bottom_y
 	bottom_label.offset_top = bottom_y
-	bitmap_layer.position.y = -_shown_clearance * picture_px
-	_applied_clearance = _shown_clearance
+	bitmap_layer.position.y = -eff_clearance * picture_px
+	_applied_clearance = eff_clearance
 	top_label.offset_top = picture_px * BASE_MARGIN
 	top_label.offset_bottom = top_label.offset_top
 	bottom_label.text = _boxed("\n".join(bottom))
@@ -412,7 +435,12 @@ func _add_bitmap(cue: Dictionary, width: float, picture_px: float) -> void:
 
 func _place(delta: float) -> void:
 	if _flat():
-		var base := screen.global_transform.translated_local(Vector3(0.0, 0.0, SURFACE_LIFT))
+		var curve: float = screen.curve_inverse_radius()
+		var rot_deg := float(Settings.flat_rotation) if absf(Settings.flat_rotation) > 0.001 else 0.0
+		var effective_rot := -rot_deg if (Settings.flat_flip_h != Settings.flat_flip_v) else rot_deg
+		var shader_rot := curve > 0.0001 and effective_rot != 0.0
+		var rot_basis := Basis(Vector3.BACK, -deg_to_rad(effective_rot)) if (not shader_rot and effective_rot != 0.0) else Basis.IDENTITY
+		var base := screen.global_transform * Transform3D(rot_basis, Vector3(0.0, 0.0, SURFACE_LIFT))
 		var target := _target_lift()
 		if not _depth_enabled():
 			lift = 0.0
@@ -421,14 +449,27 @@ func _place(delta: float) -> void:
 		var head := camera.global_position
 		var shrink := maxf(0.1, 1.0 - lift / maxf(head.distance_to(base.origin), 0.5))
 		global_transform = Transform3D(base.basis.scaled(Vector3.ONE * shrink), head + (base.origin - head) * shrink)
-		var curve: float = screen.curve_inverse_radius()
+		var target_rot := effective_rot if shader_rot else 0.0
+		var target_off := -picture.y * EXTRA_BELOW * 0.5 if shader_rot else 0.0
 		if not is_equal_approx(curve, _last_flat_curve):
 			_last_flat_curve = curve
 			material.set_shader_parameter("flat_curve", curve)
+		if not is_equal_approx(target_rot, _last_flat_rot):
+			_last_flat_rot = target_rot
+			material.set_shader_parameter("flat_rotation", target_rot)
+		if not is_equal_approx(target_off, _last_quad_y_offset):
+			_last_quad_y_offset = target_off
+			material.set_shader_parameter("quad_y_offset", target_off)
 		return
 	if not is_equal_approx(_last_flat_curve, 0.0):
 		_last_flat_curve = 0.0
 		material.set_shader_parameter("flat_curve", 0.0)
+	if not is_equal_approx(_last_flat_rot, 0.0):
+		_last_flat_rot = 0.0
+		material.set_shader_parameter("flat_rotation", 0.0)
+	if not is_equal_approx(_last_quad_y_offset, 0.0):
+		_last_quad_y_offset = 0.0
+		material.set_shader_parameter("quad_y_offset", 0.0)
 	scale = Vector3.ONE
 	var forward := FloatPanel.level_forward(camera)
 	if follow == Vector3.ZERO:

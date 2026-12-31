@@ -347,6 +347,8 @@ if [ ! -f "$PREFIX/lib/libOpenEXRCore.a" ]; then
 	ninja -C "$SRC/openexr-$OPENEXR_VERSION/build" install >/dev/null
 fi
 
+python3 "$ROOT/packaging/build-jxl.py" --work "$SRC" --prefix "$PREFIX" --triple "$TRIPLE" --jobs "$JOBS"
+
 if [ ! -d "$PREFIX/include/vulkan" ]; then
 	cp -r /usr/include/vulkan "$PREFIX/include/"
 	[ -d /usr/include/vk_video ] && cp -r /usr/include/vk_video "$PREFIX/include/"
@@ -419,6 +421,8 @@ git -C "$EXT" apply "$ROOT/addons/ffmpeg/panorama-opt.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/resonance-sync.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-static-fix.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/audit-hardening.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/hw-fallback.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/jxl-image.patch"
 mkdir -p "$BUILD/site_scons"
 cat >"$BUILD/site_scons/site_init.py" <<'PYEOF'
 import os
@@ -541,6 +545,8 @@ install -m 644 "$SRC/ffmpeg-$FFMPEG_VERSION/COPYING.GPLv2" "$PAYLOAD/licenses/FF
 install -m 644 "$SRC/libdvdread/COPYING" "$PAYLOAD/licenses/libdvdread-COPYING.txt"
 install -m 644 "$SRC/libdvdnav/COPYING" "$PAYLOAD/licenses/libdvdnav-COPYING.txt"
 install -m 644 "$SRC/openexr-$OPENEXR_VERSION/LICENSE.md" "$PAYLOAD/licenses/OpenEXR-BSD-3-Clause.txt"
+install -m 644 "$SRC/libjxl/LICENSE" "$PAYLOAD/licenses/libjxl-BSD-3-Clause.txt"
+[ -f "$SRC/libjxl/PATENTS" ] && install -m 644 "$SRC/libjxl/PATENTS" "$PAYLOAD/licenses/libjxl-PATENTS.txt"
 install -m 644 "$DSD_SRC/LICENSE" "$PAYLOAD/licenses/DSD-Nexus-LGPL-2.1.txt"
 if [ -f "$SRC/libiconv-$LIBICONV_VERSION/COPYING.LIB" ]; then
 	install -m 644 "$SRC/libiconv-$LIBICONV_VERSION/COPYING.LIB" "$PAYLOAD/licenses/libiconv-LGPL.txt"

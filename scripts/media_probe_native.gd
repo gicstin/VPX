@@ -55,6 +55,20 @@ static func extract_frame(path: String, output: String, seek_sec: float, filter:
 	return img as Image if img is Image and not (img as Image).is_empty() else null
 
 
+static func decode_image_buffer(bytes: PackedByteArray, max_dim := 0) -> Image:
+	if not _has(&"decode_image_buffer"):
+		return null
+	var img: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"decode_image_buffer", bytes, max_dim)
+	return img as Image if img is Image and not (img as Image).is_empty() else null
+
+
+static func read_jxl_xmp(path: String) -> String:
+	if not _has(&"read_jxl_xmp"):
+		return ""
+	var xml: Variant = ClassDB.class_call_static(&"VPXMediaTools", &"read_jxl_xmp", path)
+	return str(xml) if xml is String else ""
+
+
 static func list_keyframes(path: String) -> PackedFloat64Array:
 	if not _has(&"list_keyframes"):
 		return PackedFloat64Array()

@@ -13,7 +13,7 @@ const LIMITS := {
 	"library_sort": [0, 5], "library_min_rating": [0, 5], "library_source": [0, 5], "library_filter": [0, 5],
 	"subtitle_auto": [0, 2], "subtitle_color": [0, 2], "sharpness_level": [0, 5], "audio_filter": [0, 2], "deband": [0, 3],
 	"screen_size": [20, 140], "screen_curve": [0, 1], "picture_zoom": [Settings.ZOOM_MIN, Settings.ZOOM_MAX], "flat_rotation": [-180, 180], "flat_image_repeat": [0, 2],
-	"photo_pan_x": [-0.5, 0.5], "photo_pan_y": [-0.5, 0.5], "fisheye_fov": [90, 270], "equirect_fov": [90, 360],
+	"photo_pan_x": [-0.5, 0.5], "photo_pan_y": [-0.5, 0.5], "flat_move_mode": [0, 1], "flat_offset_x": [-Settings.FLAT_OFFSET_LIMIT, Settings.FLAT_OFFSET_LIMIT], "flat_offset_y": [-Settings.FLAT_OFFSET_LIMIT, Settings.FLAT_OFFSET_LIMIT], "flat_offset_z": [-Settings.FLAT_OFFSET_LIMIT, Settings.FLAT_OFFSET_LIMIT], "fisheye_fov": [90, 270], "equirect_fov": [90, 360],
 	"stereo_depth": [-3, 3], "stereo_vertical": [-2, 2], "eye_roll": [-3, 3], "lens_k1": [-0.5, 0.5], "lens_k2": [-0.5, 0.5],
 	"crop_left": [0, 0.45], "crop_right": [0, 0.45], "crop_top": [0, 0.45], "crop_bottom": [0, 0.45],
 	"brightness": [0.2, 2], "hdr_exposure": [-8, 8], "gamma": [0.4, 2.2], "saturation": [0, 2], "volume": [0, 100],
