@@ -220,3 +220,103 @@ def binaural_headroom(ctx):
     x = signals.sine(1000, 2, -3.0)
     y = ctx.engine.new(layout="5.1", spatial=True).run(channel_feed("5.1", "FC", x))
     ctx.golden("surround FC -3 dBFS 1 kHz THD+N", analysis.thdn(y[:, 0], 1000), 3.0, " dBc")
+
+
+@check("surround", "speaker_telemetry_tracks_layout_and_channels")
+def speaker_telemetry_tracks_layout_and_channels(ctx):
+    r_stereo = ctx.engine.new(layout="stereo", spatial=True)
+    left_only = np.zeros((48000, 2), dtype=np.float32)
+    left_only[:, 0] = signals.sine(1000, 1, -12.0)
+    r_stereo.run(left_only)
+    sp_st = r_stereo.speakers()
+    ctx.true("stereo telemetry count", len(sp_st) == 2, len(sp_st))
+    ctx.ge("stereo FL active on left tone", sp_st[0]["rms"], 0.1)
+    ctx.le("stereo FR silent on left tone", sp_st[1]["rms"], 1e-6)
+
+    r_51 = ctx.engine.new(layout="5.1", spatial=True)
+    r_51.run(channel_feed("5.1", "SL", signals.sine(1000, 1, -12.0)))
+    sp_51 = {s["label"]: s for s in r_51.speakers()}
+    ctx.true("5.1 telemetry count", len(sp_51) == 6, len(sp_51))
+    ctx.ge("5.1 RL active on back-left tone", sp_51["RL"]["rms"], 0.1)
+    ctx.le("5.1 FL silent on back-left tone", sp_51["FL"]["rms"], 1e-6)
+
+    r_51s = ctx.engine.new(layout="5.1(side)", spatial=True)
+    r_51s.run(channel_feed("5.1", "SL", signals.sine(1000, 1, -12.0)))
+    sp_51s = {s["label"]: s for s in r_51s.speakers()}
+    ctx.true("5.1(side) telemetry count", len(sp_51s) == 6, len(sp_51s))
+    ctx.ge("5.1(side) SL active on SL tone", sp_51s["SL"]["rms"], 0.1)
+    ctx.le("5.1(side) FL silent on SL tone", sp_51s["FL"]["rms"], 1e-6)
+
+    r_lfe = ctx.engine.new(layout="5.1", spatial=True)
+    r_lfe.run(channel_feed("5.1", "LFE", signals.sine(60, 1, -12.0)))
+    sp_lfe = {s["label"]: s for s in r_lfe.speakers()}
+    ctx.true("5.1 LFE flagged", sp_lfe["LFE"]["lfe"])
+    ctx.true("5.1 LFE low exceeds high", sp_lfe["LFE"]["low"] > sp_lfe["LFE"]["high"] * 5.0 + 0.01, (sp_lfe["LFE"]["low"], sp_lfe["LFE"]["high"]))
+
+    r_71 = ctx.engine.new(layout="7.1", spatial=True)
+    r_71.run(np.zeros((24000, 8), dtype=np.float32))
+    sp_71 = r_71.speakers()
+    ctx.true("7.1 telemetry count", len(sp_71) == 8, len(sp_71))
+    ctx.le("7.1 silence reports exact zero rms", max(s["rms"] for s in sp_71), 0.0)
+
+    r_up = ctx.engine.new(layout="stereo", spatial=True, stereo_mode=3)
+    r_up.run(signals.program(1))
+    sp_up = [s["label"] for s in r_up.speakers()]
+    ctx.true("upmix telemetry exposes 5 virtual speakers", sp_up == ["FL", "FR", "C", "SL", "SR"], sp_up)
+
+    r_amb = ctx.engine.new(layout="ambisonic 1", spatial=True)
+    wy_left = np.zeros((24000, 4), dtype=np.float32)
+    tone = signals.sine(1000, 0.5, -12.0)
+    wy_left[:, 0] = tone
+    wy_left[:, 1] = tone
+    r_amb.listener_yaw(0.0)
+    r_amb.run(wy_left)
+    sp_a0 = r_amb.speakers()
+    for s in sp_a0:
+        if s["dir"][2] < 0:
+            ctx.true("ambisonic front label", "F" in s["label"] and abs(s["azimuth"]) < 90.0, s)
+        else:
+            ctx.true("ambisonic back label", s["label"][1] == "B" and abs(s["azimuth"]) > 90.0, s)
+    left_0 = max(s["rms"] for s in sp_a0 if s["dir"][0] < 0)
+    right_0 = max(s["rms"] for s in sp_a0 if s["dir"][0] > 0)
+    ctx.true("ambisonic world-left louder at yaw 0", left_0 > right_0 * 1.5, (left_0, right_0))
+    r_amb.listener_yaw(np.pi)
+    r_amb.run(wy_left)
+    sp_a1 = r_amb.speakers()
+    left_1 = max(s["rms"] for s in sp_a1 if s["dir"][0] < 0)
+    right_1 = max(s["rms"] for s in sp_a1 if s["dir"][0] > 0)
+    ctx.true("ambisonic world-left stays louder at yaw pi", left_1 > right_1 * 1.5, (left_1, right_1))
+
+    r_amb_hl = ctx.engine.new(layout="ambisonic 1+stereo", spatial=True)
+    r_amb_hl.run(np.zeros((4096, 6), dtype=np.float32))
+    sp_hl = {s["label"]: s for s in r_amb_hl.speakers()}
+    ctx.true("ambisonic head-locked FL not flagged lfe", not sp_hl["FL"]["lfe"])
+    ctx.true("ambisonic head-locked FR not flagged lfe", not sp_hl["FR"]["lfe"])
+
+    tone_blk = np.zeros((48000, 2), dtype=np.float32)
+    tone_blk[:24000, 0] = signals.sine(1000, 0.5, -12.0)
+    r_b256 = ctx.engine.new(layout="stereo", spatial=True)
+    r_b256.run(tone_blk, block=256)
+    r_b4096 = ctx.engine.new(layout="stereo", spatial=True)
+    r_b4096.run(tone_blk, block=4096)
+    rms_256 = r_b256.speakers()[0]["rms"]
+    rms_4096 = r_b4096.speakers()[0]["rms"]
+    ctx.le("block-size-invariant meter decay", abs(rms_256 - rms_4096) / max(rms_256, rms_4096, 1e-6), 0.10)
+
+    r_off = ctx.engine.new(layout="stereo", spatial=True)
+    r_off.set_telemetry_enabled(False)
+    r_off.run(left_only)
+    ctx.le("telemetry disabled reports zero rms", r_off.speakers()[0]["rms"], 0.0)
+    r_off.set_telemetry_enabled(True)
+    r_off.run(left_only)
+    ctx.ge("telemetry re-enabled restores rms", r_off.speakers()[0]["rms"], 0.1)
+
+    r_mono = ctx.engine.new(layout="5.1", spatial=True, mono=True)
+    r_mono.run(channel_feed("5.1", "FL", signals.sine(1000, 1, -12.0)))
+    sp_m = r_mono.speakers()
+    ctx.true("mono telemetry reports single C speaker", len(sp_m) == 1 and sp_m[0]["label"] == "C", sp_m)
+    ctx.ge("mono C speaker active", sp_m[0]["rms"], 0.05)
+
+    r_ang = ctx.engine.new(layout="stereo", spatial=True, stereo_mode=1, stereo_angle=30.0)
+    r_ang.set(stereo_angle=55.0)
+    ctx.le("paused stereo_angle updates telemetry azimuth", abs(r_ang.speakers()[0]["azimuth"] - 55.0), 0.1)

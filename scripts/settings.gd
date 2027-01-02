@@ -24,6 +24,7 @@ enum LibraryFilter { ALL, FLAT_2D, FLAT_3D, VR_180, VR_360, PHOTOS }
 enum AudioFilter { OFF, LEVEL, NIGHT }
 enum Deband { OFF, LOW, MEDIUM, HIGH }
 enum StereoMode { OFF, SPEAKERS, CROSSFEED, UPMIX }
+enum SpeakerDisplay { OFF, STAGE, WAVES }
 
 const CONFIG_PATH := "user://settings.cfg"
 const VISUALIZER_PRESET_MAX := 112
@@ -164,6 +165,8 @@ const FORMAT_PRESETS := [
 	["360 SBS", ProjectionMode.EQUIRECT_360, Stereo.SIDE_BY_SIDE],
 	["360 OU", ProjectionMode.EQUIRECT_360, Stereo.OVER_UNDER],
 	["Fisheye SBS", ProjectionMode.FISHEYE, Stereo.SIDE_BY_SIDE],
+	["360 EAC", ProjectionMode.EAC, Stereo.MONO],
+	["360 Cube", ProjectionMode.CUBEMAP, Stereo.MONO],
 ]
 const FORMAT_PROPERTIES := ["projection", "stereo", "swap_eyes", "fisheye_fov", "alpha_mask", "stereo_depth", "stereo_vertical", "picture_zoom", "flat_rotation", "flat_flip_h", "flat_flip_v", "single_eye", "photo_pan_x", "photo_pan_y", "equirect_fov", "eye_roll", "lens_k1", "lens_k2", "crop_left", "crop_top", "crop_right", "crop_bottom"]
 const VIEW_ADJUST := {"stereo_depth": 0.0, "stereo_vertical": 0.0, "picture_zoom": 1.0, "flat_rotation": 0.0, "flat_flip_h": false, "flat_flip_v": false, "single_eye": false, "photo_pan_x": 0.0, "photo_pan_y": 0.0, "equirect_fov": 180.0, "eye_roll": 0.0, "lens_k1": 0.0, "lens_k2": 0.0, "crop_left": 0.0, "crop_top": 0.0, "crop_right": 0.0, "crop_bottom": 0.0}
@@ -268,6 +271,7 @@ var upmix_ambience := 0.5
 var audio_mono := false
 var dialogue_boost := false
 var audio_filter := AudioFilter.OFF
+var speaker_display := SpeakerDisplay.OFF
 var remote_control := false
 var sleep_timer := SleepTimer.OFF
 var playback_speed := 1.0
@@ -628,6 +632,9 @@ func apply(property: StringName, value: Variant) -> void:
 	if property == &"flat_move_mode":
 		if not (value is int or value is float) or not is_finite(float(value)): return
 		value = clampi(int(value), FlatMoveMode.SLIDE, FlatMoveMode.ORBIT)
+	if property == &"speaker_display":
+		if not (value is int or value is float) or not is_finite(float(value)): return
+		value = clampi(int(value), SpeakerDisplay.OFF, SpeakerDisplay.WAVES)
 	if property in [&"flat_offset_x", &"flat_offset_y", &"flat_offset_z"]:
 		if not (value is float or value is int) or not is_finite(float(value)): return
 		value = clampf(float(value), -FLAT_OFFSET_LIMIT, FLAT_OFFSET_LIMIT)
@@ -947,6 +954,7 @@ func load_config() -> void:
 	_validate_visualizer()
 	_validate_spatial()
 	_validate_stereo()
+	speaker_display = clampi(int(speaker_display), SpeakerDisplay.OFF, SpeakerDisplay.WAVES)
 	background = clampi(int(background), Background.CHROMA_KEY, Background.PANORAMA)
 	subtitle_size = clampf(subtitle_size, 0.5, 2.5) if is_finite(subtitle_size) else 1.0
 	scene_panorama_exposure = clampf(scene_panorama_exposure, -8.0, 8.0) if is_finite(scene_panorama_exposure) else 0.0
@@ -1009,7 +1017,7 @@ func _persisted() -> PackedStringArray:
 		"audio_language", "subtitle_auto", "subtitle_language", "subtitle_size", "subtitle_size_by_format", "subtitle_offset", "subtitle_color", "subtitle_box", "subtitle_distance", "subtitle_depth",
 		"last_directory", "last_file", "library_view", "library_flat_view", "library_favorites_only", "library_unplayed_only", "library_min_rating", "library_sort", "library_source", "library_filter", "library_tab_session", "library_folder_scroll", "network_servers",
 		"stereo_depth", "stereo_vertical", "picture_zoom", "single_eye", "flat_image_repeat", "photo_pan_x", "photo_pan_y",
-		"auto_crop", "deband", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter",
+		"auto_crop", "deband", "compositor_layer", "spatial_audio", "spatial_audio_explicit", "spatial_preset", "spatial_overrides", "spatial_yaw_offset", "stereo_mode", "stereo_angle", "stereo_amount", "crossfeed_db", "crossfeed_hz", "air_db", "stereo_tracked", "head_width_cm", "room_amount", "stereo_distance", "bass_translate", "upmix_centre", "upmix_ambience", "audio_mono", "dialogue_boost", "audio_filter", "speaker_display",
 		"remote_control", "flat_video_pan", "flat_move_mode", "flat_offset_x", "flat_offset_y", "flat_offset_z", "quick_custom_slots", "music_visualizer", "accent_color", "dynamic_accent", "ui_size", "vr_panel_width", "vr_panel_height", "text_size", "rail_collapsed", "radial_sticky",
 		"music_visualizer_mode", "immersive_music_visualizer", "visualizer_overlay", "visualizer_overlay_opacity", "visualizer_background_dim", "visualizer_atmosphere", "visualizer_preset", "visualizer_favorites", "visualizer_starred_only", "visualizer_shuffle", "visualizer_quality", "visualizer_intensity", "visualizer_sensitivity", "visualizer_motion", "visualizer_zoom", "visualizer_sync", "visualizer_auto_change", "visualizer_grab_mode",
 	])

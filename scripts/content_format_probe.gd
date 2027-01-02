@@ -88,7 +88,25 @@ static func merge_binary_meta(stream_meta: Dictionary, file_meta: Dictionary) ->
 	return merged
 
 
-static func resolve_initial(path: String, aspect: float, stream_metadata: Dictionary, is_image: bool) -> Dictionary:
+static func _has_explicit_filename_tags(path: String, title := "") -> bool:
+	var tags := FormatDetector.tags_from_name(path)
+	if not title.is_empty():
+		var title_tags := FormatDetector.tags_from_name(title)
+		if (int(title_tags["projection"]) > 0 and not bool(title_tags["projection_conflict"])) or bool(title_tags["alpha"]):
+			return true
+	return (int(tags["projection"]) > 0 and not bool(tags["projection_conflict"])) or bool(tags["alpha"])
+
+
+static func resolve_initial(path: String, aspect: float, stream_metadata: Dictionary, is_image: bool, title := "") -> Dictionary:
+	if _has_explicit_filename_tags(path, title):
+		var tagged_meta := FileFormatScanner.scan_file(path)
+		var base_meta := {} if is_image else stream_metadata
+		var merged_t := merge_binary_meta(base_meta, tagged_meta)
+		var file_fmt := FormatDetector.format_from_metadata(tagged_meta) if not tagged_meta.is_empty() else {"projection": -1, "stereo": -1}
+		var base_fmt := FormatDetector.format_from_metadata(base_meta) if not base_meta.is_empty() else {"projection": -1, "stereo": -1}
+		var bin_override := (int(file_fmt["projection"]) >= 0 and int(base_fmt["projection"]) < 0) or (int(file_fmt["stereo"]) >= 0 and int(base_fmt["stereo"]) < 0)
+		var guess := FormatDetector.guess_format(path, aspect, merged_t, title)
+		return {"cached": false, "filename_tagged": true, "guess": guess, "binary_meta": merged_t, "binary_override": bin_override, "fingerprint": "", "aspect": aspect}
 	var fp := FileFormatScanner.fingerprint(path)
 	if not fp.is_empty():
 		var cached := FileFormatScanner.get_cached(fp)
@@ -127,9 +145,34 @@ static func _apply_format_dict(fmt: Dictionary, emit_if_changed := false) -> voi
 
 static func apply_initial(target_player: VPXPlayer, path: String, apply_settings := true) -> void:
 	var is_img := target_player.is_image()
-	var info := resolve_initial(path, target_player.aspect_ratio(), target_player.stream_metadata, is_img)
+	var info := resolve_initial(path, target_player.aspect_ratio(), target_player.stream_metadata, is_img, target_player.source_title)
 	target_player.set_meta("content_fp", str(info["fingerprint"]))
 	target_player.set_meta("content_binary_meta", info["binary_meta"])
+	if bool(info.get("filename_tagged", false)):
+		var guess: Dictionary = info["guess"]
+		var alpha := Settings.AlphaMask.NONE if is_img else (Settings.AlphaMask.PACKED_CORNERS if bool(guess.get("alpha", false)) else int(Library.get_pref(path, VPXPlayer.ALPHA_PROBE_KEY, Settings.AlphaMask.NONE)))
+		if alpha == Settings.AlphaMask.STACKED_BELOW:
+			guess = FormatDetector.guess_format(path, target_player.aspect_ratio() * 2.0, info["binary_meta"], target_player.source_title)
+		var applied_fmt := {
+			"projection": int(guess["projection"]),
+			"stereo": int(guess["stereo"]),
+			"swap_eyes": bool(guess["swap"]),
+			"fisheye_fov": float(guess["fov"]) if float(guess["fov"]) > 0.0 else 180.0,
+			"equirect_fov": float(guess["equirect_fov"]) if float(guess["equirect_fov"]) > 0.0 else 180.0,
+			"alpha_mask": alpha,
+		}
+		if apply_settings:
+			_apply_format_dict(applied_fmt, false)
+		if bool(info.get("binary_override", false)):
+			applied_fmt["confidence"] = 1.0
+			applied_fmt["reason"] = "Embedded metadata"
+			target_player.detected_content_format = applied_fmt
+		else:
+			target_player.detected_content_format = {}
+		target_player.probe_wanted = false
+		if not apply_settings:
+			MediaInfo.updated.emit(path)
+		return
 	if bool(info["cached"]):
 		var verdict: Dictionary = info["verdict"]
 		if apply_settings:

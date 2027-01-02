@@ -217,6 +217,7 @@ static func build_media_page(page: VBoxContainer, ui: Control) -> void:
 	Rows.dropdown(audio, "Preferred audio language", &"audio_language", PackedStringArray(["File default"]) + languages.names())
 	Rows.toggle(audio, "Spatial audio (surround and 360 sound follow your head)", &"spatial_audio")
 	var sc: VBoxContainer = load("res://scripts/spatial_controls.gd").new()
+	sc.stage_player = ui.player
 	ui._spatial_controls = sc
 	sc.name_requested.connect(func() -> void:
 		ui.keyboard_purpose = "spatial_preset"
@@ -225,6 +226,7 @@ static func build_media_page(page: VBoxContainer, ui: Control) -> void:
 	sc.reset_center_requested.connect(ui.spatial_reset_requested.emit)
 	audio.add_child(sc)
 	audio.add_child(load("res://scripts/stereo_controls.gd").new())
+	Rows.choice(audio, "Show speakers in 3D", &"speaker_display", PackedStringArray(["Off", "Stage", "Waves"]))
 	Rows.toggle(audio, "Downmix to mono", &"audio_mono")
 	Rows.toggle(audio, "Dialogue boost", &"dialogue_boost")
 	Rows.choice(audio, "Loudness", &"audio_filter", PackedStringArray(["Off", "Even out", "Night mode"]))

@@ -134,6 +134,18 @@ static func put_cached(fp: String, verdict: Dictionary) -> void:
 	_write_cache_atomic(snapshot)
 
 
+static func erase_cached(fp: String) -> void:
+	if fp.is_empty():
+		return
+	_cache_mutex.lock()
+	_ensure_loaded_locked()
+	var changed := _cache.erase(fp)
+	var snapshot := JSON.stringify({"v": CACHE_VERSION, "entries": _cache}) if changed else ""
+	_cache_mutex.unlock()
+	if changed:
+		_write_cache_atomic(snapshot)
+
+
 static func clear_memory_cache() -> void:
 	_cache_mutex.lock()
 	_cache.clear()

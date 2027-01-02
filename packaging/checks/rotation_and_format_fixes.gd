@@ -196,7 +196,7 @@ func _run() -> void:
 		var fmt_item: Dictionary = root_menu["items"][2]
 		var fmt_menu: Dictionary = main._build_radial_menu("format")
 		check(str(fmt_item["badge"]) == pair[2], "Quick Wheel root badge shows %s (got %s)" % [pair[2], fmt_item["badge"]])
-		check(str(fmt_menu["subtitle"]) == pair[2], "Quick Wheel format subtitle shows %s (got %s)" % [pair[2], fmt_menu["subtitle"]])
+		check(str(fmt_menu["subtitle"]).begins_with(pair[2]), "Quick Wheel format subtitle shows %s (got %s)" % [pair[2], fmt_menu["subtitle"]])
 		check(main.action_value(settings.StickAction.FORMAT_ALL) == pair[2], "action_value shows %s" % pair[2])
 	var fmt_menu_final: Dictionary = main._build_radial_menu("format")
 	var has_fisheye_sbs := false

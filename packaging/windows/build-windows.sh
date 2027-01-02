@@ -423,6 +423,7 @@ git -C "$EXT" apply "$ROOT/addons/ffmpeg/audio-static-fix.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/audit-hardening.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/hw-fallback.patch"
 git -C "$EXT" apply "$ROOT/addons/ffmpeg/jxl-image.patch"
+git -C "$EXT" apply "$ROOT/addons/ffmpeg/speaker-telemetry.patch"
 mkdir -p "$BUILD/site_scons"
 cat >"$BUILD/site_scons/site_init.py" <<'PYEOF'
 import os

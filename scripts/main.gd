@@ -57,7 +57,7 @@ const FORMAT_ACTION_NAMES := {
 	Settings.StickAction.FORMAT_3D: "3D format",
 	Settings.StickAction.FORMAT_ALL: "Format",
 }
-const FORMAT_ICONS := ["fmt_2d_flat", "fmt_3d_sbs", "fmt_3d_ou", "fmt_180_sbs", "fmt_180_ou", "fmt_180_mono", "fmt_360_mono", "fmt_360_sbs", "fmt_360_ou", "fmt_fisheye_sbs"]
+const FORMAT_ICONS := ["fmt_2d_flat", "fmt_3d_sbs", "fmt_3d_ou", "fmt_180_sbs", "fmt_180_ou", "fmt_180_mono", "fmt_360_mono", "fmt_360_sbs", "fmt_360_ou", "fmt_fisheye_sbs", "fmt_360_eac", "fmt_360_cube"]
 const PANEL_RESIZE_SNAP_MARGIN := 0.025
 const VR_PANEL_MAX_BACKING := Vector2(4096.0, 2560.0)
 const VR_PANEL_BACKING_BUCKET := 192
@@ -302,6 +302,7 @@ func _ready() -> void:
 		add_child(seek_bar)
 		vr_seek_ctrl.bind(self)
 	VRFlatGrab.bind_video_layer_overlays(self)
+	preload("res://scripts/speaker_stage_hook.gd").init_stage(self)
 	Settings.changed.connect(_refresh_radial_menu)
 	player.tracks.changed.connect(_refresh_radial_menu)
 	panel.visibility_changed.connect(func() -> void:
@@ -1373,6 +1374,7 @@ func _apply_settings() -> void:
 		_music_visualizer = PerfHelpers.make_music_visualizer(self)
 	_sync_ui_profile()
 	_apply_vr_panel_scale(true)
+	preload("res://scripts/speaker_stage_hook.gd").sync_stage(self)
 	if not Settings.follow_posture:
 		reclined = false
 	if Settings.lock_horizon and not is_zero_approx(Settings.angle_roll) and grab_controller == null:
@@ -1660,7 +1662,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 				],
 			}
 		"format":
-			return preload("res://scripts/quick_panel_helpers.gd").build_radial_format_menu(FORMAT_ICONS)
+			return preload("res://scripts/quick_panel_helpers.gd").build_radial_format_menu(FORMAT_ICONS, player)
 		"scene":
 			return {
 				"id": "scene",
@@ -1673,7 +1675,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 					{"id": "picture_menu", "label": "Picture", "icon": "picture", "submenu": "picture", "trigger_opens_submenu": true, "badge": "%.0f%%" % (Settings.brightness * 100.0)},
 					{"id": "bg:%d" % Settings.Background.CHROMA_KEY, "label": "Chroma Key", "icon": "pick", "active": Settings.background == Settings.Background.CHROMA_KEY},
 					{"id": "toggle:lock_horizon", "label": "Horizon", "icon": "angles", "active": Settings.lock_horizon},
-					{"id": "toggle:follow_posture", "label": "Posture", "icon": "headset", "active": Settings.follow_posture},
+					{"id": "toggle:follow_posture", "label": "Lying down", "icon": "headset", "active": Settings.follow_posture},
 				],
 			}
 		"view":
@@ -1693,6 +1695,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 					{"id": "reset_position", "label": "Reset Pos", "icon": "reset"},
 					{"id": "size_or_zoom_down", "label": "Size −" if flat_mode else "Zoom −", "icon": "minus"},
 					{"id": "open_menu", "label": "Full Menu", "icon": "library", "closes": true},
+					{"id": "open_quick_custom", "label": "Quick Panel", "icon": "tune", "closes": true},
 				],
 			}
 		"picture":
@@ -1764,24 +1767,7 @@ func _build_radial_menu(menu_id: String) -> Dictionary:
 			var sub_info := "Size %.0f%% · Delay %+.1fs" % [Settings.subtitle_size * 100.0, Settings.subtitle_delay] if absf(Settings.subtitle_delay) > 0.05 else "Size %.0f%%" % (Settings.subtitle_size * 100.0)
 			return {"id": "subtitles", "title": "Subtitles", "subtitle": sub_info, "items": items}
 		"audio":
-			var stereo_names := ["Off", "Speakers", "Crossfeed", "Upmix"]
-			var cal_badge := "%+.0f°" % Settings.spatial_yaw_offset if absf(Settings.spatial_yaw_offset) > 0.05 else ""
-			var audio_sub := "Muted" if Settings.muted else "%d%% · %s" % [Settings.volume, "Spatial" if Settings.spatial_audio else "Standard"]
-			return {
-				"id": "audio",
-				"title": "Audio",
-				"subtitle": audio_sub,
-				"items": [
-					{"id": "toggle:spatial_audio", "label": "Spatial", "icon": "headset", "active": Settings.spatial_audio, "badge": "On" if Settings.spatial_audio else "Off"},
-					{"id": "spatial_center", "label": "Set Center", "icon": "recenter", "badge": cal_badge, "active": absf(Settings.spatial_yaw_offset) > 0.05},
-					{"id": "stereo_mode", "label": "Stereo", "icon": "audio", "submenu": "stereo", "trigger_opens_submenu": true, "badge": stereo_names[clampi(Settings.stereo_mode, 0, 3)], "active": Settings.stereo_mode > 0},
-					{"id": "audio_tracks", "label": "Tracks", "icon": "playlist", "submenu": "audio_tracks", "trigger_opens_submenu": true, "badge": "%d" % player.tracks.audio_tracks.size()},
-					{"id": "toggle:dialogue_boost", "label": "Dialogue", "icon": "tune", "active": Settings.dialogue_boost, "badge": "On" if Settings.dialogue_boost else "Off"},
-					{"id": "audio_mute", "label": "Mute", "icon": "volume_off" if Settings.muted else "volume", "active": Settings.muted, "badge": "Muted" if Settings.muted else "%d%%" % Settings.volume},
-					{"id": "vol_down", "label": "Vol −", "icon": "minus"},
-					{"id": "vol_up", "label": "Vol +", "icon": "plus", "badge": "%d%%" % Settings.volume},
-				],
-			}
+			return preload("res://scripts/speaker_stage_hook.gd").build_radial_audio_menu(player)
 		"stereo":
 			var modes := [["Off", "close"], ["Speakers", "audio"], ["Crossfeed", "tune"], ["Upmix", "sparkle"]]
 			var items: Array = []
@@ -1942,6 +1928,8 @@ func _run_radial_action(action_id: String) -> void:
 			ui.set_rating(target_path, stars)
 			_show_status(("Rated %s (%d/5)" % [Library.rating_stars(stars), stars]) if stars > 0 else "Rating cleared")
 		return
+	if preload("res://scripts/speaker_stage_hook.gd").handle_radial_action(self, action_id):
+		return
 	match action_id:
 		"recenter":
 			recenter()
@@ -1952,9 +1940,6 @@ func _run_radial_action(action_id: String) -> void:
 		"open_menu":
 			ui.show_main()
 			_open_menu()
-		"open_quick", "open_quick_format":
-			_open_menu()
-			ui.open_quick(ui.QUICK_FORMAT_TAB if action_id == "open_quick_format" else -1)
 		"play_pause":
 			if player._audio_only_playing():
 				player.toggle_pause()
@@ -2054,15 +2039,6 @@ func _run_radial_action(action_id: String) -> void:
 		"sub_delay_up":
 			Settings.apply("subtitle_delay", snappedf(clampf(Settings.subtitle_delay + 0.2, -30.0, 30.0), 0.1))
 			_show_status("Subtitle delay %+.1f s" % Settings.subtitle_delay)
-		"spatial_center":
-			calibrate_spatial_center()
-		"stereo_mode":
-			var next_stereo := (Settings.stereo_mode + 1) % 4
-			Settings.apply("stereo_mode", next_stereo)
-			var labels := ["Off", "Speakers", "Crossfeed", "Upmix"]
-			_show_status("Stereo  " + labels[next_stereo])
-		"audio_tracks":
-			_key_action(Settings.StickAction.AUDIO_TRACK, 1)
 		"speed":
 			if not player.is_live():
 				var speeds := [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -2073,56 +2049,6 @@ func _run_radial_action(action_id: String) -> void:
 						break
 				Settings.apply("playback_speed", speeds[next_i])
 				_show_status("Speed %s" % RadialMenu.format_speed(speeds[next_i]))
-		"audio_mute":
-			Settings.apply("muted", not Settings.muted)
-			_show_status("Muted" if Settings.muted else "Unmuted")
-		"vol_down":
-			Settings.apply("volume", clampi(Settings.volume - VOLUME_STEP, 0, 100))
-			_show_status("Volume %d%%" % Settings.volume)
-		"vol_up":
-			Settings.apply("volume", clampi(Settings.volume + VOLUME_STEP, 0, 100))
-			if Settings.muted:
-				Settings.apply("muted", false)
-			_show_status("Volume %d%%" % Settings.volume)
-		"vis_toggle", "visualizer":
-			if _radial_visuals_active():
-				Settings.apply("immersive_music_visualizer", false)
-				if Settings.visualizer_overlay and not player.is_music_mode():
-					Settings.apply("visualizer_overlay", false)
-				_show_status("Visualiser off")
-			else:
-				_ensure_radial_visuals_on()
-				var name: String = Settings.VISUALIZER_PRESETS[clampi(Settings.visualizer_preset, 0, Settings.VISUALIZER_PRESETS.size() - 1)]
-				_show_status("Visualiser · " + name)
-		"vis_prev":
-			_ensure_radial_visuals_on()
-			Settings.cycle_visualizer_preset(-1)
-		"vis_next":
-			_ensure_radial_visuals_on()
-			Settings.cycle_visualizer_preset(1)
-		"vis_random":
-			_ensure_radial_visuals_on()
-			Settings.random_visualizer_preset()
-		"vis_star":
-			Settings.toggle_visualizer_favorite(Settings.visualizer_preset)
-		"vis_intensity_up":
-			Settings.apply("visualizer_intensity", snappedf(clampf(Settings.visualizer_intensity + 0.15, 0.0, 1.5), 0.05))
-		"vis_intensity_down":
-			Settings.apply("visualizer_intensity", snappedf(clampf(Settings.visualizer_intensity - 0.15, 0.0, 1.5), 0.05))
-		"vis_quality_cycle":
-			Settings.apply("visualizer_quality", (Settings.visualizer_quality + 1) % 4)
-		"vis_compact_mode":
-			Settings.apply("music_visualizer_mode", 0 if Settings.music_visualizer_mode == 2 else 2)
-			if not Settings.music_visualizer:
-				Settings.apply("music_visualizer", true)
-		"vis_overlay_opacity_cycle":
-			var stops: Array[float] = [0.35, 0.65, 0.90, 1.0]
-			var next_op: float = stops[0]
-			for s: float in stops:
-				if s > Settings.visualizer_overlay_opacity + 0.05:
-					next_op = s
-					break
-			Settings.apply("visualizer_overlay_opacity", next_op)
 		"mark_prev":
 			if not player._audio_only_playing():
 				player.step_mark(-1)
@@ -2533,6 +2459,8 @@ func _handle_key(event: InputEventKey) -> bool:
 	if _image_navigation_active() and panorama_stepper.handle_image_key(self, event, ctrl):
 		return true
 	match event.keycode:
+		KEY_Q when bare and event.shift_pressed:
+			return true if event.echo else preload("res://scripts/speaker_stage_hook.gd").handle_shift_q(self)
 		KEY_Q when bare and not event.shift_pressed:
 			if not event.echo:
 				var rm := radial_menu

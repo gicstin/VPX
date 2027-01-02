@@ -15,6 +15,7 @@ static func rebuild_tracks(qp: Control) -> void:
 		if not audio.is_empty():
 			audio.append(["Off", -1])
 		fill_list(qp, qp.audio_list, audio, tracks.audio_choice, func(value: int) -> void: tracks.select_audio(value), "No audio in this video")
+	preload("res://scripts/speaker_stage_hook.gd").sync_quick_audio(qp)
 	if qp.subtitle_list == null:
 		return
 	var query: String = qp.subtitle_query.strip_edges().to_lower()
@@ -54,7 +55,7 @@ static func sync_panel(qp: Control) -> void:
 	for row in qp.hdr_rows:
 		row.visible = hdr
 	if qp.format_grid != null:
-		qp.format_grid.columns = 3 if Settings.text_size > 1.1 else 5
+		qp.format_grid.columns = 3 if Settings.text_size > 1.1 else 4
 	if not qp._preset_buttons.is_empty():
 		var matching := Settings.matching_preset()
 		for i in qp._preset_buttons.size():
@@ -65,6 +66,7 @@ static func sync_panel(qp: Control) -> void:
 		qp.format_guide.refresh()
 	if qp.custom_tab != null:
 		qp.custom_tab.refresh_visibility()
+	preload("res://scripts/speaker_stage_hook.gd").sync_quick_audio(qp)
 
 
 static func open_rename_section(ui: Control) -> void:
@@ -458,7 +460,7 @@ static func sync_main_format_cards(ui: Control, profile_changed := false) -> voi
 			guide.refresh()
 
 
-static func build_radial_format_menu(format_icons: Array) -> Dictionary:
+static func build_radial_format_menu(format_icons: Array, player: VPXPlayer = null) -> Dictionary:
 	var current := Settings.matching_preset()
 	var items: Array = []
 	for i in Settings.FORMAT_PRESETS.size():
@@ -474,10 +476,17 @@ static func build_radial_format_menu(format_icons: Array) -> Dictionary:
 		"icon": "repeat",
 		"active": Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO,
 	})
-	items.append({
+	var info := preload("res://scripts/speaker_stage_hook.gd").radial_format_hint(player)
+	var details := {
 		"id": "open_quick_format",
 		"label": "Details",
 		"icon": "tune",
 		"closes": true,
-	})
-	return {"id": "format", "title": "Format", "subtitle": VPXPlayer.format_label(Settings.projection, Settings.stereo), "items": items}
+	}
+	if bool(info.get("differs", false)):
+		details["badge"] = "Guess"
+	items.append(details)
+	var subtitle := VPXPlayer.format_label(Settings.projection, Settings.stereo)
+	if not str(info.get("suffix", "")).is_empty():
+		subtitle += str(info["suffix"])
+	return {"id": "format", "title": "Format", "subtitle": subtitle, "items": items}

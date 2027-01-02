@@ -491,6 +491,8 @@ static func bind_video_layer_overlays(main: Node) -> void:
 		return
 	var all_nodes: Array = [main.seek_bar, main.osd, main.music_panel, main.level_gauge, main.zoom_indicator]
 	var blockers: Array = [main.seek_bar, main.music_panel, main.level_gauge]
+	if main.has_meta("_speaker_stage_3d"):
+		blockers.append(main.get_meta("_speaker_stage_3d"))
 	vl.call("set_overlays", all_nodes)
 	if vl.has_method("set_blocking_overlays"):
 		vl.call("set_blocking_overlays", blockers)

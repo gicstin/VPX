@@ -35,6 +35,7 @@ const PAGE_ICONS := {"Format": "projection", "Picture": "display", "Angles": "an
 const QUICK_FORMAT_TAB := 2
 const QUICK_AUDIO_TAB := 3
 const QUICK_SUBTITLE_TAB := 4
+const QUICK_CUSTOM_TAB := 6
 const SOURCES := [["Folder", "folder"], ["Recent", "recent"], ["Favourites", "star_outline"], ["Places", "drive"], ["Network", "network"], ["Discover", "audio"]]
 const SORTS := ["Name", "Newest", "Largest", "Play count", "Last watched", "Highest rated"]
 const RATING_FILTERS := ["Any ★", "1★+", "2★+", "3★+", "4★+", "5★"]
@@ -120,6 +121,7 @@ const CHEAT_SHEET := [
 	["L", "A–B loop, Shift clears"],
 	["M / S / R", "Mute / shuffle / recenter"],
 	["Hold Q", "Radial quick-wheel (sweep mouse, release to run)"],
+	["Shift + Q", "Open / close Quick Panel (Custom, Screen, Format, Audio, Subtitles)"],
 	["Shift + R / Alt + R", "Rotate 2D video +90° / -90°"],
 	["Ctrl + Shift + A", "Open all Library tabs list"],
 	["F11", "Fullscreen, also Alt + Enter"],
@@ -1375,9 +1377,10 @@ func open_quick(tab := -1) -> void:
 	$Sheet.visible = false
 	seek_bubble.visible = false
 	var qp := _get_quick()
-	qp.visible = true
+	tab = preload("res://scripts/speaker_stage_hook.gd").open_quick_tab_default(self, tab)
 	if tab >= 0:
 		qp.show_tab(tab)
+	qp.visible = true
 
 
 func show_main() -> void:
@@ -1417,7 +1420,7 @@ const FORMAT_PRESET_ICONS := [
 	"fmt_2d_flat", "fmt_3d_sbs", "fmt_3d_ou",
 	"fmt_180_sbs", "fmt_180_ou", "fmt_180_mono",
 	"fmt_360_mono", "fmt_360_sbs", "fmt_360_ou",
-	"fmt_fisheye_sbs",
+	"fmt_fisheye_sbs", "fmt_360_eac", "fmt_360_cube",
 ]
 
 
@@ -2054,7 +2057,6 @@ func _decorate() -> void:
 		"NextButton": "Next file (N)",
 		"BackButton": "Seek back 10 seconds (Left arrow)",
 		"ForwardButton": "Seek forward 10 seconds (Right arrow)",
-		"TuneButton": "Open Quick Panel (screen, format, audio, subtitles, custom)",
 		"SubtitleButton": "Choose subtitle track or load a subtitle file",
 		"PickButton": "Pick the passthrough key colour from the video",
 		"PanoramaChooseButton": "Choose a panorama, HDRI or EXR image for the scene background",
@@ -2072,7 +2074,7 @@ func _decorate() -> void:
 	%BackButton.icon = VpxTheme.icon("seek_back_10", 30)
 	%ForwardButton.icon = VpxTheme.icon("seek_forward_10", 30)
 	%PickButton.icon = VpxTheme.icon("pick", 26)
-	%TuneButton.icon = VpxTheme.icon("tune")
+	preload("res://scripts/speaker_stage_hook.gd").style_tune_button(self)
 	%SubtitleButton.icon = VpxTheme.icon("subtitles")
 	%ResetPicture.icon = VpxTheme.icon("reset", 26)
 	%ResetAngles.icon = VpxTheme.icon("reset", 26)
@@ -2569,7 +2571,7 @@ func _update_stats() -> void:
 	var decode := "hw" if player.hardware_decoding else "sw"
 	var measured := player.shown_fps()
 	var shown := "%.0f/%.0f fps video" % [measured, player.playback_fps()] if measured > 0.0 else "%.2f fps video" % player.playback_fps()
-	stats_label.text = "%s  ·  %s  ·  %s decode" % [shown, res, decode]
+	stats_label.text = "%s  ·  %s  ·  %s decode%s" % [shown, res, decode, preload("res://scripts/speaker_stage_hook.gd").stats_audio_suffix(player)]
 	if %System.visible:
 		var tier := int(player.playback.get_frame_info().get("adaptive_tier", 0)) if player.playback != null else 0
 		info_label.text = "\n".join(PackedStringArray([
@@ -3006,6 +3008,7 @@ func _build_format_presets_popup() -> void:
 		format_presets_popup.hide()
 		open_quick(QUICK_FORMAT_TAB))
 	header.add_child(more)
+	preload("res://scripts/speaker_stage_hook.gd").attach_format_popup_info(self, vbox)
 	var grid := GridContainer.new()
 	grid.columns = 2
 	grid.add_theme_constant_override("h_separation", 8)
@@ -3059,7 +3062,7 @@ func _refresh_format_popup_profile() -> void:
 	_style_format_badge()
 
 
-func _sync_format_popup() -> void:
+func _sync_format_popup(force := false) -> void:
 	if format_presets_popup == null:
 		return
 	var active := Settings.matching_preset()
@@ -3068,6 +3071,7 @@ func _sync_format_popup() -> void:
 	if format_popup_swap != null:
 		format_popup_swap.set_pressed_no_signal(Settings.swap_eyes)
 		format_popup_swap.visible = Settings.stereo != Settings.Stereo.MONO
+	preload("res://scripts/speaker_stage_hook.gd").sync_format_popup_info(self, force)
 
 
 func _toggle_format_presets_popup() -> void:
@@ -3076,7 +3080,7 @@ func _toggle_format_presets_popup() -> void:
 	if format_presets_popup.visible:
 		format_presets_popup.hide()
 		return
-	_sync_format_popup()
+	_sync_format_popup(true)
 	format_presets_popup.reset_size()
 	var size := Vector2(format_presets_popup.get_contents_minimum_size()) + Vector2(28, 28)
 	var badge_rect := format_badge.get_global_rect()
@@ -5413,8 +5417,9 @@ func refresh_profile() -> void:
 		button.custom_minimum_size.y = hit
 	%KeyRow.custom_minimum_size.y = VpxTheme.row_height()
 	%ColorSwatch.custom_minimum_size = Vector2(96 if vr else 76, hit)
-	for button: Button in [%PrevButton, %BackButton, %ForwardButton, %NextButton, favorite_button, shuffle_button, end_button, %TuneButton, %SubtitleButton, mute_button]:
+	for button: Button in [%PrevButton, %BackButton, %ForwardButton, %NextButton, favorite_button, shuffle_button, end_button, %SubtitleButton, mute_button]:
 		button.custom_minimum_size = Vector2(hit, hit)
+	preload("res://scripts/speaker_stage_hook.gd").style_tune_button(self)
 	play_button.custom_minimum_size = Vector2(hit + 10, hit + 10)
 	seek_slider.custom_minimum_size.y = hit
 	volume_slider.custom_minimum_size.y = hit
@@ -5488,7 +5493,8 @@ func refresh_adaptive_layout() -> void:
 			for card: MediaCard in grid.built.values():
 				card.apply_text_size()
 			grid._relayout()
-	%PresetGrid.columns = mini(5, columns)
+	%PresetGrid.columns = mini(4, columns)
+	preload("res://scripts/speaker_stage_hook.gd").style_tune_button(self)
 	var compact := wanted.x < FILTER_LABELS_MIN_WIDTH or Settings.text_size > 1.2
 	source_compact = compact
 	_refresh_source_labels()

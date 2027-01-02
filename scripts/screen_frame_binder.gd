@@ -3,6 +3,12 @@ extends RefCounted
 
 const PLANE_COUNT := 4
 const PLANE_PARAMS := [&"plane_y", &"plane_c", &"plane_c2", &"plane_a"]
+const FMT_RGBA8 := 0
+const FMT_YUV420P := 1
+const FMT_YUVA420P := 2
+const FMT_NV12 := 3
+const FMT_P016 := 4
+const FMT_YUV420P16 := 5
 const SPC_BT709 := 1
 const SPC_BT470BG := 5
 const SPC_SMPTE170M := 6
@@ -81,7 +87,7 @@ func bind_target(target: ShaderMaterial, playback: FFmpegVideoStreamPlayback, cu
 	target.set_shader_parameter("plane_y", playback.get_plane_texture(0, current))
 	target.set_shader_parameter("plane_c", picture)
 	if need_fmt:
-		target.set_shader_parameter("plane_c2", playback.get_plane_texture(2, current))
+		target.set_shader_parameter("plane_c2", null if _semi else playback.get_plane_texture(2, current))
 		target.set_shader_parameter("plane_a", playback.get_plane_texture(3, current))
 		target.set_shader_parameter("packed_rgb", false)
 		target.set_shader_parameter("has_mipmaps", _has_mips)
@@ -104,8 +110,8 @@ func bind_material_now(target: ShaderMaterial, player: VPXPlayer, playback: FFmp
 	return true
 
 
-func _needs_frame_info(same_playback: bool, serial: int, has_mips: bool, cur_fmt: int, hw_flipped := false) -> bool:
-	return not same_playback or _info.is_empty() or _info_serial < 0 or serial <= 2 or (serial >> 6) != (_info_serial >> 6) or has_mips != _has_mips or cur_fmt != _fmt or hw_flipped
+func _needs_frame_info(same_playback: bool, serial: int, has_mips: bool, cur_fmt: int, hw_flipped := false, scale_changed := false) -> bool:
+	return not same_playback or _info.is_empty() or _info_serial < 0 or serial <= 2 or (serial >> 6) != (_info_serial >> 6) or has_mips != _has_mips or cur_fmt != _fmt or hw_flipped or scale_changed
 
 
 func _sync_player_decode(player: VPXPlayer, info: Dictionary, same_playback: bool) -> bool:
@@ -126,16 +132,21 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 	var state_set: int = int(fstate.get("set", current))
 	var same_playback := playback == prev_playback
 	var hw_flipped := same_playback and fstate.has("hardware") and bool(fstate["hardware"]) != player.hardware_decoding
-	var need_info := _needs_frame_info(same_playback, serial, has_mips, cur_fmt, hw_flipped)
+	var scale_changed := same_playback and fstate.has("sample_scale") and not is_equal_approx(float(fstate["sample_scale"]), _scale)
+	var need_info := _needs_frame_info(same_playback, serial, has_mips, cur_fmt, hw_flipped, scale_changed)
 	var info: Dictionary = playback.get_frame_info() if need_info else _info
 	if need_info and fstate.has("format"):
 		var sfmt := int(fstate["format"])
 		info["format"] = sfmt
-		info["semiplanar"] = sfmt == 3 or sfmt == 6
-		info["has_alpha"] = sfmt == 2
+		info["semiplanar"] = bool(fstate["semiplanar"]) if fstate.has("semiplanar") else is_semiplanar_format(sfmt)
+		info["has_alpha"] = bool(fstate["has_alpha"]) if fstate.has("has_alpha") else (sfmt == FMT_YUVA420P)
+		if fstate.has("sample_scale"):
+			info["sample_scale"] = float(fstate["sample_scale"])
+		if fstate.has("bytes_per_sample"):
+			info["bytes_per_sample"] = int(fstate["bytes_per_sample"])
 		if fstate.has("hardware"):
 			info["hardware"] = bool(fstate["hardware"])
-	var rgb := int(info.get("format", -1)) == 0
+	var rgb := int(info.get("format", -1)) == FMT_RGBA8
 	var chroma := playback.get_plane_texture(1, state_set)
 	var picture: Texture2D = player.get_video_texture() if rgb else chroma
 	if picture == null:
@@ -179,6 +190,10 @@ func bind_frame(playback: FFmpegVideoStreamPlayback, prev_playback: FFmpegVideoS
 		if owner == null or (owner is Node and is_instance_valid(owner) and bool(owner.get("visible"))):
 			bind_target(gmat, playback, state_set, rgb, picture)
 	return alpha_changed
+
+
+static func is_semiplanar_format(fmt: int) -> bool:
+	return fmt == FMT_NV12 or fmt == FMT_P016
 
 
 static func apply_format(target: ShaderMaterial, info: Dictionary, chroma_in_alpha: bool) -> void:

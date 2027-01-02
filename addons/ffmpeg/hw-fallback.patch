@@ -87,16 +87,18 @@ index 41fb635..18762f6 100644
  	playing = false;
  }
  
-@@ -1261,6 +1305,8 @@ VideoPlaneUploader::VideoPlaneUploader() {
+@@ -1261,6 +1305,10 @@ VideoPlaneUploader::VideoPlaneUploader() {
  	upload_callable = callable_mp(this, &VideoPlaneUploader::_upload_internal);
  	shutdown_callable = callable_mp(this, &VideoPlaneUploader::_shutdown_internal);
  	for (int set = 0; set < SET_COUNT; set++) {
 +		set_format[set].store((int)FFmpegFrameFormat::YUV420P);
 +		set_hardware[set].store(false);
++		set_sample_scale[set].store(1.0f);
++		set_bytes_per_sample[set].store(1);
  		for (int plane = 0; plane < PLANE_COUNT; plane++) {
  			planes[set][plane].texture.instantiate();
  		}
-@@ -1275,6 +1321,7 @@ void VideoPlaneUploader::_release_gpu_resources() {
+@@ -1275,6 +1323,7 @@ void VideoPlaneUploader::_release_gpu_resources() {
  	_finish_gpu_inflight(true, false);
  	_drain_gpu_abandoned(true);
  	_release_held_dmabuf(true);
@@ -104,24 +106,29 @@ index 41fb635..18762f6 100644
  	dmabuf_planes = nullptr;
  #endif
  	queue_mutex->lock();
-@@ -1681,13 +1728,15 @@ Dictionary VideoPlaneUploader::get_frame_state() {
+@@ -1681,13 +1730,19 @@ Dictionary VideoPlaneUploader::get_frame_state() {
  	const int set = current_set.load(std::memory_order_acquire);
  	const int serial = frame_serial.load(std::memory_order_acquire);
  	const double time_msec = frame_times[set].load(std::memory_order_acquire);
 -	const int fmt = last_format.load();
+-	const int bps = last_bytes_per_sample.load();
 +	const int fmt = set_format[set].load(std::memory_order_acquire);
 +	const bool hw = set_hardware[set].load(std::memory_order_acquire);
- 	const int bps = last_bytes_per_sample.load();
++	const float scale = set_sample_scale[set].load(std::memory_order_acquire);
++	const int bps = set_bytes_per_sample[set].load(std::memory_order_acquire);
  	queue_mutex->unlock();
  	state["serial"] = serial;
  	state["set"] = set;
  	state["time_msec"] = time_msec;
  	state["format"] = fmt;
++	state["semiplanar"] = fmt == (int)FFmpegFrameFormat::NV12 || fmt == (int)FFmpegFrameFormat::P016;
++	state["has_alpha"] = fmt == (int)FFmpegFrameFormat::YUVA420P;
 +	state["hardware"] = hw;
++	state["sample_scale"] = scale;
  	state["bytes_per_sample"] = bps;
  	return state;
  }
-@@ -1845,6 +1894,25 @@ bool VideoPlaneUploader::_begin_gpu_copy() {
+@@ -1845,6 +1900,25 @@ bool VideoPlaneUploader::_begin_gpu_copy() {
  		copies[i].row_length_texels = (uint32_t)(linesize / texel_bytes);
  		copies[i].rows = (uint32_t)MIN(uploading->get_pinned_rows(i), spec.size.y);
  	}
@@ -147,7 +154,7 @@ index 41fb635..18762f6 100644
  	if (!gpu->ensure_planes(uploading_slot, sizes, formats, rd_formats, used)) {
  		return false;
  	}
-@@ -1897,7 +1965,7 @@ bool VideoPlaneUploader::_begin_dmabuf_copy() {
+@@ -1897,7 +1971,7 @@ bool VideoPlaneUploader::_begin_dmabuf_copy() {
  	return true;
  }
  
@@ -156,7 +163,7 @@ index 41fb635..18762f6 100644
  	const int keep = p_all ? 0 : DMABUF_HOLD_FRAMES;
  	while (dmabuf_held.size() > keep) {
  		Ref<DecodedFrame> frame = dmabuf_held.front()->get();
-@@ -1908,9 +1976,10 @@ void VideoPlaneUploader::_release_held_dmabuf(bool p_all) {
+@@ -1908,9 +1982,10 @@ void VideoPlaneUploader::_release_held_dmabuf(bool p_all) {
  		queue_mutex->unlock();
  	}
  	if (dmabuf) {
@@ -168,7 +175,7 @@ index 41fb635..18762f6 100644
  			for (int s = 0; s < SET_COUNT; s++) {
  				for (int p = 0; p < PLANE_COUNT; p++) {
  					if (planes[s][p].bound_external && planes[s][p].texture.is_valid()) {
-@@ -1922,7 +1991,7 @@ void VideoPlaneUploader::_release_held_dmabuf(bool p_all) {
+@@ -1922,7 +1997,7 @@ void VideoPlaneUploader::_release_held_dmabuf(bool p_all) {
  				}
  			}
  		}
@@ -177,16 +184,18 @@ index 41fb635..18762f6 100644
  	}
  }
  
-@@ -2102,6 +2171,8 @@ void VideoPlaneUploader::_finish_frame() {
+@@ -2102,6 +2177,10 @@ void VideoPlaneUploader::_finish_frame() {
  	}
  	queue_mutex->lock();
  	frame_times[uploading_set].store(uploading->get_time(), std::memory_order_release);
 +	set_format[uploading_set].store((int)uploading->get_format(), std::memory_order_release);
 +	set_hardware[uploading_set].store(uploading->is_hardware(), std::memory_order_release);
++	set_sample_scale[uploading_set].store(uploading->get_sample_scale(), std::memory_order_release);
++	set_bytes_per_sample[uploading_set].store(uploading->get_bytes_per_sample(), std::memory_order_release);
  	last_format.store((int)uploading->get_format());
  	last_sample_scale.store(uploading->get_sample_scale());
  	last_bytes_per_sample.store(uploading->get_bytes_per_sample());
-@@ -2122,6 +2193,7 @@ void VideoPlaneUploader::_finish_frame() {
+@@ -2122,6 +2201,7 @@ void VideoPlaneUploader::_finish_frame() {
  #ifdef GDEXTENSION
  	if (hold) {
  		dmabuf_held.push_back(uploading);
@@ -194,7 +203,7 @@ index 41fb635..18762f6 100644
  	}
  	_snapshot_frame_to_cache(uploading, uploading_set, uploading_specs);
  	if (hold) {
-@@ -2132,7 +2204,15 @@ void VideoPlaneUploader::_finish_frame() {
+@@ -2132,7 +2212,15 @@ void VideoPlaneUploader::_finish_frame() {
  	flush_requested.store(false);
  	stat_frames++;
  #ifdef GDEXTENSION
@@ -215,16 +224,18 @@ diff --git a/ffmpeg_video_stream.h b/ffmpeg_video_stream.h
 index c787294..236cd08 100644
 --- a/ffmpeg_video_stream.h
 +++ b/ffmpeg_video_stream.h
-@@ -126,6 +126,8 @@ private:
+@@ -126,6 +126,10 @@ private:
  	std::atomic<bool> shutting_down{ false };
  	std::atomic<bool> gpu_released{ false };
  	std::atomic<double> frame_times[SET_COUNT] = {};
 +	std::atomic<int> set_format[SET_COUNT] = {};
 +	std::atomic<bool> set_hardware[SET_COUNT] = {};
++	std::atomic<float> set_sample_scale[SET_COUNT] = {};
++	std::atomic<int> set_bytes_per_sample[SET_COUNT] = {};
  	std::atomic<int> last_format{ (int)FFmpegFrameFormat::YUV420P };
  	std::atomic<float> last_sample_scale{ 1.0f };
  	std::atomic<int> last_bytes_per_sample{ 1 };
-@@ -149,12 +151,13 @@ private:
+@@ -149,12 +153,13 @@ private:
  	bool _present_cached_internal();
  	VpxDmabufImport::Planes *dmabuf_planes = nullptr;
  	List<Ref<DecodedFrame>> dmabuf_held;
@@ -239,7 +250,7 @@ index c787294..236cd08 100644
  	struct GpuInFlight {
  		Ref<DecodedFrame> frame;
  		int set = 0;
-@@ -256,6 +259,7 @@ class FFmpegVideoStreamPlayback : public VideoStreamPlayback {
+@@ -256,6 +261,7 @@ class FFmpegVideoStreamPlayback : public VideoStreamPlayback {
  	bool paused = false;
  	bool playing = false;
  	bool just_seeked = false;
@@ -1438,3 +1449,18 @@ index 7c0c3d1..2a887d5 100644
  	decoder_state = DecoderState::READY;
  	skip_current_outputs.clear();
  }
+diff --git a/vpx_seek_upload.cpp b/vpx_seek_upload.cpp
+--- a/vpx_seek_upload.cpp
++++ b/vpx_seek_upload.cpp
+@@ -173,6 +173,11 @@ bool VideoPlaneUploader::_present_cached_internal() {
+ 
+ 	queue_mutex->lock();
++	const int prev_set = current_set.load(std::memory_order_acquire);
+ 	frame_times[next_set].store(entry->time_msec, std::memory_order_release);
++	set_format[next_set].store(entry->frame_format, std::memory_order_release);
++	set_hardware[next_set].store(set_hardware[prev_set].load(std::memory_order_acquire), std::memory_order_release);
++	set_sample_scale[next_set].store(entry->sample_scale, std::memory_order_release);
++	set_bytes_per_sample[next_set].store(entry->bytes_per_sample, std::memory_order_release);
+ 	last_format.store(entry->frame_format);
+ 	last_sample_scale.store(entry->sample_scale);
+ 	last_bytes_per_sample.store(entry->bytes_per_sample);

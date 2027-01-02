@@ -20,6 +20,7 @@ const MEDIA_EXTENSIONS := {"mp4": true, "mkv": true, "mov": true, "webm": true, 
 const MEDIA_EXTENSIONS_UPPER := {"MP4": true, "MKV": true, "MOV": true, "WEBM": true, "AVI": true, "M4V": true, "MPG": true, "MPEG": true, "TS": true, "M2TS": true, "MTS": true, "OGV": true, "WMV": true, "FLV": true, "JPG": true, "JPEG": true, "PNG": true, "WEBP": true, "JXL": true, "EXR": true, "HDR": true}
 
 const COMPOUND_SUFFIXES := {"": true, "LR": true, "RL": true, "SBS": true, "HSBS": true, "FSBS": true, "TB": true, "BT": true, "OU": true, "HOU": true, "FOU": true, "HTB": true, "FTB": true, "MONO": true, "2D": true, "3D": true, "3DH": true, "3DV": true, "SIDEBYSIDE": true, "OVERUNDER": true, "TOPBOTTOM": true}
+const BARE_CUBE_SUFFIXES := {"LR": true, "RL": true, "SBS": true, "HSBS": true, "FSBS": true, "TB": true, "BT": true, "OU": true, "HOU": true, "FOU": true, "HTB": true, "FTB": true, "MONO": true, "3DH": true, "3DV": true, "SIDEBYSIDE": true, "OVERUNDER": true, "TOPBOTTOM": true}
 const UNTAGGED := {"projection": -1, "stereo": -1, "fov": 0.0, "alpha": false, "swap": false, "half": false, "wants_3d": false, "projection_conflict": false, "stereo_conflict": false}
 
 static var token_regex := RegEx.create_from_string("[\\p{L}\\p{N}]+")
@@ -85,6 +86,52 @@ static func _ascii_tokens(text: String) -> PackedStringArray:
 	return tokens
 
 
+static func _compound_cube_projection(token: String) -> Dictionary:
+	var rest := token.substr(2) if token.begins_with("VR") else token
+	var proj := -1
+	var suf := ""
+	if rest.begins_with("360EAC"):
+		proj = 4
+		suf = rest.substr(6)
+	elif rest.begins_with("EAC360"):
+		proj = 4
+		suf = rest.substr(6)
+	elif rest.begins_with("EAC") and rest.length() > 3 and COMPOUND_SUFFIXES.has(rest.substr(3)):
+		proj = 4
+		suf = rest.substr(3)
+	elif rest.begins_with("360CUBEMAP"):
+		proj = 5
+		suf = rest.substr(10)
+	elif rest.begins_with("CUBEMAP360"):
+		proj = 5
+		suf = rest.substr(10)
+	elif rest.begins_with("360CUBE"):
+		proj = 5
+		suf = rest.substr(7)
+	elif rest.begins_with("CUBE360"):
+		proj = 5
+		suf = rest.substr(7)
+	elif rest.begins_with("CUBEMAP") and rest.length() > 7 and COMPOUND_SUFFIXES.has(rest.substr(7)):
+		proj = 5
+		suf = rest.substr(7)
+	elif rest.begins_with("CUBE") and rest.length() > 4 and BARE_CUBE_SUFFIXES.has(rest.substr(4)):
+		proj = 5
+		suf = rest.substr(4)
+	if proj >= 0 and COMPOUND_SUFFIXES.has(suf):
+		return {"projection": proj, "suffix": suf}
+	return {}
+
+
+static func _sph_proj_conflict(sph_val: int, proj_val: int) -> bool:
+	if sph_val < 0 or proj_val < 0 or proj_val == 0:
+		return true
+	if proj_val == 3 and sph_val == 1:
+		return true
+	if (proj_val == 4 or proj_val == 5) and sph_val == 2:
+		return true
+	return false
+
+
 static func tags_from_name(path: String) -> Dictionary:
 	var has_scheme := path.contains("://")
 	var cache_key := path if has_scheme else path.get_file()
@@ -139,7 +186,20 @@ static func tags_from_name(path: String) -> Dictionary:
 	for raw_token: String in tokens:
 		var token := raw_token
 		var tlen := token.length()
-		if tlen >= 3:
+		var cube_compound := _compound_cube_projection(token)
+		if not cube_compound.is_empty():
+			var ccv := int(cube_compound["projection"])
+			if proj_n == 0:
+				proj_val = ccv
+			elif proj_val != ccv:
+				proj_val = -1
+			proj_n += 1
+			var csuf := str(cube_compound["suffix"])
+			if csuf.is_empty():
+				continue
+			token = csuf
+			tlen = token.length()
+		elif tlen >= 3:
 			var body := token.substr(2) if token.begins_with("VR") else token
 			if body.begins_with("180") or body.begins_with("360"):
 				var suf := body.substr(3)
@@ -223,6 +283,9 @@ static func tags_from_name(path: String) -> Dictionary:
 	else:
 		var projection := proj_val if proj_n > 0 else sph_val
 		var projection_conflict := (proj_n > 0 and projection < 0) or (proj_n == 0 and sph_n > 0 and projection < 0)
+		if sph_n > 0 and proj_n > 0 and _sph_proj_conflict(sph_val, proj_val):
+			projection = -1
+			projection_conflict = true
 		var stereo := st_val
 		var stereo_conflict := st_n > 0 and stereo < 0
 		if projection < 0 and not projection_conflict and equirect:

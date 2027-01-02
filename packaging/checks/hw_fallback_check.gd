@@ -49,6 +49,8 @@ func _run() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.size() > 0 and not args[0].is_empty() and FileAccess.file_exists(args[0]):
 		await _check_synthetic(args[0])
+	if args.size() > 1 and not args[1].is_empty() and FileAccess.file_exists(args[1]):
+		await _check_black_10bit(args[1])
 	if not heavy.is_empty() and FileAccess.file_exists(heavy):
 		if forced_hw_only:
 			await _check_forced_hw(heavy)
@@ -80,7 +82,19 @@ func _check_wiring() -> void:
 
 
 func _check_binder_sync() -> void:
-	var binder: RefCounted = load("res://scripts/screen_frame_binder.gd").new()
+	var binder_cls := load("res://scripts/screen_frame_binder.gd")
+	var binder: RefCounted = binder_cls.new()
+	check(not binder_cls.is_semiplanar_format(0), "rgba8 is not semiplanar")
+	check(not binder_cls.is_semiplanar_format(1), "yuv420p is not semiplanar")
+	check(not binder_cls.is_semiplanar_format(2), "yuva420p is not semiplanar")
+	check(binder_cls.is_semiplanar_format(3), "nv12 is semiplanar")
+	check(binder_cls.is_semiplanar_format(4), "p016 is semiplanar")
+	check(not binder_cls.is_semiplanar_format(5), "yuv420p16 is not semiplanar")
+	check(not binder_cls.is_semiplanar_format(6), "unknown format 6 is not semiplanar")
+	var test_mat := ShaderMaterial.new()
+	test_mat.shader = load("res://shaders/screen.gdshader")
+	binder_cls.apply_format(test_mat, {"format": 4, "semiplanar": binder_cls.is_semiplanar_format(4), "sample_scale": 65535.0 / (1023.0 * 64.0)}, false)
+	check(bool(test_mat.get_shader_parameter("semiplanar")), "apply_format sets semiplanar true for p016")
 	check(binder._needs_frame_info(false, 10, false, 3), "new playback triggers info refresh")
 	binder._info = {"format": 3, "hardware": true}
 	binder._info_serial = 10
@@ -88,6 +102,7 @@ func _check_binder_sync() -> void:
 	binder._has_mips = false
 	check(not binder._needs_frame_info(true, 11, false, 3), "unchanged frame skips info refresh")
 	check(binder._needs_frame_info(true, 11, false, 1), "format change triggers info refresh")
+	check(binder._needs_frame_info(true, 11, false, 3, false, true), "sample_scale change triggers info refresh")
 	check(binder._needs_frame_info(true, 64, false, 3), "periodic serial boundary triggers info refresh")
 	check(binder._needs_frame_info(true, 65, false, 3), "crossed serial boundary triggers info refresh")
 	check(not binder._sync_player_decode(player, {"format": 3, "hardware": true}, false), "new playback syncs hw without switch flag")
@@ -106,6 +121,7 @@ func _check_binder_sync() -> void:
 func _open_with_env(path: String, env_mode: String, force_sw := false) -> bool:
 	var settings := root.get_node("Settings")
 	settings.decode_mode = settings.DecodeMode.HARDWARE if env_mode == "hw" else (settings.DecodeMode.SOFTWARE if env_mode == "sw" else settings.DecodeMode.AUTO)
+	player.software_retry = false
 	OS.set_environment("VPX_DECODE", env_mode)
 	OS.unset_environment("VPX_DECODE_SETTING")
 	player.process_mode = Node.PROCESS_MODE_ALWAYS
@@ -138,8 +154,78 @@ func _check_synthetic(fixture: String) -> void:
 		check(player.hardware_decoding == bool(info.get("hardware", false)), "player.hardware_decoding matches frame_info under " + mode)
 		var expected_fmt: String = player.FORMAT_NAMES.get(int(player.frame_info.get("format", -1)), "—")
 		check(player.pixel_format_name() == expected_fmt, "player.pixel_format_name matches frame_info under " + mode)
+		if not headless and screen.material != null:
+			var binder_cls := load("res://scripts/screen_frame_binder.gd")
+			var fmt_id := int(info.get("format", -1))
+			var want_semi: bool = binder_cls.is_semiplanar_format(fmt_id)
+			check(bool(screen.material.get_shader_parameter("semiplanar")) == want_semi, "shader semiplanar matches format %d under %s" % [fmt_id, mode])
 		if mode == "sw":
 			check(not player.hardware_decoding and not bool(info.get("hardware", true)), "VPX_DECODE=sw decodes on software")
+
+
+func _check_black_10bit(fixture: String) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var settings := root.get_node("Settings")
+	settings.hide_menu_on_play = true
+	main.process_mode = Node.PROCESS_MODE_ALWAYS
+	settings.decode_mode = settings.DecodeMode.HARDWARE
+	player.software_retry = false
+	OS.set_environment("VPX_DECODE", "hw")
+	OS.unset_environment("VPX_DECODE_SETTING")
+	player.process_mode = Node.PROCESS_MODE_ALWAYS
+	screen.process_mode = Node.PROCESS_MODE_ALWAYS
+	var opened: bool = await player.open(fixture, {"software": false, "paused": true})
+	check(opened, "black 10-bit fixture opens paused under VPX_DECODE=hw")
+	if not opened:
+		main.process_mode = Node.PROCESS_MODE_DISABLED
+		return
+	if main.get("panel") != null:
+		main.panel.close()
+	var deadline := Time.get_ticks_msec() + 3000
+	while Time.get_ticks_msec() < deadline:
+		await process_frame
+		if player.playback != null and player.playback.get_frame_serial() >= 1:
+			break
+	for _i in range(4):
+		await process_frame
+	var fstate_before: Dictionary = player.playback.get_frame_state()
+	var info: Dictionary = player.playback.get_frame_info()
+	var fmt_id := int(info.get("format", -1))
+	var binder_cls := load("res://scripts/screen_frame_binder.gd")
+	var want_semi: bool = binder_cls.is_semiplanar_format(fmt_id)
+	var hw_before := bool(fstate_before.get("hardware", false))
+	if bool(info.get("hardware", false)):
+		check(fmt_id == binder_cls.FMT_P016, "black 10-bit hw decodes to p016 (got %d)" % fmt_id)
+	check(fstate_before.has("semiplanar") and bool(fstate_before["semiplanar"]) == want_semi, "frame_state exposes semiplanar=%s for format %d" % [str(want_semi), fmt_id])
+	check(fstate_before.has("sample_scale") and float(fstate_before["sample_scale"]) > 1.0, "frame_state exposes 10-bit sample_scale")
+	check(bool(screen.material.get_shader_parameter("semiplanar")) == want_semi, "black 10-bit shader semiplanar matches format %d" % fmt_id)
+	var s0: int = player.playback.get_frame_serial()
+	player.seek_to(0.02, false)
+	deadline = Time.get_ticks_msec() + 3000
+	while Time.get_ticks_msec() < deadline:
+		await process_frame
+		if player.playback != null and player.playback.get_frame_serial() > s0:
+			break
+	for _i in range(6):
+		await process_frame
+	var fstate_after: Dictionary = player.playback.get_frame_state()
+	check(int(fstate_after.get("format", -1)) == int(fstate_before.get("format", -1)), "cached seek preserves per-set format (%s -> %s)" % [str(fstate_before.get("format")), str(fstate_after.get("format"))])
+	check(bool(fstate_after.get("semiplanar", false)) == want_semi, "cached seek preserves semiplanar=%s" % str(want_semi))
+	check(bool(fstate_after.get("hardware", false)) == hw_before and player.hardware_decoding == hw_before, "cached seek preserves hardware state without spurious switch")
+	check(is_equal_approx(float(fstate_after.get("sample_scale", 0.0)), float(fstate_before.get("sample_scale", -1.0))), "cached seek preserves per-set sample_scale")
+	check(bool(screen.material.get_shader_parameter("semiplanar")) == want_semi, "cached seek keeps shader semiplanar=%s" % str(want_semi))
+	var img: Image = root.get_texture().get_image()
+	var w := img.get_width()
+	var h := img.get_height()
+	var max_rgb := 0.0
+	for y in range(int(h * 0.25), int(h * 0.75), 8):
+		for x in range(int(w * 0.25), int(w * 0.75), 8):
+			var c := img.get_pixel(x, y)
+			max_rgb = maxf(max_rgb, maxf(c.r, maxf(c.g, c.b)))
+	check(max_rgb < 0.05, "black 10-bit hw video renders black after cached seek (max_rgb=%.3f fmt=%d)" % [max_rgb, fmt_id])
+	main.process_mode = Node.PROCESS_MODE_DISABLED
+	settings.hide_menu_on_play = false
 
 
 func _log_state(label: String, elapsed_s: float, fps: float) -> void:

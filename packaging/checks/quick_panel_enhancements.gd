@@ -471,7 +471,7 @@ func _check_format_hydration_and_wheel(main: Node, ui: Control, player: Node, se
 	for item in fmt_items:
 		if str(item.get("id", "")) == "open_quick_format":
 			details_item = item
-	check(fmt_items.size() == 12 and str(details_item.get("label", "")) == "Details" and bool(details_item.get("closes", false)), "Quick Wheel Format submenu includes Details slice closing wheel")
+	check(fmt_items.size() == settings.FORMAT_PRESETS.size() + 2 and str(details_item.get("label", "")) == "Details" and bool(details_item.get("closes", false)), "Quick Wheel Format submenu includes Details slice closing wheel")
 	main._run_radial_action("open_quick_format")
 	await frames(2)
 	check(ui.quick.visible and ui.quick.current_tab == ui.QUICK_FORMAT_TAB, "Quick Wheel Format Details action opens Quick Panel Format tab (visible=%s tab=%d panel=%s)" % [ui.quick.visible, ui.quick.current_tab, main.panel.visible])

@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-02
+
+### Added
+
+- Live **3D Speaker Stage** and per-speaker **Visual Milk Waves** mode (`Off` / `Stage` / `Waves` in Quick Panel Audio, Settings Audio, Custom Quick Panel, and Quick Wheel Audio) with a reactive 360° horizon wave ring that brings side and rear bursts into peripheral view and a front-visible 3D stage crest showing the live layout and channel dots, smoothly fading when paused.
+- Live audio channel layout badges (`2.0 Stereo`, `5.1 Surround`, `7.1 Surround`, `2.0 → Upmix 5.0`, `360° Ambisonic`) across the Quick Panel Audio tab, Quick Wheel Audio menu, and Stats overlay, plus live per-speaker metering on the 2D Spatial Stage radar.
+- `360 EAC` and `360 Cube` presets in the Quick Panel, Format popover, and Quick Wheel Format menus.
+- `Shift+Q` shortcut to toggle the Quick Panel directly.
+
+### Changed
+
+- Made the Quick Panel and its **Custom** tab (including **Lying down mode**) easier to find by labeling the Player Bar toolbar button **Quick**, opening to **Custom** by default on first open, adding a **Quick Panel** shortcut to Quick Wheel **View**, and renaming Quick Wheel **Posture** to **Lying down**.
+- Added **VPX thinks** format detection info with a one-click **Apply** action directly in the Format popover and live **VPX thinks** hints in the Quick Wheel **Format** menu subtitle.
+- Reordered the Quick Wheel **Audio** menu to include **Speakers** without shifting **Stereo** from the 3-o'clock position, and kept status badges visible on dense Quick Wheel submenus.
+
+### Fixed
+
+- Fixed renaming videos for format (including `360 EAC`, `360 Cube`, and compound tags such as `360EAC`, `EAC360`, and `360CUBE`) being overridden by cached picture-detection results or blocked on removable local drives, deduplicated repeated projection tags when suggesting rename targets, and restored the previous format cleanly on rename undo.
+- Fixed hardware-decoded 10-bit videos (`P010`/`P016`) and cached seeks showing a large red/green or magenta/cyan checkerboard colour overlay, false software-decode switches, or brightness flashes across 10-bit decoder transitions.
+
 ## [0.2.2] - 2026-12-31
 
 ### Added

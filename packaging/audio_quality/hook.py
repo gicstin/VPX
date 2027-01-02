@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 STAMP = ROOT / "build" / "audio_quality" / "hook.stamp"
 WATCHED = re.compile(
-    r"(addons/ffmpeg/(vpx|resonance|audio-downmix|spatial-presets|stereo-spatial|audio-quality|post192|music-analysis)\.patch"
+    r"(addons/ffmpeg/(vpx|resonance|audio-downmix|spatial-presets|stereo-spatial|audio-quality|post192|music-analysis|speaker-telemetry)\.patch"
     r"|build/[^/]+/EIRTeam\.FFmpeg/(vpx_spatial_audio\.(cpp|h)|video_decoder\.cpp|ffmpeg_video_stream\.cpp)"
     r"|packaging/audio_quality/(?!baseline\.json)[^/]+\.py|packaging/audio_quality/(suites|native)/.+)$")
 

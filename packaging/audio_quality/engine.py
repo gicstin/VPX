@@ -12,7 +12,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PATCHES = ROOT / "addons" / "ffmpeg"
-PATCH_ORDER = ["vpx.patch", "resonance.patch", "audio-downmix.patch", "spatial-presets.patch", "stereo-spatial.patch", "engine-hardening.patch", "pipeline-opt.patch", "audio-static-fix.patch"]
+PATCH_ORDER = ["vpx.patch", "resonance.patch", "audio-downmix.patch", "spatial-presets.patch", "stereo-spatial.patch", "engine-hardening.patch", "pipeline-opt.patch", "audio-static-fix.patch", "speaker-telemetry.patch"]
 SOURCE_FILES = ["vpx_spatial_audio.cpp", "vpx_spatial_audio.h"]
 BUILD = ROOT / "build" / "audio_quality"
 
@@ -145,6 +145,9 @@ class Engine:
         self.lib.vsa_spatial_active.argtypes = [c_void_p]
         self.lib.vsa_describe.argtypes = [c_void_p]
         self.lib.vsa_describe.restype = c_char_p
+        self.lib.vsa_speaker_count.argtypes = [c_void_p]
+        self.lib.vsa_speaker_info.argtypes = [c_void_p, c_int, c_char_p, c_int, ctypes.POINTER(c_float)]
+        self.lib.vsa_set_telemetry_enabled.argtypes = [c_void_p, c_int]
 
     def new(self, layout="stereo", rate=48000, spatial=None, mono=None, dialogue=0.0, **params):
         return Renderer(self, layout, rate, spatial, mono, dialogue, params)
@@ -211,6 +214,29 @@ class Renderer:
 
     def stereo_mode(self):
         return self.lib.vsa_stereo_mode(self.handle)
+
+    def set_telemetry_enabled(self, enabled):
+        self.lib.vsa_set_telemetry_enabled(self.handle, int(enabled))
+
+    def speakers(self):
+        count = self.lib.vsa_speaker_count(self.handle)
+        out = []
+        label_buf = ctypes.create_string_buffer(16)
+        vals = (ctypes.c_float * 10)()
+        for i in range(count):
+            if self.lib.vsa_speaker_info(self.handle, i, label_buf, 16, vals):
+                out.append({
+                    "label": label_buf.value.decode(),
+                    "azimuth": float(vals[0]),
+                    "elevation": float(vals[1]),
+                    "dir": (float(vals[2]), float(vals[3]), float(vals[4])),
+                    "lfe": vals[5] > 0.5,
+                    "rms": float(vals[6]),
+                    "low": float(vals[7]),
+                    "mid": float(vals[8]),
+                    "high": float(vals[9]),
+                })
+        return out
 
     def process(self, block):
         block = np.ascontiguousarray(block, dtype=np.float32)

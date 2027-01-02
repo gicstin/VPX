@@ -191,11 +191,11 @@ class WheelCanvas extends Control:
 				draw_colored_polygon(chev, Color(VpxTheme.ACCENT_HOVER if w > 0.25 else VpxTheme.MUTED, 0.55 + w * 0.45))
 
 			var badge := str(item.get("badge", ""))
-			var show_badge := not badge.is_empty() and not dense
+			var show_badge := not badge.is_empty()
 			var label_r := (r_in + r_out) * (0.50 if show_badge else 0.52)
 			var pos := center + Vector2(cos(mid), sin(mid)) * label_r
 			if i < icons.size() and icons[i] != null:
-				var isz := (23.0 if dense else 27.0) + w * 4.0
+				var isz := (21.0 if dense and show_badge else (23.0 if dense else 27.0)) + w * 4.0
 				var icon_y := -isz * (1.02 if show_badge else 0.92)
 				var icon_rect := Rect2(pos + Vector2(-isz * 0.5, icon_y), Vector2(isz, isz))
 				var icon_idle := VpxTheme.ACCENT_HOVER if is_active else VpxTheme.MUTED
@@ -206,13 +206,13 @@ class WheelCanvas extends Control:
 				var fsize := 14 if dense else 17
 				var tsize := font.get_string_size(text, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
 				var tcol := (VpxTheme.TEXT if is_active else VpxTheme.MUTED).lerp(VpxTheme.TEXT, 0.5 + w * 0.5)
-				var text_y := 16.0 if dense else (18.0 if show_badge else 22.0)
+				var text_y := (13.0 if show_badge else 16.0) if dense else (18.0 if show_badge else 22.0)
 				draw_string(font, pos + Vector2(-tsize.x * 0.5, text_y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, tcol)
 				if show_badge:
-					var bsize := 12
+					var bsize := 10 if count >= 10 else (11 if count == 9 else 12)
 					var b_sz := font.get_string_size(badge, HORIZONTAL_ALIGNMENT_CENTER, -1, bsize)
 					var bcol := VpxTheme.ACCENT_HOVER if (is_active or w > 0.3) else VpxTheme.MUTED
-					draw_string(font, pos + Vector2(-b_sz.x * 0.5, text_y + 16.0), badge, HORIZONTAL_ALIGNMENT_LEFT, -1, bsize, bcol)
+					draw_string(font, pos + Vector2(-b_sz.x * 0.5, text_y + (13.0 if dense else 16.0)), badge, HORIZONTAL_ALIGNMENT_LEFT, -1, bsize, bcol)
 
 		var hub_r := inner_r - 12.0 + hub_weight * 4.0
 		var hub_bg := Color(VpxTheme.SURFACE_0, 0.95).lerp(Color(VpxTheme.ACCENT_SOFT, 0.96), hub_weight * 0.72)
@@ -311,7 +311,7 @@ class WheelCanvas extends Control:
 	func _draw_top_pill(font: Font, center: Vector2, outer_r: float) -> void:
 		var text := breadcrumb
 		if not subtitle.is_empty():
-			var short_sub := subtitle if subtitle.length() <= 30 else subtitle.substr(0, 29) + "…"
+			var short_sub := subtitle if subtitle.length() <= 56 else subtitle.substr(0, 55) + "…"
 			text = (text + " · " + short_sub) if not text.is_empty() else short_sub
 		if pinned:
 			var pin_tag := "Pinned" if not text.is_empty() else ("Pinned · Right-click Back" if desktop_mode else "Pinned · B/Y Back")

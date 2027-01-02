@@ -24,6 +24,7 @@ const CATALOG := [
 	{"id": "playback_speed", "label": "Playback speed", "vr_only": false},
 	{"id": "audio_filter", "label": "Loudness filter", "vr_only": false},
 	{"id": "spatial_audio", "label": "Spatial audio", "vr_only": false},
+	{"id": "speaker_display", "label": "Speaker display", "vr_only": false},
 	{"id": "subtitle_delay", "label": "Subtitle delay", "vr_only": false},
 	{"id": "sleep_timer", "label": "Sleep timer", "vr_only": false},
 	{"id": "favorite_rating", "label": "Favourite & rating", "vr_only": false},
@@ -426,6 +427,7 @@ func _build_slot(id: String) -> Control:
 		"playback_speed": Rows.stepper(card, "Speed", &"playback_speed", 0.5, 2.0, 0.25, {"decimals": 2, "suffix": "×", "resettable": true})
 		"audio_filter": Rows.choice(card, "Loudness", &"audio_filter", PackedStringArray(["Off", "Even out", "Night mode"]))
 		"spatial_audio": Rows.toggle(card, "Spatial audio", &"spatial_audio")
+		"speaker_display": Rows.choice(card, "Speakers", &"speaker_display", PackedStringArray(["Off", "Stage", "Waves"]))
 		"subtitle_delay": Rows.stepper(card, "Subtitle delay", &"subtitle_delay", -30.0, 30.0, 0.1, {"fast_step": 1.0, "decimals": 1, "suffix": " s", "resettable": true})
 		"sleep_timer": Rows.choice(card, "Sleep timer", &"sleep_timer", PackedStringArray(["Off", "15 m", "30 m", "45 m", "60 m", "90 m", "End"]))
 		"favorite_rating": _build_favorite_slot(card, hit)

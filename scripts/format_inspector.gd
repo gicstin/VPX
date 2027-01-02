@@ -90,8 +90,8 @@ static func _collect_tag_chips(text: String, out: Array[String], seen: Dictionar
 	var matches := FormatDetector.token_regex.search_all(upper)
 	for m in matches:
 		var token := m.get_string()
-		var matched := false
-		if token.length() >= 3:
+		var matched := not FormatDetector._compound_cube_projection(token).is_empty()
+		if not matched and token.length() >= 3:
 			var body := token.substr(2) if token.begins_with("VR") else token
 			if body.begins_with("180") or body.begins_with("360"):
 				var suf := body.substr(3)

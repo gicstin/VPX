@@ -29,8 +29,12 @@ func _ready() -> void:
 static func suggested_name(path: String) -> String:
 	var base := path.get_file().get_basename()
 	if _suffix_regex == null:
-		_suffix_regex = RegEx.create_from_string("(?i)(?:[_ .-](?:FLAT|180|360|EAC|CUBEMAP|FISHEYE[0-9]{0,3}))?[_ .-](?:MONO|2D|HSBS|FSBS|SBS|LR|RL|HOU|FOU|OU|HTB|FTB|TB|BT|3DH|3DV)(?:[_ .-]ALPHA)?$")
-	base = _suffix_regex.sub(base, "").trim_suffix("_").strip_edges()
+		_suffix_regex = RegEx.create_from_string("(?i)(?:[_ .-](?:VR)?(?:360CUBEMAP|CUBEMAP360|360EAC|EAC360|360CUBE|CUBE360|CUBEMAP|FLAT|180|360|EAC|FISHEYE[0-9]{0,3}|CUBE(?:MONO|HSBS|FSBS|SBS|LR|RL|HOU|FOU|OU|HTB|FTB|TB|BT|3DH|3DV))(?:[_ .-]?(?:MONO|2D|HSBS|FSBS|SBS|LR|RL|HOU|FOU|OU|HTB|FTB|TB|BT|3DH|3DV))?|[_ .-](?:MONO|2D|HSBS|FSBS|SBS|LR|RL|HOU|FOU|OU|HTB|FTB|TB|BT|3DH|3DV))?(?:[_ .-]ALPHA)?$")
+	for _pass in 2:
+		var stripped := _suffix_regex.sub(base, "").trim_suffix("_").strip_edges()
+		if stripped == base or stripped.is_empty():
+			break
+		base = stripped
 	var projection: String = ["FLAT", "360", "180", "FISHEYE%d" % int(round(Settings.fisheye_fov)), "EAC", "CUBEMAP"][Settings.projection]
 	var stereo := "MONO"
 	if Settings.stereo == Settings.Stereo.SIDE_BY_SIDE:
@@ -58,7 +62,7 @@ func proposal() -> Dictionary:
 	var result := validate(path, name)
 	result["name"] = name
 	if not player.is_image():
-		var metadata := Detector.format_from_metadata(player.stream_metadata)
+		var metadata := Detector.format_from_metadata(_effective_metadata(player))
 		if (metadata["projection"] >= 0 and metadata["projection"] != Settings.projection) or (metadata["stereo"] >= 0 and (metadata["stereo"] != Settings.stereo or metadata["swap"] != Settings.swap_eyes)):
 			result["warning"] = "Embedded format conflicts with this choice. VPX keeps your override; other players may ignore the filename tags."
 	return result
@@ -73,18 +77,13 @@ func unsupported_reason(path: String) -> String:
 		return "Update the VPX native extension to enable safe renaming"
 	if path.is_empty() or not path.is_absolute_path() or path.contains("://") or not FileAccess.file_exists(path):
 		return "Choose a local media file"
-	if path.begins_with("//") or path.begins_with("/run/user/") or path.begins_with("/run/media/"):
+	if path.begins_with("//") or path.begins_with("/run/user/"):
 		return "Rename is available for local files only"
 	if OS.get_name() == "Linux":
 		var now_ms := Time.get_ticks_msec()
 		if now_ms - _net_mounts_msec > 30000:
 			_net_mounts_msec = now_ms
-			var mounts := PackedStringArray()
-			for line: String in FileAccess.get_file_as_string("/proc/mounts").split("\n"):
-				var parts := line.split(" ")
-				if parts.size() > 2 and parts[2] in ["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "davfs", "fuse.gvfsd-fuse"]:
-					mounts.append(parts[1].replace("\\040", " ").trim_suffix("/") + "/")
-			_net_mounts = mounts
+			_net_mounts = _parse_net_mounts(_read_proc_mounts())
 		for mount in _net_mounts:
 			if path.begins_with(mount):
 				return "Rename is available for local files only"
@@ -95,6 +94,35 @@ func unsupported_reason(path: String) -> String:
 	if PanoramaFiles.is_image(path) and _is_panorama_set(path):
 		return "Multi-file panorama sets must keep their matching names"
 	return ""
+
+
+static func _read_proc_mounts() -> String:
+	var f := FileAccess.open("/proc/mounts", FileAccess.READ)
+	if f == null:
+		return ""
+	var lines := PackedStringArray()
+	while not f.eof_reached():
+		lines.append(f.get_line())
+	return "\n".join(lines)
+
+
+static func _parse_net_mounts(text: String) -> PackedStringArray:
+	var mounts := PackedStringArray()
+	for line: String in text.split("\n", false):
+		var parts := line.split(" ")
+		if parts.size() > 2 and parts[2] in ["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "davfs", "fuse.gvfsd-fuse"]:
+			var path := parts[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\").trim_suffix("/") + "/"
+			mounts.append(path)
+	return mounts
+
+
+static func _effective_metadata(p: VPXPlayer) -> Dictionary:
+	var merged: Dictionary = p.stream_metadata.duplicate(true)
+	if p.has_meta("content_binary_meta"):
+		var bmeta: Variant = p.get_meta("content_binary_meta")
+		if bmeta is Dictionary and not bmeta.is_empty():
+			merged = preload("res://scripts/content_format_probe.gd").merge_binary_meta(merged, bmeta)
+	return merged
 
 
 static func validate(path: String, name: String) -> Dictionary:
@@ -108,7 +136,8 @@ static func validate(path: String, name: String) -> Dictionary:
 	if _reserved_regex.search(name) != null or name.get_extension().to_lower() != path.get_extension().to_lower():
 		return {"ok": false, "error": "Keep the media extension and use a portable filename"}
 	var tags := Detector.tags_from_name(name)
-	if tags["projection"] != Settings.projection or tags["stereo"] != Settings.stereo or tags["swap"] != (Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO) or (Settings.projection == Settings.ProjectionMode.FISHEYE and not is_equal_approx(tags["fov"], Settings.fisheye_fov)):
+	var mono_ok := Settings.stereo == Settings.Stereo.MONO and int(tags["stereo"]) == -1 and not bool(tags["stereo_conflict"]) and not bool(tags["wants_3d"])
+	if tags["projection"] != Settings.projection or (tags["stereo"] != Settings.stereo and not mono_ok) or tags["swap"] != (Settings.swap_eyes and Settings.stereo != Settings.Stereo.MONO) or (Settings.projection == Settings.ProjectionMode.FISHEYE and not is_equal_approx(tags["fov"], Settings.fisheye_fov)):
 		return {"ok": false, "error": "Conflicting title tags. Edit the proposed name to match the chosen format"}
 	var target := path.get_base_dir().path_join(name)
 	if target != path and (_exists_exact(target) or DirAccess.dir_exists_absolute(target) or Library.entries.has(target)):
@@ -159,17 +188,23 @@ func undo() -> Dictionary:
 	if not _valid_journal(data):
 		return {"ok": false, "error": "No valid rename to undo"}
 	var moves: Array = []
+	var prev_fmt: Variant = null
+	var first_from: String = str(data["moves"][0]["from"])
+	if data.has("before") and data["before"] is Dictionary and data["before"].get("files") is Dictionary:
+		var prev_entry: Variant = data["before"]["files"].get(first_from)
+		if prev_entry is Dictionary:
+			prev_fmt = prev_entry.get("format")
 	for move: Dictionary in data.get("moves", []):
 		if not _exists_exact(move["to"]) or FileAccess.get_size(move["to"]) != move["size"] or FileAccess.get_modified_time(move["to"]) != move["mtime"]:
 			return {"ok": false, "error": "Renamed file changed or disappeared; undo stopped"}
 		moves.append({"from": move["to"], "to": move["from"], "size": move["size"], "mtime": move["mtime"]})
-	var result := await _execute(moves, false)
+	var result := await _execute(moves, false, PackedStringArray(), prev_fmt)
 	if result["ok"]:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO))
 	return result
 
 
-func _execute(moves: Array, save_undo := true, subtitles := PackedStringArray()) -> Dictionary:
+func _execute(moves: Array, save_undo := true, subtitles := PackedStringArray(), restore_format: Variant = null) -> Dictionary:
 	if not _valid_journal({"phase": "moving", "moves": moves}):
 		return {"ok": false, "error": "Invalid rename operation"}
 	for move: Dictionary in moves:
@@ -234,8 +269,29 @@ func _execute(moves: Array, save_undo := true, subtitles := PackedStringArray())
 			failure = "Could not record renamed files"
 	if failure.is_empty():
 		_apply_paths(moves, subtitles)
+		var dest: String = moves[0]["to"]
+		var scanner := load("res://scripts/file_format_scanner.gd")
+		scanner.erase_cached(scanner.fingerprint(dest))
 		if active:
-			Library.set_pref(moves[0]["to"], "format", visual_format)
+			if not save_undo:
+				if restore_format is Dictionary:
+					Library.set_pref(dest, "format", restore_format)
+				else:
+					Library.erase_pref(dest, "format")
+			else:
+				var has_view_adjust := false
+				for key: String in Settings.VIEW_ADJUST:
+					if visual_format.get(key) != Settings.VIEW_ADJUST[key]:
+						has_view_adjust = true
+						break
+				var keep_alpha := Settings.alpha_mask == Settings.AlphaMask.STACKED_BELOW
+				var meta_fmt := {} if was_image else Detector.format_from_metadata(_effective_metadata(player))
+				var meta_conflict := not was_image and ((int(meta_fmt["projection"]) >= 0 and int(meta_fmt["projection"]) != Settings.projection) or (int(meta_fmt["stereo"]) >= 0 and (int(meta_fmt["stereo"]) != Settings.stereo or bool(meta_fmt["swap"]) != Settings.swap_eyes)))
+				var probe_conflict := Settings.projection == Settings.ProjectionMode.FLAT and not player.detected_content_format.is_empty() and (int(player.detected_content_format.get("projection", 0)) != Settings.projection or int(player.detected_content_format.get("stereo", 0)) != Settings.stereo)
+				if has_view_adjust or meta_conflict or keep_alpha or probe_conflict:
+					Library.set_pref(dest, "format", visual_format)
+				else:
+					Library.erase_pref(dest, "format")
 		if Library.save() != OK or Settings.flush() != OK:
 			failure = "Could not save renamed library data"
 	if not failure.is_empty():
@@ -264,6 +320,8 @@ func _execute(moves: Array, save_undo := true, subtitles := PackedStringArray())
 				player.seek_to(position)
 				player.paused = was_paused
 		else:
+			player.detected_content_format = {}
+			player.detect_format(target, false)
 			player.opened.emit(target)
 	journal["phase"] = "committed"
 	if _write(JOURNAL, journal):

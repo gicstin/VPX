@@ -43,6 +43,21 @@ def build_fixture(ffmpeg, path):
     subprocess.run(cmd, check=True, timeout=30)
 
 
+def build_black_10bit_fixture(ffmpeg, path):
+    if not has_encoder(ffmpeg, "libx265"):
+        return False
+    cmd = [
+        ffmpeg, "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=320x180:rate=30",
+        "-t", "2",
+        "-c:v", "libx265", "-pix_fmt", "yuv420p10le",
+        "-preset", "ultrafast", "-crf", "28",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True, timeout=30)
+    return True
+
+
 class HwFallbackTests(unittest.TestCase):
     def test_hw_fallback_headless(self):
         self.run_case(True)
@@ -60,11 +75,15 @@ class HwFallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="vpx-hw-fallback-") as directory:
             fixture = Path(directory) / "hevc10_bf0.mkv"
             build_fixture(ffmpeg, fixture)
+            black_fixture = Path(directory) / "hevc10_black.mkv"
+            user_args = [str(fixture)]
+            if not headless and build_black_10bit_fixture(ffmpeg, black_fixture):
+                user_args.append(str(black_fixture))
             command = [
                 godot, "--headless", "--path", str(ROOT),
                 "--xr-mode", "off", "--audio-driver", "Dummy",
                 "--script", "res://packaging/checks/hw_fallback_check.gd",
-                "--", str(fixture),
+                "--", *user_args,
             ]
             if not headless:
                 command.remove("--headless")

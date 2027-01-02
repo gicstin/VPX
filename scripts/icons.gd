@@ -104,6 +104,8 @@ const SHAPES := {
 	"fmt_360_sbs": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 3.5v17\"/><ellipse cx=\"12\" cy=\"12\" rx=\"4\" ry=\"8.5\"/>",
 	"fmt_360_ou": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M3.5 12h17\"/><ellipse cx=\"12\" cy=\"12\" rx=\"8.5\" ry=\"3.8\"/>",
 	"fmt_fisheye_sbs": "<circle cx=\"7.5\" cy=\"12\" r=\"4.5\"/><circle cx=\"16.5\" cy=\"12\" r=\"4.5\"/>",
+	"fmt_360_eac": "<rect x=\"3\" y=\"5.5\" width=\"18\" height=\"13\" rx=\"1.5\"/><path d=\"M9 5.5v13M15 5.5v13M3 12h18\"/>",
+	"fmt_360_cube": "<polygon points=\"12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5\"/><path d=\"M12 12l8-4.5M12 12L4 7.5M12 12v9\"/>",
 	"sparkle": "<path d=\"M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z\"/>",
 	"wheel": "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 3.5V9M12 15v5.5M3.5 12H9M15 12h5.5\"/>",
 	"copy": "<rect x=\"9\" y=\"9\" width=\"11\" height=\"11\" rx=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>",

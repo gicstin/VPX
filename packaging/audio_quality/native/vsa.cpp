@@ -122,9 +122,43 @@ int vsa_stereo_mode(void *p_handle) { return ((Handle *)p_handle)->audio.get_ste
 
 int vsa_spatial_active(void *p_handle) { return ((Handle *)p_handle)->audio.is_spatial_active() ? 1 : 0; }
 
+void vsa_set_telemetry_enabled(void *p_handle, int p_enabled) { ((Handle *)p_handle)->audio.set_telemetry_enabled(p_enabled != 0); }
+
 const char *vsa_describe(void *p_handle) {
 	Handle *h = (Handle *)p_handle;
 	h->description = h->audio.describe().s;
 	return h->description.c_str();
+}
+
+int vsa_speaker_count(void *p_handle) {
+	VpxSpatialAudio::SpeakerTelemetry buf[VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS];
+	return ((Handle *)p_handle)->audio.get_speaker_telemetry(buf, VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS);
+}
+
+int vsa_speaker_info(void *p_handle, int p_index, char *p_label, int p_label_cap, float *p_out) {
+	if (!p_out || p_index < 0) {
+		return 0;
+	}
+	VpxSpatialAudio::SpeakerTelemetry buf[VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS];
+	const int n = ((Handle *)p_handle)->audio.get_speaker_telemetry(buf, VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS);
+	if (p_index >= n) {
+		return 0;
+	}
+	const VpxSpatialAudio::SpeakerTelemetry &t = buf[p_index];
+	if (p_label && p_label_cap > 0) {
+		strncpy(p_label, t.label, (size_t)p_label_cap - 1);
+		p_label[p_label_cap - 1] = '\0';
+	}
+	p_out[0] = t.azimuth;
+	p_out[1] = t.elevation;
+	p_out[2] = t.x;
+	p_out[3] = t.y;
+	p_out[4] = t.z;
+	p_out[5] = t.lfe ? 1.0f : 0.0f;
+	p_out[6] = t.rms;
+	p_out[7] = t.low;
+	p_out[8] = t.mid;
+	p_out[9] = t.high;
+	return 1;
 }
 }

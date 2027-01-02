@@ -1,0 +1,635 @@
+--- a/vpx_spatial_audio.h
++++ b/vpx_spatial_audio.h
+@@ -36,6 +36,22 @@
+ 	static constexpr int ROOM_TAPS = 6;
+ 	static constexpr int UPMIX_SPEAKERS = 5;
+ 	static constexpr int UPMIX_BANDS = 4;
++	static constexpr int MAX_TELEMETRY_SPEAKERS = 16;
++
++	struct SpeakerTelemetry {
++		char label[12] = {};
++		float azimuth = 0.0f;
++		float elevation = 0.0f;
++		float x = 0.0f;
++		float y = 0.0f;
++		float z = -1.0f;
++		bool lfe = false;
++		bool active = true;
++		float rms = 0.0f;
++		float low = 0.0f;
++		float mid = 0.0f;
++		float high = 0.0f;
++	};
+ 
+ 	struct Params {
+ 		float lfe_gain = 0.25f;
+@@ -92,9 +108,13 @@
+ 
+ 	struct Source {
+ 		int channel = -1;
++		char label[12] = {};
++		float azimuth = 0.0f;
++		float elevation = 0.0f;
+ 		Vector3 direction;
+ 		float gain = 1.0f;
+ 		bool lfe = false;
++		bool head_locked = false;
+ 		bool center = false;
+ 		float left_gain = 0.0f;
+ 		float right_gain = 0.0f;
+@@ -233,6 +253,26 @@
+ 	int ambisonic_x = 3;
+ 	int seek_fade_left = 0;
+ 	int seek_fade_total = 0;
++	struct MeterFilter {
++		float lp = 0.0f;
++		float hp_x1 = 0.0f;
++		float hp_y1 = 0.0f;
++		float rms = 0.0f;
++		float low = 0.0f;
++		float mid = 0.0f;
++		float high = 0.0f;
++	};
++	SpeakerTelemetry telemetry[MAX_TELEMETRY_SPEAKERS] = {};
++	MeterFilter meters[MAX_TELEMETRY_SPEAKERS] = {};
++	int telemetry_count = 0;
++	int telemetry_mode = -1;
++	float telemetry_angle = -1.0f;
++	bool telemetry_mono = false;
++	bool telemetry_enabled = true;
++	float meter_lp_coeff = 0.03f;
++	float meter_hp_coeff = 0.72f;
++	float meter_attack_rate = 1.0f / (0.015f * 48000.0f);
++	float meter_release_rate = 1.0f / (0.14f * 48000.0f);
+ 
+ 	void _update_mode(bool p_crossfade = false);
+ 	static bool _is_stereo_mode(Mode p_mode) { return p_mode == STEREO_SPEAKERS || p_mode == STEREO_CROSSFEED || p_mode == STEREO_UPMIX; }
+@@ -262,6 +302,12 @@
+ 	void _stereo_condition(const float *p_in, int p_index, float &r_left, float &r_right);
+ 	void _advance_params();
+ 	void _apply_seek_fade(float *p_out, int p_frames, int p_channels);
++	static const char *_channel_label(AVChannel p_channel, int p_index, int p_total);
++	static void _copy_label(char p_dst[12], const char *p_src);
++	void _reset_meters();
++	void _sync_telemetry_layout();
++	void _update_meter_slot(int p_slot, const float *p_samples, int p_stride, int p_frames, float p_gain);
++	void _commit_meters();
+ 
+ 	void _process_passthrough(const float *p_in, int p_frames, float *p_out);
+ 	void _process_downmix(const float *p_in, int p_frames, float *p_out);
+@@ -289,6 +335,9 @@
+ 	bool is_spatial_active() const { return mode == BINAURAL_SURROUND || mode == BINAURAL_AMBISONIC; }
+ 	String get_layout_name() const { return layout_name; }
+ 	String describe() const;
++	void set_telemetry_enabled(bool p_enabled);
++	bool is_telemetry_enabled() const { return telemetry_enabled; }
++	int get_speaker_telemetry(SpeakerTelemetry *p_out, int p_max) const;
+ 	void process(const float *p_in, int p_frames, PackedFloat32Array &r_out);
+ };
+ 
+--- a/vpx_spatial_audio.cpp
++++ b/vpx_spatial_audio.cpp
+@@ -347,8 +347,259 @@
+ 	}
+ 	params_warm = false;
+ 	listener_primed = false;
++	meter_lp_coeff = 1.0f - std::exp(-2.0f * PI_F * 250.0f / (float)sample_rate);
++	meter_hp_coeff = std::exp(-2.0f * PI_F * 2500.0f / (float)sample_rate);
++	meter_attack_rate = 1.0f / (0.015f * (float)sample_rate);
++	meter_release_rate = 1.0f / (0.14f * (float)sample_rate);
+ 	_reset_state();
+ 	_update_mode();
++	_sync_telemetry_layout();
++}
++
++void VpxSpatialAudio::_copy_label(char p_dst[12], const char *p_src) {
++	if (!p_dst) {
++		return;
++	}
++	size_t i = 0;
++	if (p_src) {
++		while (i < 11 && p_src[i] != '\0') {
++			p_dst[i] = p_src[i];
++			i++;
++		}
++	}
++	p_dst[i] = '\0';
++}
++
++const char *VpxSpatialAudio::_channel_label(AVChannel p_channel, int p_index, int p_total) {
++	switch (p_channel) {
++		case AV_CHAN_FRONT_LEFT:
++		case AV_CHAN_STEREO_LEFT:
++			return "FL";
++		case AV_CHAN_FRONT_RIGHT:
++		case AV_CHAN_STEREO_RIGHT:
++			return "FR";
++		case AV_CHAN_FRONT_CENTER:
++			return "C";
++		case AV_CHAN_LOW_FREQUENCY:
++			return "LFE";
++		case AV_CHAN_LOW_FREQUENCY_2:
++			return "LFE2";
++		case AV_CHAN_BACK_LEFT:
++			return "RL";
++		case AV_CHAN_BACK_RIGHT:
++			return "RR";
++		case AV_CHAN_BACK_CENTER:
++			return "RC";
++		case AV_CHAN_SIDE_LEFT:
++		case AV_CHAN_SIDE_SURROUND_LEFT:
++		case AV_CHAN_SURROUND_DIRECT_LEFT:
++			return "SL";
++		case AV_CHAN_SIDE_RIGHT:
++		case AV_CHAN_SIDE_SURROUND_RIGHT:
++		case AV_CHAN_SURROUND_DIRECT_RIGHT:
++			return "SR";
++		case AV_CHAN_FRONT_LEFT_OF_CENTER:
++			return "FLC";
++		case AV_CHAN_FRONT_RIGHT_OF_CENTER:
++			return "FRC";
++		case AV_CHAN_WIDE_LEFT:
++			return "WL";
++		case AV_CHAN_WIDE_RIGHT:
++			return "WR";
++		case AV_CHAN_TOP_CENTER:
++			return "TC";
++		case AV_CHAN_TOP_FRONT_LEFT:
++			return "TFL";
++		case AV_CHAN_TOP_FRONT_CENTER:
++			return "TFC";
++		case AV_CHAN_TOP_FRONT_RIGHT:
++			return "TFR";
++		case AV_CHAN_TOP_BACK_LEFT:
++			return "TRL";
++		case AV_CHAN_TOP_BACK_CENTER:
++			return "TRC";
++		case AV_CHAN_TOP_BACK_RIGHT:
++			return "TRR";
++		case AV_CHAN_TOP_SIDE_LEFT:
++		case AV_CHAN_TOP_SURROUND_LEFT:
++			return "TSL";
++		case AV_CHAN_TOP_SIDE_RIGHT:
++		case AV_CHAN_TOP_SURROUND_RIGHT:
++			return "TSR";
++		case AV_CHAN_BOTTOM_FRONT_CENTER:
++			return "BFC";
++		case AV_CHAN_BOTTOM_FRONT_LEFT:
++			return "BFL";
++		case AV_CHAN_BOTTOM_FRONT_RIGHT:
++			return "BFR";
++		default:
++			if (p_total == 1) return "C";
++			if (p_total == 2) return p_index == 0 ? "FL" : "FR";
++			return "CH";
++	}
++}
++
++void VpxSpatialAudio::_reset_meters() {
++	memset(meters, 0, sizeof(meters));
++	for (int i = 0; i < MAX_TELEMETRY_SPEAKERS; i++) {
++		telemetry[i].rms = 0.0f;
++		telemetry[i].low = 0.0f;
++		telemetry[i].mid = 0.0f;
++		telemetry[i].high = 0.0f;
++	}
++}
++
++void VpxSpatialAudio::_sync_telemetry_layout() {
++	telemetry_mode = (int)mode;
++	telemetry_angle = target.stereo_angle;
++	telemetry_mono = mono;
++	telemetry_count = 0;
++	if (input_channels <= 0) {
++		return;
++	}
++	if (mono) {
++		SpeakerTelemetry &t = telemetry[0];
++		_copy_label(t.label, "C");
++		t.azimuth = 0.0f;
++		t.elevation = 0.0f;
++		t.x = 0.0f;
++		t.y = 0.0f;
++		t.z = -1.0f;
++		t.lfe = false;
++		t.active = true;
++		telemetry_count = 1;
++		return;
++	}
++	if (mode == STEREO_UPMIX) {
++		const float ang = CLAMP(target.stereo_angle, 20.0f, 60.0f);
++		const char *labels[5] = { "FL", "FR", "C", "SL", "SR" };
++		const float az[5] = { ang, -ang, 0.0f, UPMIX_REAR_ANGLE, -UPMIX_REAR_ANGLE };
++		telemetry_count = 5;
++		for (int i = 0; i < 5; i++) {
++			SpeakerTelemetry &t = telemetry[i];
++			_copy_label(t.label, labels[i]);
++			t.azimuth = az[i];
++			t.elevation = 0.0f;
++			const Vector3 d = _direction(az[i], 0.0f);
++			t.x = (float)d.x;
++			t.y = (float)d.y;
++			t.z = (float)d.z;
++			t.lfe = false;
++			t.active = true;
++		}
++		return;
++	}
++	if (mode == STEREO_SPEAKERS) {
++		const float ang = CLAMP(target.stereo_angle, 20.0f, 60.0f);
++		const char *labels[2] = { "FL", "FR" };
++		const float az[2] = { ang, -ang };
++		telemetry_count = 2;
++		for (int i = 0; i < 2; i++) {
++			SpeakerTelemetry &t = telemetry[i];
++			_copy_label(t.label, labels[i]);
++			t.azimuth = az[i];
++			t.elevation = 0.0f;
++			const Vector3 d = _direction(az[i], 0.0f);
++			t.x = (float)d.x;
++			t.y = (float)d.y;
++			t.z = (float)d.z;
++			t.lfe = false;
++			t.active = true;
++		}
++		return;
++	}
++	const int n = std::min((int)sources.size(), MAX_TELEMETRY_SPEAKERS);
++	telemetry_count = n;
++	for (int i = 0; i < n; i++) {
++		const Source &src = sources[i];
++		SpeakerTelemetry &t = telemetry[i];
++		_copy_label(t.label, src.label);
++		t.azimuth = src.azimuth;
++		t.elevation = src.elevation;
++		t.x = (float)src.direction.x;
++		t.y = (float)src.direction.y;
++		t.z = (float)src.direction.z;
++		t.lfe = src.lfe;
++		t.active = true;
++	}
++}
++
++void VpxSpatialAudio::_update_meter_slot(int p_slot, const float *p_samples, int p_stride, int p_frames, float p_gain) {
++	if (p_slot < 0 || p_slot >= telemetry_count || p_samples == nullptr || p_frames <= 0 || p_stride <= 0) {
++		return;
++	}
++	MeterFilter &m = meters[p_slot];
++	const float lp_c = meter_lp_coeff;
++	const float hp_c = meter_hp_coeff;
++	float lp = m.lp;
++	float hp_x1 = m.hp_x1;
++	float hp_y1 = m.hp_y1;
++	float sum_sq = 0.0f;
++	float low_sq = 0.0f;
++	float mid_sq = 0.0f;
++	float high_sq = 0.0f;
++	for (int i = 0; i < p_frames; i++) {
++		const float x = p_samples[(int64_t)i * p_stride] * p_gain;
++		lp += lp_c * (x - lp);
++		const float hp = hp_c * (hp_y1 + x - hp_x1);
++		hp_x1 = x;
++		hp_y1 = hp;
++		const float mid = x - lp - hp;
++		sum_sq += x * x;
++		low_sq += lp * lp;
++		mid_sq += mid * mid;
++		high_sq += hp * hp;
++	}
++	m.lp = std::fabs(lp) < 1e-12f ? 0.0f : lp;
++	m.hp_x1 = std::fabs(hp_x1) < 1e-12f ? 0.0f : hp_x1;
++	m.hp_y1 = std::fabs(hp_y1) < 1e-12f ? 0.0f : hp_y1;
++	const float inv_n = 1.0f / (float)p_frames;
++	const float r_in = std::sqrt(sum_sq * inv_n);
++	const float l_in = std::sqrt(low_sq * inv_n);
++	const float m_in = std::sqrt(mid_sq * inv_n);
++	const float h_in = std::sqrt(high_sq * inv_n);
++	const float atk = CLAMP(1.0f - std::exp(-(float)p_frames * meter_attack_rate), 0.001f, 1.0f);
++	const float rel = CLAMP(1.0f - std::exp(-(float)p_frames * meter_release_rate), 0.001f, 1.0f);
++	const float c_r = r_in > m.rms ? atk : rel;
++	const float c_l = l_in > m.low ? atk : rel;
++	const float c_m = m_in > m.mid ? atk : rel;
++	const float c_h = h_in > m.high ? atk : rel;
++	m.rms += (r_in - m.rms) * c_r;
++	m.low += (l_in - m.low) * c_l;
++	m.mid += (m_in - m.mid) * c_m;
++	m.high += (h_in - m.high) * c_h;
++	if (m.rms < 1e-7f) m.rms = 0.0f;
++	if (m.low < 1e-7f) m.low = 0.0f;
++	if (m.mid < 1e-7f) m.mid = 0.0f;
++	if (m.high < 1e-7f) m.high = 0.0f;
++}
++
++void VpxSpatialAudio::_commit_meters() {
++	for (int i = 0; i < telemetry_count; i++) {
++		telemetry[i].rms = meters[i].rms;
++		telemetry[i].low = meters[i].low;
++		telemetry[i].mid = meters[i].mid;
++		telemetry[i].high = meters[i].high;
++	}
++}
++
++void VpxSpatialAudio::set_telemetry_enabled(bool p_enabled) {
++	if (telemetry_enabled == p_enabled) {
++		return;
++	}
++	telemetry_enabled = p_enabled;
++	_reset_meters();
++}
++
++int VpxSpatialAudio::get_speaker_telemetry(SpeakerTelemetry *p_out, int p_max) const {
++	if (!p_out || p_max <= 0) {
++		return 0;
++	}
++	const int n = std::min(telemetry_count, p_max);
++	for (int i = 0; i < n; i++) {
++		p_out[i] = telemetry[i];
++	}
++	return n;
+ }
+ 
+ void VpxSpatialAudio::_build_sources(const AVChannelLayout &p_layout) {
+@@ -382,9 +633,16 @@
+ 	}
+ 	if (ambisonic) {
+ 		const float c = 1.0f / std::sqrt(3.0f);
++		static const char *const AMBI_LABELS[AMBISONIC_SPEAKERS] = { "BFL", "BFR", "TFL", "TFR", "BBL", "BBR", "TBL", "TBR" };
+ 		for (int i = 0; i < AMBISONIC_SPEAKERS; i++) {
+ 			Source source;
+-			source.direction = Vector3((i & 1) ? c : -c, (i & 2) ? c : -c, (i & 4) ? c : -c);
++			const float dx = (i & 1) ? c : -c;
++			const float dy = (i & 2) ? c : -c;
++			const float dz = (i & 4) ? c : -c;
++			source.direction = Vector3(dx, dy, dz);
++			source.azimuth = std::atan2(-dx, -dz) * (180.0f / PI_F);
++			source.elevation = std::asin(CLAMP(dy, -1.0f, 1.0f)) * (180.0f / PI_F);
++			_copy_label(source.label, AMBI_LABELS[i]);
+ 			sources.push_back(source);
+ 		}
+ 		for (int i = 0; i < p_layout.nb_channels; i++) {
+@@ -394,11 +652,16 @@
+ 			}
+ 			Source head_locked;
+ 			head_locked.channel = i;
+-			head_locked.lfe = true;
++			head_locked.head_locked = true;
+ 			float azimuth = 0.0f;
+ 			float elevation = 0.0f;
+ 			bool lfe = false;
+ 			_channel_direction(channel, azimuth, elevation, lfe);
++			head_locked.lfe = lfe;
++			head_locked.azimuth = azimuth;
++			head_locked.elevation = elevation;
++			head_locked.direction = _direction(azimuth, elevation);
++			_copy_label(head_locked.label, _channel_label(channel, i, p_layout.nb_channels));
+ 			head_locked.left_gain = azimuth > 1.0f ? 1.0f : (azimuth < -1.0f ? 0.0f : 0.707f);
+ 			head_locked.right_gain = azimuth < -1.0f ? 1.0f : (azimuth > 1.0f ? 0.0f : 0.707f);
+ 			sources.push_back(head_locked);
+@@ -425,6 +688,9 @@
+ 		}
+ 		source.lfe = lfe;
+ 		source.center = !lfe && std::fabs(azimuth) < 1.0f && elevation < 1.0f;
++		source.azimuth = azimuth;
++		source.elevation = elevation;
++		_copy_label(source.label, _channel_label(channel, i, layout.nb_channels));
+ 		source.direction = _direction(azimuth, elevation);
+ 		const float rear = std::fabs(azimuth) > 91.0f ? 0.707f : 1.0f;
+ 		if (lfe) {
+@@ -461,6 +727,9 @@
+ 	target.upmix_centre = CLAMP(target.upmix_centre, 0.0f, 1.0f);
+ 	target.upmix_ambience = CLAMP(target.upmix_ambience, 0.0f, 1.0f);
+ 	_update_mode(true);
++	if (!mono && (mode == STEREO_SPEAKERS || mode == STEREO_UPMIX) && std::fabs(telemetry_angle - target.stereo_angle) > 0.05f) {
++		_sync_telemetry_layout();
++	}
+ }
+ 
+ void VpxSpatialAudio::_update_mode(bool p_crossfade) {
+@@ -489,6 +758,7 @@
+ 		outgoing = std::make_shared<VpxSpatialAudio>(*this);
+ 		outgoing->outgoing.reset();
+ 		outgoing->crossfade_buffer.resize(0);
++		outgoing->telemetry_enabled = false;
+ 		crossfade_pos = 0;
+ 		crossfade_total = std::max(1, sample_rate / 25);
+ 	}
+@@ -496,6 +766,8 @@
+ 	if (stereo_switch) {
+ 		_reset_stereo_state();
+ 	}
++	_reset_meters();
++	_sync_telemetry_layout();
+ }
+ 
+ void VpxSpatialAudio::set_spatial(bool p_spatial) {
+@@ -516,6 +788,10 @@
+ 	}
+ 	mono = p_mono;
+ 	_update_mode();
++	if (telemetry_mono != mono) {
++		_reset_meters();
++		_sync_telemetry_layout();
++	}
+ }
+ 
+ String VpxSpatialAudio::describe() const {
+@@ -1036,6 +1312,9 @@
+ 	}
+ 	float *out = r_out.ptrw();
+ 	_advance_params();
++	if (telemetry_mono != mono || telemetry_mode != (int)mode || (!mono && ((int)mode == STEREO_SPEAKERS || (int)mode == STEREO_UPMIX) && std::fabs(telemetry_angle - target.stereo_angle) > 0.05f)) {
++		_sync_telemetry_layout();
++	}
+ 	switch (mode) {
+ 		case PASSTHROUGH:
+ 			_process_passthrough(p_in, p_frames, out);
+@@ -1062,6 +1341,39 @@
+ 			_process_stereo_upmix(p_in, p_frames, out);
+ 			break;
+ 	}
++	if (telemetry_enabled && !mono) {
++		if (mode == PASSTHROUGH || mode == DOWNMIX || mode == BINAURAL_SURROUND || mode == STEREO_SPEAKERS || mode == STEREO_CROSSFEED) {
++			const int n_slots = std::min(telemetry_count, (int)sources.size());
++			for (int s = 0; s < n_slots; s++) {
++				if (sources[s].channel >= 0 && sources[s].channel < input_channels) {
++					_update_meter_slot(s, p_in + sources[s].channel, input_channels, p_frames, 1.0f);
++				}
++			}
++		} else if (mode == BINAURAL_AMBISONIC || mode == AMBISONIC_STEREO) {
++			const int n_slots = std::min(telemetry_count, (int)sources.size());
++			constexpr int MCHUNK = 256;
++			float amb_buf[MCHUNK];
++			for (int s = 0; s < n_slots; s++) {
++				const Source &src = sources[s];
++				if (src.head_locked && src.channel >= 0 && src.channel < input_channels) {
++					_update_meter_slot(s, p_in + src.channel, input_channels, p_frames, 1.0f);
++				} else if (!src.head_locked && ambisonic_w >= 0 && ambisonic_x >= 0 && ambisonic_y >= 0 && ambisonic_z >= 0) {
++					const float ox = (float)src.direction.x;
++					const float oy = (float)src.direction.y;
++					const float oz = (float)src.direction.z;
++					for (int base = 0; base < p_frames; base += MCHUNK) {
++						const int n = std::min(MCHUNK, p_frames - base);
++						for (int i = 0; i < n; i++) {
++							const float *fr = p_in + (int64_t)(base + i) * input_channels;
++							amb_buf[i] = fr[ambisonic_w] + AMBISONIC_DIRECTIVITY * (-ox * fr[ambisonic_y] + oy * fr[ambisonic_z] - oz * fr[ambisonic_x]);
++						}
++						_update_meter_slot(s, amb_buf, 1, n, 1.0f);
++					}
++				}
++			}
++		}
++		_commit_meters();
++	}
+ 	if (active.bass_translate > 1e-4f || applied_translate > 1e-4f) {
+ 		_bass_translate(out, p_frames);
+ 	}
+@@ -1072,6 +1384,10 @@
+ 			out[i * 2] = sample;
+ 			out[i * 2 + 1] = sample;
+ 		}
++		if (telemetry_enabled) {
++			_update_meter_slot(0, out, 2, p_frames, 1.0f);
++			_commit_meters();
++		}
+ 	}
+ 	if (outgoing) {
+ 		outgoing->process(p_in, p_frames, crossfade_buffer);
+@@ -1156,6 +1472,7 @@
+ 		bass_band_low[i].reset();
+ 	}
+ 	bass_envelope = 0.0f;
++	_reset_meters();
+ }
+ 
+ void VpxSpatialAudio::_apply_seek_fade(float *p_out, int p_frames, int p_channels) {
+@@ -1832,6 +2149,11 @@
+ 			fbuf[3][i] = rout0 * UPMIX_REAR_GAIN;
+ 			fbuf[4][i] = rout1 * UPMIX_REAR_GAIN;
+ 		}
++		if (telemetry_enabled && !mono) {
++			for (int s = 0; s < UPMIX_SPEAKERS; s++) {
++				_update_meter_slot(s, fbuf[s], 1, n, 1.0f);
++			}
++		}
+ 		if (all_stationary) {
+ 			memset(wl, 0, sizeof(float) * (size_t)n);
+ 			memset(wr, 0, sizeof(float) * (size_t)n);
+@@ -2083,7 +2405,7 @@
+ 	std::vector<AmbisonicPlan> &plans = ambisonic_plans;
+ 	for (size_t s = 0; s < sources.size(); s++) {
+ 		const Source &source = sources[s];
+-		if (source.lfe) {
++		if (source.head_locked) {
+ 			continue;
+ 		}
+ 		for (int ear = 0; ear < 2; ear++) {
+@@ -2108,7 +2430,7 @@
+ 		const float *block_in = p_in + (int64_t)base * ch;
+ 		for (size_t s = 0; s < sources.size(); s++) {
+ 			Source &source = sources[s];
+-			if (source.lfe) {
++			if (source.head_locked) {
+ 				const int sc = source.channel;
+ 				const float lg = source.left_gain;
+ 				const float rg = source.right_gain;
+@@ -2165,7 +2487,7 @@
+ 		float left = 0.5f * (w + y);
+ 		float right = 0.5f * (w - y);
+ 		for (const Source &source : sources) {
+-			if (source.lfe) {
++			if (source.head_locked) {
+ 				left += frame[source.channel] * source.left_gain;
+ 				right += frame[source.channel] * source.right_gain;
+ 			}
+--- a/ffmpeg_video_stream.h
++++ b/ffmpeg_video_stream.h
+@@ -349,6 +349,9 @@
+ 	void set_audio_filter(int p_filter);
+ 	void set_tempo_quality(int p_quality);
+ 	Dictionary get_audio_info() const;
++	Array get_audio_speakers() const;
++	void set_speaker_telemetry_enabled(bool p_enabled);
++	bool is_speaker_telemetry_enabled() const;
+ 	void set_visualizer_enabled(bool p_enabled);
+ 	Dictionary get_visualizer_state(double p_offset_msec);
+ 	Dictionary get_visualizer_state_window(double p_offset_msec, double p_since_msec);
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -225,6 +225,14 @@
+ 		audio_frame_offset = 0;
+ #ifdef GDEXTENSION
+ 		spatial_frame_ready = false;
++		if (p_index < 0) {
++			AVChannelLayout empty = {};
++			spatial.configure(empty, spatial_rate > 0 ? spatial_rate : 48000);
++			av_channel_layout_uninit(&spatial_layout);
++			spatial_configured = false;
++		} else if (spatial_configured) {
++			spatial.note_seek();
++		}
+ #endif
+ 		decoder->request_audio_stream(p_index);
+ 	}
+@@ -939,6 +947,9 @@
+ 	ClassDB::bind_method(D_METHOD("get_visualizer_state", "offset_msec"), &FFmpegVideoStreamPlayback::get_visualizer_state);
+ 	ClassDB::bind_method(D_METHOD("get_visualizer_state_window", "offset_msec", "since_msec"), &FFmpegVideoStreamPlayback::get_visualizer_state_window);
+ 	ClassDB::bind_method(D_METHOD("get_audio_info"), &FFmpegVideoStreamPlayback::get_audio_info);
++	ClassDB::bind_method(D_METHOD("get_audio_speakers"), &FFmpegVideoStreamPlayback::get_audio_speakers);
++	ClassDB::bind_method(D_METHOD("set_speaker_telemetry_enabled", "enabled"), &FFmpegVideoStreamPlayback::set_speaker_telemetry_enabled);
++	ClassDB::bind_method(D_METHOD("is_speaker_telemetry_enabled"), &FFmpegVideoStreamPlayback::is_speaker_telemetry_enabled);
+ 	ClassDB::bind_method(D_METHOD("get_stream_metadata"), &FFmpegVideoStreamPlayback::get_stream_metadata);
+ }
+ 
+@@ -1173,11 +1184,52 @@
+ 	return info;
+ }
+ 
++Array FFmpegVideoStreamPlayback::get_audio_speakers() const {
++	Array out;
++#ifdef GDEXTENSION
++	VpxSpatialAudio::SpeakerTelemetry buf[VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS];
++	const int n = spatial.get_speaker_telemetry(buf, VpxSpatialAudio::MAX_TELEMETRY_SPEAKERS);
++	out.resize(n);
++	for (int i = 0; i < n; i++) {
++		Dictionary item;
++		item["label"] = String(buf[i].label);
++		item["azimuth"] = buf[i].azimuth;
++		item["elevation"] = buf[i].elevation;
++		item["dir"] = Vector3(buf[i].x, buf[i].y, buf[i].z);
++		item["lfe"] = buf[i].lfe;
++		item["active"] = buf[i].active;
++		item["rms"] = buf[i].rms;
++		item["low"] = buf[i].low;
++		item["mid"] = buf[i].mid;
++		item["high"] = buf[i].high;
++		out[i] = item;
++	}
++#endif
++	return out;
++}
++
++void FFmpegVideoStreamPlayback::set_speaker_telemetry_enabled(bool p_enabled) {
++#ifdef GDEXTENSION
++	spatial.set_telemetry_enabled(p_enabled);
++#endif
++}
++
++bool FFmpegVideoStreamPlayback::is_speaker_telemetry_enabled() const {
++#ifdef GDEXTENSION
++	return spatial.is_telemetry_enabled();
++#else
++	return false;
++#endif
++}
++
+ Dictionary FFmpegVideoStreamPlayback::get_stream_metadata() const {
+ 	return decoder.is_valid() ? decoder->get_stream_metadata() : Dictionary();
+ }
+ 
+ FFmpegVideoStreamPlayback::FFmpegVideoStreamPlayback() {
++#ifdef GDEXTENSION
++	spatial.set_telemetry_enabled(false);
++#endif
+ }
+ 
+ FFmpegVideoStreamPlayback::~FFmpegVideoStreamPlayback() {

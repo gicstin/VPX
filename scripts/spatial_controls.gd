@@ -9,6 +9,7 @@ const SpatialStage := preload("res://scripts/spatial_stage.gd")
 const POLL_INTERVAL := 1.0
 
 var stage: SpatialStage
+var stage_player: VPXPlayer
 var picker: Picker
 var advanced_header: Button
 var advanced: VBoxContainer
@@ -73,6 +74,7 @@ class ParamStepper:
 func _ready() -> void:
 	add_theme_constant_override("separation", 6)
 	stage = SpatialStage.new()
+	stage.player = stage_player
 	stage.calibrate_center_requested.connect(calibrate_center_requested.emit)
 	stage.reset_center_requested.connect(reset_center_requested.emit)
 	add_child(stage)

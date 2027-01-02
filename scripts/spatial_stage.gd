@@ -4,6 +4,9 @@ extends PanelContainer
 signal calibrate_center_requested
 signal reset_center_requested
 
+const SpeakerTelemetry := preload("res://scripts/speaker_telemetry.gd")
+const SpeakerStageHook := preload("res://scripts/speaker_stage_hook.gd")
+
 const SPEAKERS := [
 	["C", 0.0, 0.0],
 	["FR", 32.0, 1.0],
@@ -27,6 +30,9 @@ class RadarCanvas extends Control:
 	var active_spatial := false
 	var surround_level := 1.35
 	var lfe_gain := 1.0
+	var live_speakers: Array = []
+	var has_live_layout := false
+	var muted_levels := false
 	var _cone_pts := PackedVector2Array()
 	var _nose_pts := PackedVector2Array()
 
@@ -89,23 +95,65 @@ class RadarCanvas extends Control:
 		# Virtual 7.1 speakers
 		var font := get_theme_font("font")
 		var fsize := 12 if not VpxTheme.is_vr() else 14
-		for i in SPEAKERS.size():
-			var sp: Array = SPEAKERS[i]
-			var label: String = sp[0]
-			var deg: float = sp[1]
-			var side: float = sp[2]
-			var rad := deg_to_rad(deg - 90.0)
-			var pos := center + Vector2(cos(rad), sin(rad)) * radius
-			var ch_lvl := left_level if side < 0.0 else (right_level if side > 0.0 else energy)
-			var rear_scale := 1.0 if absf(deg) < 60.0 else clampf(surround * 0.65, 0.6, 1.35)
-			var glow := clampf(ch_lvl * rear_scale, 0.0, 1.0) if active_spatial else 0.0
-			if glow > 0.03:
-				draw_circle(pos, 11.0 + glow * 9.0, Color(accent.r, accent.g, accent.b, 0.14 + glow * 0.22))
-			draw_circle(pos, 12.0, VpxTheme.SURFACE_0)
-			draw_arc(pos, 12.0, 0.0, TAU, 24, accent_hi if glow > 0.35 else Color(accent, 0.55 if active_spatial else 0.28), 1.8 if glow > 0.35 else 1.2, true)
-			if font != null:
-				var tsize := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
-				draw_string(font, pos + Vector2(-tsize.x * 0.5, tsize.y * 0.32), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, VpxTheme.TEXT if active_spatial else VpxTheme.MUTED)
+		if has_live_layout and not live_speakers.is_empty():
+			for slot: Dictionary in SpeakerTelemetry.ghost_slots():
+				var gdeg := float(slot["azimuth"])
+				var grad := deg_to_rad(-gdeg - 90.0)
+				var gpos := center + Vector2(cos(grad), sin(grad)) * radius
+				var covered := false
+				for sp: Dictionary in live_speakers:
+					if bool(sp.get("lfe", false)):
+						continue
+					var sdir: Vector3 = sp.get("dir", Vector3.FORWARD)
+					var sdeg := rad_to_deg(atan2(-sdir.x, -sdir.z))
+					if absf(wrapf(sdeg - gdeg, -180.0, 180.0)) < 22.0 and absf(float(sp.get("elevation", 0.0))) < 25.0:
+						covered = true
+						break
+				if not covered:
+					draw_arc(gpos, 9.0, 0.0, TAU, 18, Color(1.0, 1.0, 1.0, 0.14), 1.0, true)
+			for sp: Dictionary in live_speakers:
+				var label := str(sp.get("label", ""))
+				var is_lfe := bool(sp.get("lfe", false))
+				var el := float(sp.get("elevation", 0.0))
+				var sdir: Vector3 = sp.get("dir", Vector3.FORWARD)
+				var deg := rad_to_deg(atan2(sdir.x, -sdir.z))
+				var rad := deg_to_rad(deg - 90.0)
+				var sp_r := radius * (0.48 if is_lfe else (0.78 if el > 12.0 else (1.02 if el < -12.0 else 1.0)))
+				var pos := center + Vector2(cos(rad), sin(rad)) * sp_r
+				var rms := 0.0 if muted_levels else clampf(float(sp.get("rms", 0.0)), 0.0, 1.0)
+				var low := 0.0 if muted_levels else clampf(float(sp.get("low", 0.0)), 0.0, 1.0)
+				var high := 0.0 if muted_levels else clampf(float(sp.get("high", 0.0)), 0.0, 1.0)
+				var glow := clampf(rms * 1.4, 0.0, 1.0)
+				var sp_col := Color(accent.r + high * 0.25, accent.g + low * 0.15, accent.b + (1.0 - low) * 0.15, 1.0)
+				if glow > 0.03:
+					draw_circle(pos, 11.0 + glow * 10.0, Color(sp_col.r, sp_col.g, sp_col.b, 0.14 + glow * 0.26))
+				var node_r := 11.0 if is_lfe else 12.0
+				draw_circle(pos, node_r, VpxTheme.SURFACE_0)
+				draw_arc(pos, node_r, 0.0, TAU, 24, accent_hi if glow > 0.3 else Color(accent, 0.65), 1.9 if glow > 0.3 else 1.3, true)
+				if absf(el) > 12.0 and not is_lfe:
+					draw_arc(pos, node_r + 3.0, 0.0, TAU, 24, Color(accent_hi, 0.45), 1.0, true)
+				if font != null:
+					var fs := (fsize - 2) if label.length() >= 3 else fsize
+					var tsize := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, fs)
+					draw_string(font, pos + Vector2(-tsize.x * 0.5, tsize.y * 0.32), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, VpxTheme.TEXT)
+		else:
+			for i in SPEAKERS.size():
+				var sp: Array = SPEAKERS[i]
+				var label: String = sp[0]
+				var deg: float = sp[1]
+				var side: float = sp[2]
+				var rad := deg_to_rad(deg - 90.0)
+				var pos := center + Vector2(cos(rad), sin(rad)) * radius
+				var ch_lvl := left_level if side < 0.0 else (right_level if side > 0.0 else energy)
+				var rear_scale := 1.0 if absf(deg) < 60.0 else clampf(surround * 0.65, 0.6, 1.35)
+				var glow := clampf(ch_lvl * rear_scale, 0.0, 1.0) if active_spatial else 0.0
+				if glow > 0.03:
+					draw_circle(pos, 11.0 + glow * 9.0, Color(accent.r, accent.g, accent.b, 0.14 + glow * 0.22))
+				draw_circle(pos, 12.0, VpxTheme.SURFACE_0)
+				draw_arc(pos, 12.0, 0.0, TAU, 24, accent_hi if glow > 0.35 else Color(accent, 0.55 if active_spatial else 0.28), 1.8 if glow > 0.35 else 1.2, true)
+				if font != null:
+					var tsize := font.get_string_size(label, HORIZONTAL_ALIGNMENT_CENTER, -1, fsize)
+					draw_string(font, pos + Vector2(-tsize.x * 0.5, tsize.y * 0.32), label, HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, VpxTheme.TEXT if active_spatial else VpxTheme.MUTED)
 
 		var yaw := head_yaw + preview_yaw
 		var cone_r := radius * 0.62
@@ -133,7 +181,12 @@ var yaw_label: Label
 var gain_label: Label
 var calibrate_button: Button
 var reset_button: Button
+var player: VPXPlayer
 var live_yaw := 0.0
+var _last_stage_title := "7.1 SPATIAL STAGE"
+var _last_spk_sig := ""
+var _prev_max_spk := 0.0
+var _last_playback_id := 0
 
 
 func _ready() -> void:
@@ -189,15 +242,20 @@ func _ready() -> void:
 	cal_row.add_child(reset_button)
 	Settings.changed.connect(_sync)
 	_sync()
-	set_process(is_visible_in_tree())
+	var vis := is_visible_in_tree()
+	set_process(vis)
+	SpeakerStageHook.set_radar_telemetry_demand(player, vis)
 
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_VISIBILITY_CHANGED:
 		var visible_now := is_visible_in_tree()
 		set_process(visible_now)
-		if not visible_now and radar != null:
-			radar.dragging = false
+		SpeakerStageHook.set_radar_telemetry_demand(player, visible_now)
+		if not visible_now:
+			_last_playback_id = 0
+			if radar != null:
+				radar.dragging = false
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		if radar != null:
 			radar.dragging = false
@@ -316,10 +374,37 @@ func _process(delta: float) -> void:
 	var prev_l := radar.left_level
 	var prev_r := radar.right_level
 	var prev_yaw := radar.head_yaw
+	var playback: Object = player.playback if player != null else null
+	var pb_id := playback.get_instance_id() if playback != null and is_instance_valid(playback) else 0
+	if pb_id != _last_playback_id:
+		_last_playback_id = pb_id
+		SpeakerStageHook.set_radar_telemetry_demand(player, true)
+	var sample_data := SpeakerTelemetry.sample(playback)
+	var spk_list: Array = sample_data["speakers"]
+	var spk_sig := ""
+	for sp: Dictionary in spk_list:
+		spk_sig += "%s:%d," % [str(sp.get("label", "")), roundi(float(sp.get("azimuth", 0.0)))]
+	var is_paused := player != null and (player.paused or not player.is_playing())
+	var live_changed := radar.has_live_layout != (not spk_list.is_empty()) or spk_sig != _last_spk_sig or radar.muted_levels != is_paused
+	_last_spk_sig = spk_sig
+	radar.live_speakers = spk_list
+	radar.has_live_layout = not spk_list.is_empty()
+	radar.muted_levels = is_paused
+	var next_title := str(sample_data["stage_title"])
+	if next_title != _last_stage_title:
+		_last_stage_title = next_title
+		heading_label.text = next_title
+		live_changed = true
+	var max_spk := 0.0
+	if not is_paused:
+		for sp: Dictionary in spk_list:
+			max_spk = maxf(max_spk, float(sp.get("rms", 0.0)))
+	var spk_active := max_spk > 0.005 or _prev_max_spk > 0.005
+	_prev_max_spk = max_spk
 	radar.left_level = lerpf(radar.left_level, target_l, rate)
 	radar.right_level = lerpf(radar.right_level, target_r, rate)
 	radar.head_yaw = lerp_angle(radar.head_yaw, live_yaw, 1.0 - exp(-delta * 14.0))
-	if absf(radar.left_level - prev_l) > 0.002 or absf(radar.right_level - prev_r) > 0.002 or absf(radar.head_yaw - prev_yaw) > 0.0005:
+	if live_changed or spk_active or absf(radar.left_level - prev_l) > 0.002 or absf(radar.right_level - prev_r) > 0.002 or absf(radar.head_yaw - prev_yaw) > 0.0005:
 		_update_yaw_label()
 		_sync_calibration_buttons()
 		radar.queue_redraw()
